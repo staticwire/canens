@@ -367,7 +367,12 @@ name = "canens-providers"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "axum",
  "canens-core",
+ "canens-net",
+ "futures-util",
+ "percent-encoding",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
