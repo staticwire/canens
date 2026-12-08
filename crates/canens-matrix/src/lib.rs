@@ -2,8 +2,190 @@
 
 //! Matrix client: login, sync and call signalling for Canens.
 
+mod invites;
+mod recovery;
+mod session;
+
+use std::fmt;
+use std::path::PathBuf;
+
+use matrix_sdk::Client;
+use matrix_sdk::authentication::matrix::MatrixSession;
+use matrix_sdk::encryption::EncryptionSettings;
+use matrix_sdk::{SessionMeta, SessionTokens};
+use url::Url;
+
+pub use invites::{InvitePolicy, spawn_invite_handler};
+pub use recovery::{RecoveryOutcome, ensure_recovery};
+pub use session::{load_session, save_session, write_secret_file};
+
 // Linked for the later Matrix tasks; they only reach the build graph here.
 use matrix_rtc_call_sdk as _;
-use matrix_sdk as _;
 use matrix_sdk_ui as _;
-use thiserror as _;
+
+/// Display name of the bot's device on the homeserver.
+const DEVICE_NAME: &str = "Canens";
+
+/// Errors of the Matrix client. Messages never contain secrets.
+#[derive(Debug, thiserror::Error)]
+pub enum MatrixError {
+    /// Neither a saved session, a password nor an access token is available.
+    #[error("no saved session, password or access token is configured")]
+    NoCredentials,
+    /// The homeserver or the SDK rejected a request.
+    #[error("matrix request failed: {0}")]
+    Sdk(String),
+    /// The saved session file could not be parsed.
+    #[error("saved session is invalid: {0}")]
+    Session(String),
+    /// A file operation failed.
+    #[error("file operation failed: {0}")]
+    Io(#[from] std::io::Error),
+    /// Setting up or recovering encryption failed.
+    #[error("encryption setup failed: {0}")]
+    Recovery(String),
+    /// A background file task failed.
+    #[error("background task failed")]
+    Task,
+}
+
+/// Connection settings of the bot account.
+#[derive(Clone)]
+pub struct MatrixSettings {
+    /// Client API base URL of the homeserver.
+    pub homeserver: Url,
+    /// Bot user name or full user ID.
+    pub user: String,
+    /// Account password, used for the first login.
+    pub password: Option<String>,
+    /// Access token, used instead of a password for the first login.
+    pub access_token: Option<String>,
+    /// Secret storage recovery key of an existing identity.
+    pub recovery_key: Option<String>,
+    /// Passphrase that encrypts the SQLite store.
+    pub store_passphrase: Option<String>,
+    /// Matrix state directory `<paths.data>/matrix`: holds `store/` and
+    /// `session.json`. The recovery key goes to the parent data directory.
+    pub data_dir: PathBuf,
+}
+
+impl fmt::Debug for MatrixSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redact = |o: &Option<String>| o.as_ref().map(|_| "<redacted>");
+        f.debug_struct("MatrixSettings")
+            .field("homeserver", &self.homeserver.as_str())
+            .field("user", &self.user)
+            .field("password", &redact(&self.password))
+            .field("access_token", &redact(&self.access_token))
+            .field("recovery_key", &redact(&self.recovery_key))
+            .field("store_passphrase", &redact(&self.store_passphrase))
+            .field("data_dir", &self.data_dir)
+            .finish()
+    }
+}
+
+fn sdk_err(e: impl fmt::Display) -> MatrixError {
+    MatrixError::Sdk(e.to_string())
+}
+
+/// Builds the client, then restores the saved session or logs in once.
+///
+/// The SQLite store lives in `<data_dir>/store` and the session in
+/// `<data_dir>/session.json` (mode 0600). Waits for the end-to-end
+/// encryption initialisation tasks before returning.
+pub async fn connect(s: &MatrixSettings) -> Result<Client, MatrixError> {
+    tokio::fs::create_dir_all(&s.data_dir).await?;
+    let client = Client::builder()
+        .homeserver_url(s.homeserver.as_str())
+        .sqlite_store(s.data_dir.join("store"), s.store_passphrase.as_deref())
+        .with_encryption_settings(EncryptionSettings {
+            auto_enable_cross_signing: true,
+            ..EncryptionSettings::default()
+        })
+        .build()
+        .await
+        .map_err(sdk_err)?;
+
+    let session_path = s.data_dir.join("session.json");
+    let path = session_path.clone();
+    let saved = tokio::task::spawn_blocking(move || load_session(&path))
+        .await
+        .map_err(|_| MatrixError::Task)??;
+    if let Some(saved) = saved {
+        client.restore_session(saved).await.map_err(sdk_err)?;
+        tracing::info!("restored the saved matrix session");
+    } else {
+        let session = if let Some(password) = &s.password {
+            client
+                .matrix_auth()
+                .login_username(&s.user, password)
+                .initial_device_display_name(DEVICE_NAME)
+                .send()
+                .await
+                .map_err(sdk_err)?;
+            client
+                .matrix_auth()
+                .session()
+                .ok_or_else(|| sdk_err("no session after login"))?
+        } else if let Some(token) = &s.access_token {
+            let session = session_for_token(&s.homeserver, token).await?;
+            client
+                .restore_session(session.clone())
+                .await
+                .map_err(sdk_err)?;
+            session
+        } else {
+            return Err(MatrixError::NoCredentials);
+        };
+        tokio::task::spawn_blocking(move || save_session(&session_path, &session))
+            .await
+            .map_err(|_| MatrixError::Task)??;
+        tracing::info!("logged in and saved the matrix session");
+    }
+    client
+        .encryption()
+        .wait_for_e2ee_initialization_tasks()
+        .await;
+    Ok(client)
+}
+
+/// Resolves the user and device of an access token with `whoami`.
+async fn session_for_token(homeserver: &Url, token: &str) -> Result<MatrixSession, MatrixError> {
+    let mut base = homeserver.clone();
+    if !base.path().ends_with('/') {
+        let path = format!("{}/", base.path());
+        base.set_path(&path);
+    }
+    let url = base
+        .join("_matrix/client/v3/account/whoami")
+        .map_err(sdk_err)?;
+    let http = matrix_sdk::reqwest::Client::builder()
+        .build()
+        .map_err(sdk_err)?;
+    let bytes = http
+        .get(url)
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(sdk_err)?
+        .error_for_status()
+        .map_err(sdk_err)?
+        .bytes()
+        .await
+        .map_err(sdk_err)?;
+    let body: serde_json::Value = serde_json::from_slice(&bytes).map_err(sdk_err)?;
+    let field = |name: &str| body.get(name).and_then(|v| v.as_str()).map(str::to_owned);
+    let user_id = field("user_id").ok_or_else(|| sdk_err("whoami returned no user_id"))?;
+    let device_id =
+        field("device_id").ok_or_else(|| sdk_err("the access token is not bound to a device"))?;
+    Ok(MatrixSession {
+        meta: SessionMeta {
+            user_id: user_id.try_into().map_err(sdk_err)?,
+            device_id: device_id.into(),
+        },
+        tokens: SessionTokens {
+            access_token: token.to_owned(),
+            refresh_token: None,
+        },
+    })
+}

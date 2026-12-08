@@ -14,3 +14,11 @@ matrix-sdk.workspace = true
 matrix-sdk-ui.workspace = true
 matrix-rtc-call-sdk.workspace = true
 thiserror.workspace = true
+canens-core = { path = "../canens-core", version = "0.0.0" }
+serde_json.workspace = true
+tokio = { version = "1", features = ["fs", "macros", "rt"] }
+tracing = "0.1"
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

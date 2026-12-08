@@ -614,10 +614,16 @@ dependencies = [
 name = "canens-matrix"
 version = "0.0.0"
 dependencies = [
+ "canens-core",
  "matrix-rtc-call-sdk",
  "matrix-sdk",
  "matrix-sdk-ui",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]
