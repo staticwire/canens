@@ -28,7 +28,7 @@ pub use outbound::{Outbox, notice_content};
 pub use recovery::{RecoveryOutcome, ensure_recovery};
 pub use render::{Rendered, render};
 pub use session::{load_session, save_session, write_secret_file};
-pub use sync::SyncLoop;
+pub use sync::{Supervisor, SyncEvent, SyncLoop, Verdict};
 
 // Linked for the voice crate's types; nothing here calls it directly.
 use matrix_rtc_call_sdk as _;

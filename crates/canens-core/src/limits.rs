@@ -14,7 +14,7 @@ const MAX_PREFIX_CHARS: usize = 3;
 
 /// Global (operator-configured) limits.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct Limits {
     /// Maximum number of entries in a room queue.
     pub max_queue: usize,

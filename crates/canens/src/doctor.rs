@@ -17,7 +17,7 @@ use url::Url;
 use canens::config::{self, Config};
 use canens::sources;
 
-use crate::cli::ensure_writable_dir;
+use crate::cli::ensure_writable_dir_async;
 
 /// Time limit for each network call and each program.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -74,7 +74,8 @@ pub async fn run(config_path: &Path) -> Result<()> {
     };
 
     let data_dir = cfg.paths.data.clone();
-    let data = ensure_writable_dir(&data_dir)
+    let data = ensure_writable_dir_async(&data_dir)
+        .await
         .map(|()| "writable".to_owned())
         .map_err(|e| format!("{e:#}"));
     report.line("data dir", data).await?;
@@ -150,12 +151,7 @@ async fn check_homeserver(report: &mut Report, http: &reqwest::Client, cfg: &Con
         Ok(Some(token)) => {
             let whoami = get_json(http, &base, "_matrix/client/v3/account/whoami", Some(token))
                 .await
-                .and_then(|body| {
-                    body.get("user_id")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .ok_or_else(|| "the answer names no user".to_owned())
-                });
+                .and_then(|body| whoami_user(&body, &cfg.matrix.user));
             user_id = whoami.as_ref().ok().cloned();
             report
                 .line("whoami", whoami.map(|id| format!("logged in as {id}")))
@@ -170,16 +166,52 @@ async fn check_homeserver(report: &mut Report, http: &reqwest::Client, cfg: &Con
     }
 
     let bearer = token.as_ref().ok().and_then(Option::as_deref);
+    let well_known = well_known_bases(&cfg.matrix.user, &base);
     report
-        .line("livekit focus", livekit_focus(http, &base, bearer).await)
+        .line(
+            "livekit focus",
+            livekit_focus(http, &well_known, &base, bearer).await,
+        )
         .await?;
 
     let cross = match (&token, user_id) {
         (Ok(None), _) => Ok("not checked: not logged in yet".to_owned()),
+        (Err(_), _) => Err("skipped: no usable session".to_owned()),
         (_, Some(user)) => cross_signing(http, &base, bearer, &user).await,
-        _ => Err("skipped: whoami failed".to_owned()),
+        (_, None) => Err("skipped: whoami failed".to_owned()),
     };
     report.line("cross-signing", cross).await
+}
+
+/// The user the homeserver reports for the saved token; it must be the
+/// configured account.
+fn whoami_user(body: &Value, expected: &str) -> Result<String, String> {
+    let id = body
+        .get("user_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "the answer names no user".to_owned())?;
+    if id == expected {
+        Ok(id.to_owned())
+    } else {
+        Err(format!(
+            "the saved session belongs to {id}, but the configured user is {expected}"
+        ))
+    }
+}
+
+/// Where client discovery may live: the server name of `user` (the part
+/// after the colon), then the homeserver itself. Both are `https` unless the
+/// homeserver URL says otherwise for the second entry.
+fn well_known_bases(user: &str, homeserver: &Url) -> Vec<Url> {
+    let mut bases = Vec::new();
+    if let Some((_, server_name)) = user.split_once(':')
+        && let Ok(url) = Url::parse(&format!("https://{server_name}/"))
+        && url.host().is_some()
+    {
+        bases.push(url);
+    }
+    bases.push(homeserver.clone());
+    bases
 }
 
 /// `homeserver` with a trailing slash in its path, so `join` appends.
@@ -242,13 +274,20 @@ fn has_livekit(list: Option<&Value>) -> bool {
     })
 }
 
-/// Looks for a `LiveKit` focus in `/.well-known/matrix/client`, then at the
-/// transports endpoints.
-async fn livekit_focus(http: &reqwest::Client, base: &Url, token: Option<&str>) -> Check {
-    if let Ok(body) = get_json(http, base, "/.well-known/matrix/client", None).await
-        && has_livekit(body.get("org.matrix.msc4143.rtc_foci"))
-    {
-        return Ok("announced in /.well-known/matrix/client".to_owned());
+/// Looks for a `LiveKit` focus in `/.well-known/matrix/client` under each of
+/// `well_known`, then at the transports endpoints under `base`.
+async fn livekit_focus(
+    http: &reqwest::Client,
+    well_known: &[Url],
+    base: &Url,
+    token: Option<&str>,
+) -> Check {
+    for host in well_known {
+        if let Ok(body) = get_json(http, host, "/.well-known/matrix/client", None).await
+            && has_livekit(body.get("org.matrix.msc4143.rtc_foci"))
+        {
+            return Ok("announced in /.well-known/matrix/client".to_owned());
+        }
     }
     for (path, field) in TRANSPORTS {
         if let Ok(body) = get_json(http, base, path, token).await
@@ -345,4 +384,72 @@ async fn version(program: &OsStr, arg: &str) -> Check {
     } else {
         line
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    use axum::Router;
+    use axum::routing::get;
+
+    /// Serves `well_known` as the client well-known; returns its base URL.
+    async fn serve(well_known: &'static str) -> Url {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = Router::new().route(
+            "/.well-known/matrix/client",
+            get(move || async move { well_known }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap()
+    }
+
+    const FOCUS: &str = r#"{"org.matrix.msc4143.rtc_foci":[{"type":"livekit","livekit_service_url":"https://lk.example.org"}]}"#;
+    const NO_FOCUS: &str = r#"{"m.homeserver":{"base_url":"http://localhost"}}"#;
+
+    #[test]
+    fn well_known_is_asked_on_the_server_name_first() {
+        let home = Url::parse("https://matrix.example.org/").unwrap();
+        let bases = well_known_bases("@canens:example.org", &home);
+        assert_eq!(
+            bases.iter().map(Url::as_str).collect::<Vec<_>>(),
+            ["https://example.org/", "https://matrix.example.org/"]
+        );
+        assert_eq!(well_known_bases("garbage", &home), [home]);
+    }
+
+    #[tokio::test]
+    async fn focus_is_found_on_the_delegating_domain() {
+        let http = reqwest::Client::new();
+        let delegating = serve(FOCUS).await;
+        // The homeserver itself announces nothing (it serves 404 for everything).
+        let homeserver = serve(NO_FOCUS).await;
+        let found =
+            livekit_focus(&http, &[delegating, homeserver.clone()], &homeserver, None).await;
+        assert!(found.is_ok(), "{found:?}");
+    }
+
+    #[tokio::test]
+    async fn missing_focus_everywhere_fails() {
+        let http = reqwest::Client::new();
+        let homeserver = serve(NO_FOCUS).await;
+        let found =
+            livekit_focus(&http, std::slice::from_ref(&homeserver), &homeserver, None).await;
+        assert!(found.is_err());
+    }
+
+    #[test]
+    fn whoami_must_match_the_configured_user() {
+        let body = serde_json::json!({ "user_id": "@other:example.org" });
+        assert!(whoami_user(&body, "@canens:example.org").is_err());
+        let body = serde_json::json!({ "user_id": "@canens:example.org" });
+        assert_eq!(
+            whoami_user(&body, "@canens:example.org").unwrap(),
+            "@canens:example.org"
+        );
+    }
 }

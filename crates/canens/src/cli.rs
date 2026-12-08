@@ -12,7 +12,8 @@ use std::sync::Arc;
 use canens_api::{Health, Metrics, router};
 use canens_core::UserId;
 use canens_matrix::{
-    InboundFilter, InvitePolicy, MatrixSettings, Outbox, SyncLoop, ensure_recovery,
+    InboundFilter, InvitePolicy, MatrixSettings, Outbox, Supervisor, SyncEvent, SyncLoop,
+    ensure_recovery,
 };
 use canens_store::Store;
 use canens_voice::{CallFormat, LiveKitTransport};
@@ -101,13 +102,13 @@ pub async fn execute(cli: Cli) -> Result<()> {
 /// Longest wait for the first sync after the bot logs in.
 const FIRST_SYNC_TIMEOUT: Duration = Duration::from_secs(120);
 /// Commands waiting between the Matrix handler and the router.
-const INBOUND_CAPACITY: usize = 64;
+const INBOUND_CAPACITY: usize = 256;
 
 async fn run(config_path: &Path) -> Result<()> {
     let cfg = config::load_from_process(Some(config_path)).context("loading configuration")?;
     init_tracing(cfg.log.format, &cfg.log.level)?;
 
-    ensure_writable_dir(&cfg.paths.data)?;
+    ensure_writable_dir_async(&cfg.paths.data).await?;
     let store = Store::open(&cfg.paths.data.join("canens.sqlite"))
         .await
         .context("opening database")?;
@@ -125,14 +126,17 @@ async fn run(config_path: &Path) -> Result<()> {
     );
     let (stop_http, http_stopped) = oneshot::channel::<()>();
     let http_health = health.clone();
+    let (server_done, mut server_ended) = oneshot::channel::<()>();
     let server = tokio::spawn(async move {
-        axum::serve(listener, router(http_health, metrics))
+        let served = axum::serve(listener, router(http_health, metrics))
             .with_graceful_shutdown(async {
                 let _ = http_stopped.await;
             })
-            .await
+            .await;
+        let _ = server_done.send(());
+        served
     });
-    let result = run_bot(&cfg, store, &health, room_metrics).await;
+    let result = run_bot(&cfg, store, &health, room_metrics, &mut server_ended).await;
     health.set_ready(false);
     let _ = stop_http.send(());
     match server.await {
@@ -150,6 +154,7 @@ async fn run_bot(
     store: Store,
     health: &Health,
     room_metrics: RoomMetrics,
+    server_ended: &mut oneshot::Receiver<()>,
 ) -> Result<()> {
     let stop = shutdown_signal();
     tokio::pin!(stop);
@@ -179,7 +184,10 @@ async fn run_bot(
 
     let deps = room_deps(cfg, &client, store, room_metrics);
     let mut router = Router::new(RoomDepsFactory::new(deps));
-    router.preload_settings().await;
+    tokio::select! {
+        _ = router.preload_settings() => {}
+        () = &mut stop => return Ok(()),
+    }
 
     // Handlers go in before the first sync, so no invite or message is missed.
     let bot = client
@@ -206,7 +214,7 @@ async fn run_bot(
         },
     );
 
-    let sync = SyncLoop::start(&client)
+    let mut sync = SyncLoop::start(&client)
         .await
         .context("starting the sync")?;
     let first_sync = tokio::select! {
@@ -222,23 +230,87 @@ async fn run_bot(
     }
 
     // Messages that arrive while the rooms resume wait in `inbound`.
-    router.resume_all().await;
+    let resumed = tokio::select! {
+        _ = router.resume_all() => true,
+        () = &mut stop => false,
+    };
+    if !resumed {
+        router.shutdown().await;
+        sync.stop().await;
+        return Ok(());
+    }
     health.set_ready(true);
     tracing::info!("canens is ready");
 
-    loop {
-        tokio::select! {
-            Some(incoming) = inbound.recv() => router.dispatch(incoming).await,
-            exit = router.next_exit() => router.handle_exit(exit).await,
-            () = &mut stop => break,
-        }
-    }
-
+    let outcome = serve(
+        &mut router,
+        &mut inbound,
+        &mut sync,
+        health,
+        &mut stop,
+        server_ended,
+    )
+    .await;
     health.set_ready(false);
     tracing::info!("canens stopping");
     router.shutdown().await;
     sync.stop().await;
-    Ok(())
+    outcome
+}
+
+/// Dispatches commands and watches the sync until a stop signal, a sync
+/// service that is gone, or an HTTP server that ended.
+async fn serve(
+    router: &mut Router,
+    inbound: &mut mpsc::Receiver<canens_matrix::Incoming>,
+    sync: &mut SyncLoop,
+    health: &Health,
+    stop: &mut (impl Future<Output = ()> + Unpin),
+    server_ended: &mut oneshot::Receiver<()>,
+) -> Result<()> {
+    let mut supervisor = Supervisor::default();
+    let mut restart_at: Option<tokio::time::Instant> = None;
+    let mut outcome = Ok(());
+    loop {
+        tokio::select! {
+            Some(incoming) = inbound.recv() => router.dispatch(incoming).await,
+            exit = router.next_exit() => router.handle_exit(exit).await,
+            event = sync.next_event() => {
+                let Some(event) = event else {
+                    outcome = Err(anyhow!("the sync service ended"));
+                    break;
+                };
+                let verdict = supervisor.on_event(&event);
+                health.set_ready(verdict.ready);
+                restart_at = verdict.restart_in.map(|wait| tokio::time::Instant::now() + wait);
+                match &event {
+                    SyncEvent::Running => tracing::info!("the sync is running"),
+                    SyncEvent::Offline => tracing::warn!("the sync is offline"),
+                    SyncEvent::Failed(why) => tracing::error!(
+                        error = %why,
+                        wait = ?verdict.restart_in,
+                        "the sync stopped; it will restart"
+                    ),
+                }
+            }
+            () = async {
+                match restart_at {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                restart_at = None;
+                sync.restart().await;
+            }
+            _ = &mut *server_ended => {
+                tracing::error!("the HTTP server stopped; shutting down");
+                outcome = Err(anyhow!("the HTTP server stopped"));
+                break;
+            }
+            () = &mut *stop => break,
+        }
+    }
+    outcome
 }
 
 /// The dependencies every room actor gets, wired from the configuration.
@@ -282,6 +354,14 @@ fn now_ms() -> u64 {
         .ok()
         .and_then(|d| u64::try_from(d.as_millis()).ok())
         .unwrap_or(0)
+}
+
+/// [`ensure_writable_dir`] on the blocking thread pool.
+pub(crate) async fn ensure_writable_dir_async(dir: &Path) -> Result<()> {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || ensure_writable_dir(&dir))
+        .await
+        .context("checking the data directory")?
 }
 
 /// Creates the data directory if needed and checks that this process can

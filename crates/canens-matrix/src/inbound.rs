@@ -295,6 +295,12 @@ async fn handle(ev: OriginalSyncRoomMessageEvent, room: Room, st: &HandlerState)
         rules: rules_from_json(rules_raw.as_deref()),
         command,
     };
-    // A closed channel means shutdown: drop the message.
+    // A closed channel means shutdown: drop the message. A full one makes
+    // this handler, and with it the sync, wait: no command is dropped.
+    let incoming = match st.tx.try_send(incoming) {
+        Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => return,
+        Err(mpsc::error::TrySendError::Full(incoming)) => incoming,
+    };
+    tracing::warn!("the command queue is full; the sync waits for the router");
     let _ = st.tx.send(incoming).await;
 }

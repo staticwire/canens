@@ -622,6 +622,27 @@ mod tests {
     }
 
     #[test]
+    fn unknown_keys_are_rejected_in_every_section() {
+        let dir = tempfile::tempdir().unwrap();
+        for section in [
+            "matrix",
+            "http",
+            "log",
+            "limits",
+            "playback",
+            "youtube",
+            "audio",
+            "http_source",
+            "invites",
+            "paths",
+        ] {
+            let path = write_file(&dir, "c.toml", &format!("[{section}]\nnot_a_key = 1\n"));
+            let err = load(Some(&path), &env(&minimal())).unwrap_err();
+            assert!(err.to_string().contains("not_a_key"), "{section}: {err}");
+        }
+    }
+
+    #[test]
     fn unrelated_top_level_variables_are_ignored() {
         // Kubernetes sets `CANENS_PORT` and the like for a service named canens.
         let mut vars = minimal();
