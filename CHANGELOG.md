@@ -9,4 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Cargo workspace, lint configuration and CI.
+- Cargo workspace, toolchain pin, lint configuration, license and public-safety
+  checks, and CI.
+- Core domain: Matrix identifiers, tracks, a per-room FIFO queue with limits,
+  repeat modes and history, room settings, the permission model and the chat
+  command parser.
+- SQLite store for room state and playlists, with migrations.
+- Configuration from `canens.toml`, `CANENS_*` environment variables and
+  `*_FILE` secrets, with validation and redacted errors.
+- HTTP health (`/healthz`, `/readyz`) and metrics endpoints, and the `canens run`
+  and `canens healthcheck` commands.
+- Container image (ffmpeg, Deno and yt-dlp included, non-root, read-only root
+  filesystem) with publishing and automated yt-dlp update workflows.

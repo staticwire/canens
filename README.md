@@ -21,24 +21,30 @@ publishes the image. Put the bot's Matrix password in `./secrets/matrix_password
 (readable by uid 10001), then:
 
 ```sh
-mkdir -p data
 docker run -d --name canens --restart unless-stopped \
   --read-only --tmpfs /tmp:exec \
   -p 127.0.0.1:8080:8080 \
-  -v "$PWD/data:/data" \
+  -v canens-data:/data \
   -v "$PWD/secrets/matrix_password:/run/secrets/matrix_password:ro" \
   -e CANENS_MATRIX__HOMESERVER=https://matrix.example.org \
   -e CANENS_MATRIX__USER=@canens:example.org \
   -e CANENS_MATRIX__PASSWORD_FILE=/run/secrets/matrix_password \
-  ghcr.io/OWNER/canens:latest
+  ghcr.io/OWNER/canens:edge
 ```
+
+The `edge` tag follows the main branch; `latest` appears with the first
+release (v0.1.0). The named volume `canens-data` is initialised from the image,
+so it is writable by the container user. To keep the state in a host directory
+instead, create it and hand it to uid 10001 first
+(`mkdir data && sudo chown 10001:10001 data`), then use `-v "$PWD/data:/data"`.
 
 The same setup as Docker Compose is in [compose.example.yaml](compose.example.yaml).
 Optionally mount a config file at `/config/canens.toml` (see
 [canens.example.toml](canens.example.toml)); every setting can also be given as a
 `CANENS_<SECTION>__<KEY>` environment variable, and secrets can be passed with the
 `*_FILE` variant. The image runs as uid 10001; `/data` holds the state and must be
-writable by that user. The `edge` tag follows the main branch.
+writable by that user (`canens run` exits with an error naming the directory
+otherwise).
 
 The root filesystem can stay read-only, but `/tmp` must be a tmpfs mounted with
 `exec` (yt-dlp unpacks itself there and Deno keeps its cache there; the image sets

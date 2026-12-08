@@ -4,3 +4,7 @@
 /cache
 *.sqlite*
 .env
+# Operator files copied from the examples; they may hold secrets.
+/secrets/
+/canens.toml
+/compose.yaml

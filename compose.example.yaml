@@ -1,9 +1,13 @@
-# Copy to compose.yaml, adjust canens.toml and the secret files, then run:
+# Copy this file to compose.yaml and canens.example.toml to canens.toml first
+# (if ./canens.toml is missing, Docker creates a directory in its place and
+# canens refuses to start). Put the Matrix password in
+# ./secrets/matrix_password, then run:
 #   docker compose up -d
 services:
   canens:
     # Replace OWNER with the lowercase GitHub owner that publishes the image.
-    image: ghcr.io/OWNER/canens:latest
+    # `edge` follows the main branch; `latest` appears with the first release.
+    image: ghcr.io/OWNER/canens:edge
     restart: unless-stopped
     read_only: true
     # exec is required: yt-dlp unpacks itself into /tmp and runs from there.
@@ -14,7 +18,9 @@ services:
       # if the API must be reachable from elsewhere.
       - "127.0.0.1:8080:8080"
     volumes:
-      - ./data:/data
+      # A named volume is initialised from the image, so /data is owned by
+      # the container user (uid 10001) and writable.
+      - canens-data:/data
       - ./canens.toml:/config/canens.toml:ro
       # Optional, not needed today: yt-dlp and Deno caches live under /tmp.
       # - ./cache:/cache
@@ -24,6 +30,9 @@ services:
       CANENS_MATRIX__PASSWORD_FILE: /run/secrets/matrix_password
     secrets:
       - matrix_password
+
+volumes:
+  canens-data:
 
 secrets:
   matrix_password:

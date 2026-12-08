@@ -18,3 +18,26 @@ Guidelines:
 - Never commit secrets, personal paths or internal domains; use `example.org`
   in examples.
 - By contributing you agree that your work is licensed under AGPL-3.0-or-later.
+
+## Toolchain
+
+The Rust version is pinned in three places that must be bumped together:
+`channel` in `rust-toolchain.toml`, `rust-version` in the workspace
+`Cargo.toml`, and the `rust:<version>-trixie` builder image in
+`docker/Dockerfile`.
+
+## Repository settings
+
+The scheduled yt-dlp update workflow opens pull requests with the built-in
+`GITHUB_TOKEN`. Enable **Settings > Actions > General > Workflow permissions >
+Allow GitHub Actions to create and approve pull requests**, otherwise the
+workflow fails when it tries to open the pull request.
+
+## Releasing
+
+1. Bump `version` in every `crates/*/Cargo.toml` (and the matching `version`
+   of the internal path dependencies), run `cargo check --workspace` to update
+   `Cargo.lock`, and commit.
+2. Move the `Unreleased` entries in `CHANGELOG.md` under the new version.
+3. Tag the commit as `vX.Y.Z` and push the tag; the image workflow publishes
+   the release image and moves `latest`.
