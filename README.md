@@ -51,6 +51,33 @@ The root filesystem can stay read-only, but `/tmp` must be a tmpfs mounted with
 `XDG_CACHE_HOME=/tmp/cache` and `DENO_DIR=/tmp/cache/deno`). Mounting a volume at
 `/cache` is optional; later versions may use it.
 
+## Verifying the image
+
+Every published image index carries SLSA v1 build provenance and an SPDX SBOM,
+both as GitHub artifact attestations, and a keyless cosign signature. All three
+are made by the reusable workflow `.github/workflows/build-image.yml`, which
+gives SLSA Build Level 3. Replace `OWNER/REPO` with the repository that
+publishes the image, and verify the digest that you then pin:
+
+```sh
+IMAGE=ghcr.io/OWNER/canens
+DIGEST=$(docker buildx imagetools inspect "$IMAGE:edge" --format '{{json .Manifest.Digest}}' | tr -d '"')
+
+gh attestation verify "oci://$IMAGE@$DIGEST" --repo OWNER/REPO \
+  --signer-workflow OWNER/REPO/.github/workflows/build-image.yml \
+  --deny-self-hosted-runners
+
+cosign verify "$IMAGE@$DIGEST" \
+  --certificate-identity-regexp '^https://github\.com/OWNER/REPO/\.github/workflows/build-image\.yml@refs/(heads/main|tags/v.+)$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+Add `--source-ref refs/tags/vX.Y.Z` to `gh attestation verify` to require a
+given release, and `--predicate-type https://spdx.dev/Document/v2.3` to check
+the SBOM attestation. The bundled yt-dlp comes from the
+`ghcr.io/staticwire/yt-dlp-docker` image, whose own provenance is verified
+before its digest is pinned in `docker/yt-dlp.version`.
+
 ## Building
 
 ```sh
