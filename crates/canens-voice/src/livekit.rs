@@ -136,10 +136,23 @@ impl VoiceTransport for LiveKitTransport {
             Ok(call) => call,
             Err(err) if self.format == CallFormat::Msc && slot_is_closed(&err.to_string()) => {
                 self.start_call(&joined, room).await?;
-                LiveKitCall::join(&joined, options).await.map_err(|err| {
-                    tracing::warn!(room = room.as_str(), error = %err, "joining the call failed");
-                    join_error(&err.to_string())
-                })?
+                // The opened slot reaches the sync feeder a moment later.
+                let mut attempt = 1;
+                loop {
+                    match LiveKitCall::join(&joined, options.clone()).await {
+                        Ok(call) => break call,
+                        Err(err)
+                            if attempt < SLOT_JOIN_ATTEMPTS && slot_is_closed(&err.to_string()) =>
+                        {
+                            attempt += 1;
+                            tokio::time::sleep(SLOT_JOIN_PAUSE).await;
+                        }
+                        Err(err) => {
+                            tracing::warn!(room = room.as_str(), error = %err, "joining the call failed");
+                            return Err(join_error(&err.to_string()));
+                        }
+                    }
+                }
             }
             Err(err) => {
                 tracing::warn!(room = room.as_str(), error = %err, "joining the call failed");
@@ -364,6 +377,11 @@ async fn drive(
         tracing::debug!(room = room.as_str(), "session dropped; left the call");
     }
 }
+
+/// Joins tried after opening a slot, until its state is visible.
+const SLOT_JOIN_ATTEMPTS: u32 = 3;
+/// Pause between those joins.
+const SLOT_JOIN_PAUSE: std::time::Duration = std::time::Duration::from_secs(1);
 
 const CONNECTION_LOST: &str = "lost the connection to the call";
 

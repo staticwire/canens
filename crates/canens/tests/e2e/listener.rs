@@ -39,8 +39,6 @@ const MEASURE_EVERY: Duration = Duration::from_millis(500);
 const STREAM_WAIT: Duration = Duration::from_secs(60);
 /// Longest wait for a clean window of tone once the stream runs.
 const TONE_WAIT: Duration = Duration::from_secs(45);
-/// Longest wait for a member to show up in the roster after its stream began.
-const ROSTER_WAIT: Duration = Duration::from_secs(5);
 /// Longest silence of the frame stream before the track is fetched again.
 const STALL: Duration = Duration::from_secs(5);
 /// Power at 440 Hz must exceed power at 1000 Hz at least this many times.
@@ -247,44 +245,40 @@ impl Call {
 
     /// Waits for a microphone stream of another member and returns the
     /// member and its user.
+    ///
+    /// The roster is scanned first, because a stream that was live before
+    /// the join produces no event; it is scanned again after a lagged
+    /// receiver and once a second while waiting.
     pub async fn wait_for_stream(&mut self) -> Result<(String, OwnedUserId)> {
         let deadline = Instant::now() + STREAM_WAIT;
         loop {
-            let event = match timeout_at(deadline, self.events.recv()).await {
-                Err(_) => bail!("no stream started within {STREAM_WAIT:?}"),
-                Ok(Err(RecvError::Lagged(_))) => continue,
+            if let Some(found) = self.streaming_member()? {
+                return Ok(found);
+            }
+            let slice = (Instant::now() + Duration::from_secs(1)).min(deadline);
+            match timeout_at(slice, self.events.recv()).await {
+                Err(_) if Instant::now() >= deadline => {
+                    bail!("no stream started within {STREAM_WAIT:?}")
+                }
                 Ok(Err(RecvError::Closed)) => bail!("the call ended before a stream started"),
-                Ok(Ok(event)) => event,
-            };
-            let CallEvent::StreamStarted {
-                member_id,
-                kind: MediaStreamKind::Microphone,
-            } = event
-            else {
-                continue;
-            };
-            let Some(peer) = self.find_remote(&member_id).await else {
-                continue;
-            };
-            let user = UserId::parse(&peer.user_id).context("parsing the streaming user")?;
-            return Ok((member_id, user));
+                // A timeout slice, a lag or any event: look at the roster.
+                _ => {}
+            }
         }
     }
 
-    /// The roster entry of `member_id`, which may trail the stream event.
-    async fn find_remote(&self, member_id: &str) -> Option<matrix_rtc_call_sdk::Participant> {
-        let deadline = Instant::now() + ROSTER_WAIT;
-        loop {
-            let found = self
-                .call
-                .participants()
-                .into_iter()
-                .find(|p| p.member_id == member_id && !p.is_local);
-            if found.is_some() || Instant::now() >= deadline {
-                return found;
-            }
-            sleep(Duration::from_millis(100)).await;
-        }
+    /// A remote member that publishes a microphone stream right now.
+    fn streaming_member(&self) -> Result<Option<(String, OwnedUserId)>> {
+        let Some(peer) = self.call.participants().into_iter().find(|p| {
+            !p.is_local
+                && p.streams
+                    .iter()
+                    .any(|s| s.kind == MediaStreamKind::Microphone)
+        }) else {
+            return Ok(None);
+        };
+        let user = UserId::parse(&peer.user_id).context("parsing the streaming user")?;
+        Ok(Some((peer.member_id, user)))
     }
 
     /// Collects the audio of `member` until a `WINDOW` of it carries the
