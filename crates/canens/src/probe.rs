@@ -15,12 +15,29 @@ use canens::config;
 use canens::sources::{self, RegistrySource};
 use canens_audio::{AudioSink, Driver, DriverEvent, FRAME_SAMPLES, Frame, SinkClosed};
 use canens_core::{EntryId, PlayerEffect, PlayerInput, QueueEntry, TrackRef, UserId};
-use canens_providers::Item;
+use canens_providers::{Item, ProviderError, youtube::SIGN_IN_REQUIRED};
 use time::OffsetDateTime;
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep_until};
 use url::Url;
+
+/// Exit status when a bot check refused the probe; the link and the
+/// code paths behind it were not tested.
+pub const EXIT_BOT_CHECK: u8 = 3;
+
+/// The source refused the probe with a bot check (it asks to sign in), so
+/// nothing was played; this says nothing about whether playback works.
+#[derive(Debug)]
+pub struct BotCheck;
+
+impl std::fmt::Display for BotCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(SIGN_IN_REQUIRED)
+    }
+}
+
+impl std::error::Error for BotCheck {}
 
 /// Default probe length in seconds.
 pub const DEFAULT_SECONDS: u32 = 5;
@@ -129,7 +146,12 @@ pub async fn run(config_path: &Path, input: &str, seconds: u32) -> Result<()> {
     let resolved = registry
         .resolve(&url, &sources::resolve_limits(&cfg))
         .await
-        .map_err(|e| anyhow!("resolving failed: {e}"))?;
+        .map_err(|e| match e {
+            ProviderError::Unavailable(reason) if reason == SIGN_IN_REQUIRED => {
+                anyhow::Error::new(BotCheck)
+            }
+            e => anyhow!("resolving failed: {e}"),
+        })?;
     let track = match resolved.items.first() {
         Some(Item::Ready(track)) => track.clone(),
         Some(Item::Unresolved { .. }) => bail!("the first track has no playable source"),
@@ -290,6 +312,9 @@ fn verdict(levels: &Levels, expected: u32, outcome: &Outcome) -> Result<()> {
     let wanted = f64::from(expected) / f64::from(FRAMES_PER_SECOND);
     if u64::from(levels.frames) * 100 < u64::from(expected) * u64::from(MIN_FRAMES_PERCENT) {
         match outcome {
+            Outcome::Failed(reason) if reason.contains(SIGN_IN_REQUIRED) => {
+                return Err(anyhow::Error::new(BotCheck));
+            }
             Outcome::Failed(reason) => bail!("playback failed after {got:.2} s: {reason}"),
             Outcome::Ended => bail!("the track ended after {got:.2} s of the {wanted:.0} s probe"),
             Outcome::TimedOut(budget) => bail!(
@@ -348,6 +373,10 @@ mod tests {
         assert!(err.to_string().contains("ended"), "{err}");
         let err = verdict(&loud, 200, &Outcome::Failed("the stream stalled".into())).unwrap_err();
         assert!(err.to_string().contains("the stream stalled"), "{err}");
+        let bot_check = Outcome::Failed(format!("the source is unavailable: {SIGN_IN_REQUIRED}"));
+        let err = verdict(&loud, 200, &bot_check).unwrap_err();
+        assert!(err.downcast_ref::<BotCheck>().is_some(), "{err}");
+        assert_eq!(err.to_string(), SIGN_IN_REQUIRED);
 
         let mut quiet = Levels::default();
         for _ in 0..100 {

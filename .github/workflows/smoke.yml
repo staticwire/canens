@@ -31,10 +31,18 @@ jobs:
           docker build -f docker/Dockerfile
           --build-arg YT_DLP_VERSION="$(tr -d '[:space:]' < docker/yt-dlp.version)"
           -t canens:smoke .
+      # YouTube's bot check often refuses runner addresses; probe exits 3 then,
+      # and the step reports a warning, because nothing was played
       - name: Probe YouTube
-        run: >
-          docker run --rm --read-only --tmpfs /tmp:exec canens:smoke
-          probe 'https://www.youtube.com/watch?v=jNQXAC9IVRw' --seconds 10
+        run: |
+          status=0
+          docker run --rm --read-only --tmpfs /tmp:exec canens:smoke \
+            probe 'https://www.youtube.com/watch?v=jNQXAC9IVRw' --seconds 10 || status=$?
+          if [ "$status" -eq 3 ]; then
+            echo "::warning title=YouTube bot check::YouTube asked the runner to sign in; playback was not tested"
+            exit 0
+          fi
+          exit "$status"
       - name: Probe radio
         if: ${{ !cancelled() }}
         run: >
