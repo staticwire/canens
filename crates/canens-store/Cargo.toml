@@ -7,3 +7,14 @@ publish = false
 
 [lints]
 workspace = true
+
+[dependencies]
+canens-core = { path = "../canens-core", version = "0.0.0" }
+serde_json.workspace = true
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
+thiserror.workspace = true
+time.workspace = true
+tokio = { version = "1", features = ["rt", "macros"] }
+
+[dev-dependencies]
+tempfile = "3"
