@@ -13,9 +13,12 @@
 #   5. yt-dlp (version pinned in docker/yt-dlp.version), always the top layer
 # Bumping yt-dlp therefore rebuilds and re-pushes only the last layer.
 
-# Tags of the upstream tool images (see below); these must precede every FROM.
+# References of the upstream tool images (see below); these must precede every
+# FROM. FFMPEG_VERSION and DENO_VERSION hold "<tag>@sha256:<index digest>", so
+# a bump changes one file and the image is pinned by digest.
 ARG FFMPEG_VERSION
 ARG DENO_VERSION
+ARG YT_DLP_VERSION
 
 # Keep the Rust version in step with rust-toolchain.toml and rust-version in
 # Cargo.toml.
@@ -30,32 +33,15 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked -p canens \
     && cp target/release/canens /canens
 
-# The yt-dlp stage reuses the builder base image (curl is present, no apt
-# needed) so the runtime image carries no download tooling. The version arrives
-# as a build arg, which keeps its cache key independent.
-FROM rust:1.100-trixie AS yt-dlp
-ARG TARGETARCH
-ARG YT_DLP_VERSION
-# Verified against the SHA2-256SUMS file published with the release.
-RUN set -eu; \
-    : "${TARGETARCH:?}" "${YT_DLP_VERSION:?}"; \
-    case "${TARGETARCH}" in \
-        amd64) asset=yt-dlp_linux ;; \
-        arm64) asset=yt-dlp_linux_aarch64 ;; \
-        *) echo "unsupported architecture: ${TARGETARCH}" >&2; exit 1 ;; \
-    esac; \
-    base="https://github.com/yt-dlp/yt-dlp/releases/download/${YT_DLP_VERSION}"; \
-    mkdir /dl /out; cd /dl; \
-    curl -fsSL -O "${base}/${asset}"; \
-    curl -fsSL -O "${base}/SHA2-256SUMS"; \
-    grep " ${asset}\$" SHA2-256SUMS | sha256sum -c -; \
-    install -m 0755 "${asset}" /out/yt-dlp
-
-# Upstream images that supply tools to the runtime image. The tags come from
-# docker/*.version. FFmpeg has no official image; mwader/static-ffmpeg is a
+# Upstream images that supply tools to the runtime image. The references come
+# from docker/*.version. FFmpeg has no official image; mwader/static-ffmpeg is a
 # widely used static build (multi-arch). Deno publishes an official bin image.
+# yt-dlp comes from a separate image built by the yt-dlp-image repository
+# (github.com/staticwire/yt-dlp-image) from the official standalone binary,
+# verified against the upstream SHA2-256SUMS.
 FROM mwader/static-ffmpeg:${FFMPEG_VERSION} AS ffmpeg
 FROM denoland/deno:bin-${DENO_VERSION} AS deno
+FROM ghcr.io/staticwire/yt-dlp-image:${YT_DLP_VERSION} AS yt-dlp
 
 FROM debian:trixie-slim AS runtime
 
@@ -78,7 +64,7 @@ COPY --from=builder /canens /usr/local/bin/canens
 COPY --from=deno /deno /usr/local/bin/deno
 
 # Layer 5 (last): yt-dlp.
-COPY --from=yt-dlp /out/yt-dlp /usr/local/bin/yt-dlp
+COPY --from=yt-dlp /yt-dlp /usr/local/bin/yt-dlp
 
 # The root filesystem is read-only at runtime: send yt-dlp and Deno caches to
 # /tmp (mount it as tmpfs with exec, yt-dlp unpacks itself there).

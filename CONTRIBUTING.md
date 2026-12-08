@@ -33,6 +33,13 @@ The scheduled yt-dlp update workflow opens pull requests with the built-in
 Allow GitHub Actions to create and approve pull requests**, otherwise the
 workflow fails when it tries to open the pull request.
 
+The yt-dlp binary comes from the `ghcr.io/staticwire/yt-dlp-image` package,
+built by the separate yt-dlp-image repository. While that package is private,
+open its **Package settings > Manage Actions access** and grant this
+repository read access; otherwise the CI docker job, the image workflow and the
+update workflow cannot pull it. The workflows log in to `ghcr.io` with the
+built-in `GITHUB_TOKEN` and request `packages: read`.
+
 ## Releasing
 
 1. Bump `version` in every `crates/*/Cargo.toml` (and the matching `version`

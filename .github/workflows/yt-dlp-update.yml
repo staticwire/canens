@@ -9,6 +9,7 @@ permissions:
   contents: write
   pull-requests: write
   actions: write
+  packages: read
 
 # The checkout step is inlined (see ci.yml for the reason).
 jobs:
@@ -25,6 +26,11 @@ jobs:
           git init .
           git fetch --depth 1 "${SERVER/https:\/\//https://x-access-token:${TOKEN}@}/${REPO}" "${SHA}"
           git checkout --detach FETCH_HEAD
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
       - name: Open a pull request for a new yt-dlp release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -41,6 +47,11 @@ jobs:
           current="$(tr -d '[:space:]' < docker/yt-dlp.version)"
           if [[ "${latest}" == "${current}" ]]; then
             echo "yt-dlp ${current} is up to date."
+            exit 0
+          fi
+          # The image is published by the yt-dlp-image repository; wait for it.
+          if ! docker buildx imagetools inspect "ghcr.io/staticwire/yt-dlp-image:${latest}" > /dev/null 2>&1; then
+            echo "ghcr.io/staticwire/yt-dlp-image:${latest} is not published yet; retrying tomorrow."
             exit 0
           fi
           branch="deps/yt-dlp-${latest}"

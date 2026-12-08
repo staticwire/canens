@@ -107,6 +107,11 @@ jobs:
       - run: scripts/check-spdx.sh && scripts/check-public.sh
   docker:
     runs-on: ubuntu-24.04
+    # packages: read pulls the yt-dlp-image package (private until the
+    # repositories go public; see CONTRIBUTING.md).
+    permissions:
+      contents: read
+      packages: read
     steps:
       - name: Checkout
         env:
@@ -118,6 +123,11 @@ jobs:
           git init .
           git fetch --depth 1 "${SERVER/https:\/\//https://x-access-token:${TOKEN}@}/${REPO}" "${SHA}"
           git checkout --detach FETCH_HEAD
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
       - name: Build image (amd64, no push)
         run: >
           docker build -f docker/Dockerfile
