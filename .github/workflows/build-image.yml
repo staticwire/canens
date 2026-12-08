@@ -166,7 +166,10 @@ jobs:
           META_JSON: ${{ steps.meta.outputs.json }}
         run: |
           mapfile -t tag_args < <(jq -r '.tags[] | "-t", .' <<<"$META_JSON")
-          mapfile -t sources < <(printf '%s@sha256:%s\n' "$IMAGE" *)
+          sources=()
+          for digest_file in *; do
+            sources+=("$IMAGE@sha256:$digest_file")
+          done
           if ((${#sources[@]} != 2)); then
             echo "::error::Expected 2 platform digests, got ${#sources[@]}"
             exit 1
