@@ -18,8 +18,8 @@
 //!   until `Unsuspend`, so `Started` is reported while paused.
 //! - `Position` after every second of audio delivered to the sink, counted
 //!   from the offset the pipeline was opened at.
-//! - `Ended` and `Failed` from the decoder; a closed sink is a `Failed` with
-//!   the reason `voice disconnected`. Reasons are short and never include a
+//! - `Ended` and `Failed` from the decoder; a closed sink is reported as
+//!   `SinkClosed`, not as a failure of the track. Reasons are short and never include a
 //!   URL.
 //!
 //! A stream reopened by `Restart` or after a long pause is resolved again
@@ -60,8 +60,6 @@ pub const EVENT_CAPACITY: usize = 64;
 const FRAMES_PER_REPORT: u64 = 100;
 /// Volume the gain starts at.
 const INITIAL_VOLUME: u8 = 100;
-/// Failure reason when the sink is closed.
-const VOICE_DISCONNECTED: &str = "voice disconnected";
 
 /// Resolves a track into a playable stream. The `canens` binary adapts the
 /// provider registry to it.
@@ -101,6 +99,9 @@ pub enum DriverEvent {
     Input(PlayerInput),
     /// A live stream announced a new title.
     IcyTitle { entry: EntryId, title: String },
+    /// The sink is closed, so the call is lost; `entry` was playing. This
+    /// is not a failure of the track and never reaches `Player::handle`.
+    SinkClosed { entry: EntryId },
 }
 
 enum Command {
@@ -559,7 +560,7 @@ impl Driver {
         self.gain.apply(&mut frame);
         if self.sink.send(frame).await.is_err() {
             self.stop_pipeline().await;
-            self.fail(entry, VOICE_DISCONNECTED.to_owned()).await;
+            self.emit(DriverEvent::SinkClosed { entry }).await;
             return;
         }
         active.frames += 1;

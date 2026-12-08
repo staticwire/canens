@@ -40,12 +40,11 @@ const SECRET_KEYS: [(&str, &str); 6] = [
 /// Environment keys (lowercase, dotted) whose values are parsed as
 /// TOML-like structured values. Everything else is kept as a plain string, so
 /// a numeric-looking password stays a string.
-const STRUCTURED_KEYS: [&str; 9] = [
+const STRUCTURED_KEYS: [&str; 8] = [
     "admins",
     "invites.allow_users",
     "invites.allow_servers",
     "youtube.enabled",
-    "youtube.self_update",
     "http_source.enabled",
     "http_source.allow_private_networks",
     "playback.default_volume",
@@ -130,6 +129,7 @@ pub enum MembershipFormat {
 
 /// Matrix account and homeserver.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MatrixConfig {
     pub homeserver: Url,
     pub user: String,
@@ -147,7 +147,7 @@ pub struct MatrixConfig {
 
 /// HTTP listener.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct HttpConfig {
     pub bind: SocketAddr,
 }
@@ -171,7 +171,7 @@ pub enum LogFormat {
 
 /// Logging.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct LogConfig {
     pub format: LogFormat,
     pub level: String,
@@ -188,7 +188,7 @@ impl Default for LogConfig {
 
 /// Playback defaults.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PlaybackConfig {
     pub prefix: String,
     pub default_volume: u8,
@@ -213,7 +213,7 @@ impl Default for PlaybackConfig {
 
 /// `YouTube` source settings.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct YoutubeConfig {
     pub enabled: bool,
     /// Path or name of the `yt-dlp` program.
@@ -221,7 +221,6 @@ pub struct YoutubeConfig {
     /// Content of a Netscape-format `cookies.txt`, not a path.
     pub cookies: Option<Secret>,
     pub po_token: Option<Secret>,
-    pub self_update: bool,
     /// Time limit for resolving a link.
     #[serde(with = "humantime_serde")]
     pub resolve_timeout: Duration,
@@ -237,7 +236,6 @@ impl Default for YoutubeConfig {
             program: PathBuf::from("yt-dlp"),
             cookies: None,
             po_token: None,
-            self_update: false,
             resolve_timeout: Duration::from_secs(60),
             stream_timeout: Duration::from_secs(30),
         }
@@ -246,7 +244,7 @@ impl Default for YoutubeConfig {
 
 /// Audio decoding.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct AudioConfig {
     /// Longest wait for the first audio of a stream.
     #[serde(with = "humantime_serde")]
@@ -274,7 +272,7 @@ impl Default for AudioConfig {
 
 /// Direct HTTP(S) streams and radio stations.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct HttpSourceConfig {
     pub enabled: bool,
     /// Whether links may point into loopback, private and other internal
@@ -305,9 +303,22 @@ pub struct SourcesConfig {
     pub limits: Limits,
 }
 
+impl Config {
+    /// The source settings of this configuration.
+    #[must_use]
+    pub fn sources(&self) -> SourcesConfig {
+        SourcesConfig {
+            audio: self.audio.clone(),
+            http_source: self.http_source.clone(),
+            youtube: self.youtube.clone(),
+            limits: self.limits.clone(),
+        }
+    }
+}
+
 /// Who may invite the bot to rooms.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct InviteConfig {
     pub allow_users: Vec<UserId>,
     pub allow_servers: Vec<String>,
@@ -315,7 +326,7 @@ pub struct InviteConfig {
 
 /// Persistent directories.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct PathsConfig {
     pub data: PathBuf,
     pub cache: PathBuf,
@@ -497,6 +508,7 @@ fn convert_figment_error(err: &figment::Error, secrets: &[String]) -> ConfigErro
             Kind::InvalidType(_, expected) => format!("invalid type, expected {expected}"),
             Kind::InvalidValue(_, expected) => format!("invalid value, expected {expected}"),
             Kind::InvalidLength(_, expected) => format!("invalid length, expected {expected}"),
+            Kind::UnknownField(name, _) => format!("unknown setting `{name}`"),
             Kind::UnknownVariant(_, expected) => {
                 format!("unknown variant, expected one of {expected:?}")
             }
@@ -600,6 +612,47 @@ mod tests {
     }
 
     #[test]
+    fn self_update_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_file(&dir, "canens.toml", "[youtube]\nself_update = true\n");
+        let err = load(Some(&path), &env(&minimal())).unwrap_err();
+        assert!(err.to_string().contains("self_update"), "{err}");
+        let err = load_sources(Some(&path), &HashMap::new()).unwrap_err();
+        assert!(err.to_string().contains("self_update"), "{err}");
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected_in_every_section() {
+        let dir = tempfile::tempdir().unwrap();
+        for section in [
+            "matrix",
+            "http",
+            "log",
+            "limits",
+            "playback",
+            "youtube",
+            "audio",
+            "http_source",
+            "invites",
+            "paths",
+        ] {
+            let path = write_file(&dir, "c.toml", &format!("[{section}]\nnot_a_key = 1\n"));
+            let err = load(Some(&path), &env(&minimal())).unwrap_err();
+            assert!(err.to_string().contains("not_a_key"), "{section}: {err}");
+        }
+    }
+
+    #[test]
+    fn unrelated_top_level_variables_are_ignored() {
+        // Kubernetes sets `CANENS_PORT` and the like for a service named canens.
+        let mut vars = minimal();
+        vars.push(("CANENS_SERVICE_HOST", "10.0.0.1"));
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.toml");
+        load(Some(&missing), &env(&vars)).unwrap();
+    }
+
+    #[test]
     fn defaults_without_file() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("absent.toml");
@@ -615,7 +668,6 @@ mod tests {
         assert_eq!(cfg.matrix.membership_format, MembershipFormat::RoomState);
         assert_eq!(cfg.limits, Limits::default());
         assert!(cfg.youtube.enabled);
-        assert!(!cfg.youtube.self_update);
         assert!(cfg.youtube.cookies.is_none());
         assert_eq!(cfg.admins.len(), 0);
         assert_eq!(cfg.invites.allow_users.len(), 0);

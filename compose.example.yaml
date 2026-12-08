@@ -3,11 +3,16 @@
 # canens refuses to start). Put the Matrix password in
 # ./secrets/matrix_password, then run:
 #   docker compose up -d
+# The first start writes the encryption recovery key to /data/recovery-key.txt.
+# Save a copy outside the container. Check the setup with:
+#   docker compose exec canens canens doctor
 services:
   canens:
     # `edge` follows the main branch; `latest` appears with the first release.
     image: staticwire/canens:edge
     restart: unless-stopped
+    # Time to leave every call before Docker kills the bot (the default is 10 s).
+    stop_grace_period: 30s
     read_only: true
     # exec is required: yt-dlp unpacks itself into /tmp and runs from there.
     tmpfs:
@@ -17,8 +22,9 @@ services:
       # if the API must be reachable from elsewhere.
       - "127.0.0.1:8080:8080"
     volumes:
-      # A named volume is initialised from the image, so /data is owned by
-      # the container user (uid 10001) and writable.
+      # Database, Matrix session, crypto store and recovery key. A named volume
+      # is initialised from the image, so /data is owned by the container user
+      # (uid 10001) and writable.
       - canens-data:/data
       - ./canens.toml:/config/canens.toml:ro
       # Optional, not needed today: yt-dlp and Deno caches live under /tmp.

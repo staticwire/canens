@@ -11,6 +11,9 @@ use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use prometheus_client::encoding::text::encode;
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::family::Family;
+use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::info::Info;
 use prometheus_client::registry::Registry;
 
@@ -38,6 +41,11 @@ impl Health {
 #[derive(Debug, Clone)]
 pub struct Metrics {
     registry: Arc<Registry>,
+    active_calls: Gauge,
+    queued_entries: Gauge,
+    provider_errors: Family<Vec<(String, String)>, Counter>,
+    track_failures: Counter,
+    actor_restarts: Counter,
 }
 
 impl Metrics {
@@ -50,9 +58,76 @@ impl Metrics {
             "Build information",
             Info::new(vec![("version".to_owned(), version.to_owned())]),
         );
+        let active_calls = Gauge::default();
+        registry.register(
+            "canens_active_calls",
+            "Calls the bot is in",
+            active_calls.clone(),
+        );
+        let queued_entries = Gauge::default();
+        registry.register(
+            "canens_queued_entries",
+            "Entries in room queues, including the current track",
+            queued_entries.clone(),
+        );
+        let provider_errors = Family::<Vec<(String, String)>, Counter>::default();
+        registry.register(
+            "canens_provider_errors",
+            "Errors of link providers",
+            provider_errors.clone(),
+        );
+        let track_failures = Counter::default();
+        registry.register(
+            "canens_track_failures",
+            "Tracks that could not be played",
+            track_failures.clone(),
+        );
+        let actor_restarts = Counter::default();
+        registry.register(
+            "canens_actor_restarts",
+            "Room actors restarted after a crash",
+            actor_restarts.clone(),
+        );
         Self {
             registry: Arc::new(registry),
+            active_calls,
+            queued_entries,
+            provider_errors,
+            track_failures,
+            actor_restarts,
         }
+    }
+
+    /// Gauge of calls the bot is in; the binary updates it.
+    #[must_use]
+    pub fn active_calls(&self) -> Gauge {
+        self.active_calls.clone()
+    }
+
+    /// Gauge of entries waiting in all room queues.
+    #[must_use]
+    pub fn queued_entries(&self) -> Gauge {
+        self.queued_entries.clone()
+    }
+
+    /// Counter of errors of `provider` (label `provider`).
+    #[must_use]
+    pub fn provider_errors(&self, provider: &str) -> Counter {
+        self.provider_errors
+            .get_or_create(&vec![("provider".to_owned(), provider.to_owned())])
+            .clone()
+    }
+
+    /// Counter of tracks that could not be played.
+    #[must_use]
+    pub fn track_failures(&self) -> Counter {
+        self.track_failures.clone()
+    }
+
+    /// Counter of room actors restarted after a crash.
+    #[must_use]
+    pub fn actor_restarts(&self) -> Counter {
+        self.actor_restarts.clone()
     }
 
     fn render(&self) -> Option<String> {

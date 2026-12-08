@@ -176,17 +176,21 @@ fn parse_command(text: &str) -> Result<Command, ParseError> {
             Ok(arg.to_owned())
         }
     };
-    match word.to_lowercase().as_str() {
-        "play" | "p" => text_arg("url or search query").map(Command::Play),
-        "playnext" | "insert" => text_arg("url or search query").map(Command::PlayNext),
+    let lowered = word.to_lowercase();
+    let Some(name) = canonical_name(&lowered) else {
+        return Err(ParseError::Unknown(word.to_owned()));
+    };
+    match name {
+        "play" => text_arg("url or search query").map(Command::Play),
+        "playnext" => text_arg("url or search query").map(Command::PlayNext),
         "playnow" => text_arg("url or search query").map(Command::PlayNow),
         "pause" => Ok(Command::Pause),
         "resume" => Ok(Command::Resume),
-        "skip" | "s" => match arg {
+        "skip" => match arg {
             "" => Ok(Command::Skip(None)),
             _ => parse_position("position", arg).map(|n| Command::Skip(Some(n))),
         },
-        "previous" | "back" => Ok(Command::Previous),
+        "previous" => Ok(Command::Previous),
         "seek" => {
             if arg.is_empty() {
                 return Err(ParseError::MissingArg("position"));
@@ -196,16 +200,16 @@ fn parse_command(text: &str) -> Result<Command, ParseError> {
         "stop" => Ok(Command::Stop),
         "join" => Ok(Command::Join),
         "leave" => Ok(Command::Leave),
-        "volume" | "vol" => match arg {
+        "volume" => match arg {
             "" => Ok(Command::Volume(None)),
             _ => parse_volume(arg).map(|v| Command::Volume(Some(v))),
         },
-        "nowplaying" | "np" => Ok(Command::NowPlaying),
-        "queue" | "q" => match arg {
+        "nowplaying" => Ok(Command::NowPlaying),
+        "queue" => match arg {
             "" => Ok(Command::Queue(None)),
             _ => parse_position("page", arg).map(|n| Command::Queue(Some(n))),
         },
-        "remove" | "rm" => parse_remove(arg).map(Command::Remove),
+        "remove" => parse_remove(arg).map(Command::Remove),
         "move" => parse_two_positions(arg).map(|(a, b)| Command::Move(a, b)),
         "swap" => parse_two_positions(arg).map(|(a, b)| Command::Swap(a, b)),
         "shuffle" => Ok(Command::Shuffle),
@@ -230,6 +234,187 @@ fn parse_command(text: &str) -> Result<Command, ParseError> {
         "help" => Ok(Command::Help(opt(arg))),
         _ => Err(ParseError::Unknown(word.to_owned())),
     }
+}
+
+/// One chat command word: the single source for the parser and for help.
+#[derive(Debug, Clone, Copy)]
+pub struct CommandInfo {
+    /// Canonical command word.
+    pub name: &'static str,
+    /// Accepted short forms.
+    pub aliases: &'static [&'static str],
+    /// Arguments, for example `<url or query>`.
+    pub usage: &'static str,
+    /// One-line description.
+    pub summary: &'static str,
+    /// Who may run it.
+    pub access: &'static str,
+}
+
+const fn info(
+    name: &'static str,
+    aliases: &'static [&'static str],
+    usage: &'static str,
+    summary: &'static str,
+    access: &'static str,
+) -> CommandInfo {
+    CommandInfo {
+        name,
+        aliases,
+        usage,
+        summary,
+        access,
+    }
+}
+
+/// Every command the parser accepts.
+pub const COMMANDS: &[CommandInfo] = &[
+    info(
+        "play",
+        &["p"],
+        "<url or query>",
+        "add to the end of the queue",
+        "queue.add",
+    ),
+    info(
+        "playnext",
+        &["insert"],
+        "<url or query>",
+        "add to the front of the queue",
+        "queue.manage_all",
+    ),
+    info(
+        "playnow",
+        &[],
+        "<url or query>",
+        "start right away",
+        "queue.manage_all",
+    ),
+    info("pause", &[], "", "pause playback", "playback.control_own"),
+    info("resume", &[], "", "resume playback", "playback.control_own"),
+    info(
+        "skip",
+        &["s"],
+        "[position]",
+        "skip the current track or jump ahead",
+        "playback.control_own",
+    ),
+    info(
+        "previous",
+        &["back"],
+        "",
+        "go back to the previous track",
+        "playback.control_own",
+    ),
+    info(
+        "seek",
+        &[],
+        "<time|+time|-time>",
+        "seek within the track",
+        "playback.control_own",
+    ),
+    info(
+        "stop",
+        &[],
+        "",
+        "stop and keep the queue empty",
+        "playback.control",
+    ),
+    info("join", &[], "", "join the voice call", "session.join"),
+    info("leave", &[], "", "leave the voice call", "session.leave"),
+    info(
+        "volume",
+        &["vol"],
+        "[0-150]",
+        "show or set the volume",
+        "anyone to show, playback.volume to set",
+    ),
+    info(
+        "nowplaying",
+        &["np"],
+        "",
+        "show the current track",
+        "anyone",
+    ),
+    info("queue", &["q"], "[page]", "show the queue", "anyone"),
+    info(
+        "remove",
+        &["rm"],
+        "<pos|from-to|@user|dupes>",
+        "remove tracks",
+        "queue.manage_own, queue.manage_all for others",
+    ),
+    info(
+        "move",
+        &[],
+        "<from> <to>",
+        "move a track",
+        "queue.manage_all",
+    ),
+    info(
+        "swap",
+        &[],
+        "<a> <b>",
+        "swap two tracks",
+        "queue.manage_all",
+    ),
+    info("shuffle", &[], "", "shuffle the queue", "queue.manage_all"),
+    info("reverse", &[], "", "reverse the queue", "queue.manage_all"),
+    info("clear", &[], "", "clear the queue", "queue.manage_all"),
+    info(
+        "repeat",
+        &[],
+        "<off|track|queue>",
+        "set the repeat mode",
+        "playback.control",
+    ),
+    info("history", &[], "", "show recently played tracks", "anyone"),
+    info(
+        "save",
+        &[],
+        "<name>",
+        "save the queue as your playlist",
+        "anyone",
+    ),
+    info(
+        "load",
+        &[],
+        "<name>",
+        "add your playlist to the queue",
+        "queue.add",
+    ),
+    info("playlists", &[], "", "list your playlists", "anyone"),
+    info(
+        "delplaylist",
+        &[],
+        "<name>",
+        "delete your playlist",
+        "anyone",
+    ),
+    info(
+        "settings",
+        &[],
+        "[key [value]]",
+        "show or change room settings",
+        "anyone to show, settings to change",
+    ),
+    info(
+        "perm",
+        &[],
+        "[args]",
+        "inspect or change permission rules",
+        "anyone to show, settings to change",
+    ),
+    info("help", &[], "[command]", "show help", "anyone"),
+];
+
+/// Resolves a lowercase command word or alias to its canonical name.
+#[must_use]
+pub fn canonical_name(word: &str) -> Option<&'static str> {
+    COMMANDS
+        .iter()
+        .find(|c| c.name == word || c.aliases.contains(&word))
+        .map(|c| c.name)
 }
 
 fn bad(arg: &'static str, reason: impl Into<String>) -> ParseError {
@@ -402,6 +587,8 @@ pub fn required(cmd: &Command, queue: &Queue, _actor: &UserId) -> Result<Need, Q
         Command::Repeat(_) | Command::Stop => Need::Perm(Permission::PlaybackControl),
         Command::Join => Need::Perm(Permission::SessionJoin),
         Command::Leave => Need::Perm(Permission::SessionLeave),
+        // Showing the rules is open to members; changing them is not.
+        Command::Perm(args) if args.is_empty() => Need::None,
         Command::Settings(Some(_), Some(_)) | Command::Perm(_) => Need::Perm(Permission::Settings),
         Command::NowPlaying
         | Command::Queue(_)
@@ -900,7 +1087,7 @@ mod tests {
             Need::Perm(Permission::Settings)
         );
         assert_eq!(
-            perm(&Command::Perm(vec![])),
+            perm(&Command::Perm(vec!["clear".into()])),
             Need::Perm(Permission::Settings)
         );
         for c in [
@@ -910,12 +1097,94 @@ mod tests {
             Command::Volume(None),
             Command::Settings(None, None),
             Command::Settings(Some("k".into()), None),
+            Command::Perm(vec![]),
             Command::Help(None),
             Command::Playlists,
             Command::Save("x".into()),
             Command::DelPlaylist("x".into()),
         ] {
             assert_eq!(perm(&c), Need::None, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn help_access_matches_required() {
+        let mut q = Queue::new();
+        for (who, loc) in [("a", "A1"), ("a", "A2"), ("b", "B1"), ("a", "A3")] {
+            push(&mut q, who, loc);
+        }
+        q.advance();
+        q.advance();
+        let samples: &[(&str, &[&str])] = &[
+            ("play", &["x"]),
+            ("playnext", &["x"]),
+            ("playnow", &["x"]),
+            ("pause", &[""]),
+            ("resume", &[""]),
+            ("skip", &["", "2"]),
+            ("previous", &[""]),
+            ("seek", &["5"]),
+            ("stop", &[""]),
+            ("join", &[""]),
+            ("leave", &[""]),
+            ("volume", &["", "50"]),
+            ("nowplaying", &[""]),
+            ("queue", &[""]),
+            ("remove", &["1", "1-2", "@b:example.org", "dupes"]),
+            ("move", &["1 2"]),
+            ("swap", &["1 2"]),
+            ("shuffle", &[""]),
+            ("reverse", &[""]),
+            ("clear", &[""]),
+            ("repeat", &["off"]),
+            ("history", &[""]),
+            ("save", &["x"]),
+            ("load", &["x"]),
+            ("playlists", &[""]),
+            ("delplaylist", &["x"]),
+            ("settings", &["", "k v"]),
+            ("perm", &["", "clear"]),
+            ("help", &[""]),
+        ];
+        let covered: Vec<&str> = samples.iter().map(|(n, _)| *n).collect();
+        for c in COMMANDS {
+            assert!(covered.contains(&c.name), "{} has no sample", c.name);
+        }
+        for (name, args) in samples {
+            let info = COMMANDS.iter().find(|c| c.name == *name).unwrap();
+            // `all` of an own-or-all need may be left implicit in the text.
+            let mut needed = BTreeSet::new();
+            let mut optional = BTreeSet::new();
+            let mut anyone = false;
+            for arg in *args {
+                let cmd = p(format!("!{name} {arg}").trim()).unwrap();
+                match required(&cmd, &q, &uid("a")).unwrap() {
+                    Need::None => anyone = true,
+                    Need::Perm(x) => {
+                        needed.insert(x.as_str());
+                    }
+                    Need::OwnOrAll { own, all, .. } => {
+                        needed.insert(own.as_str());
+                        optional.insert(all.as_str());
+                    }
+                }
+            }
+            let words: Vec<&str> = info
+                .access
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_'))
+                .collect();
+            let listed: BTreeSet<&str> = Permission::ALL
+                .iter()
+                .map(|x| x.as_str())
+                .filter(|x| words.contains(x))
+                .collect();
+            let allowed: BTreeSet<&str> = needed.union(&optional).copied().collect();
+            assert!(
+                needed.is_subset(&listed) && listed.is_subset(&allowed),
+                "access of {name}: {}",
+                info.access
+            );
+            assert_eq!(words.contains(&"anyone"), anyone, "access of {name}");
         }
     }
 }

@@ -433,13 +433,16 @@ async fn sink_closed_is_failure() {
 
     handle.apply(player.handle(&mut queue, PlayerInput::Play).unwrap());
 
-    assert_eq!(
-        next_input(&mut events).await,
-        PlayerInput::Failed {
-            entry: a,
-            reason: "voice disconnected".into()
+    let closed = tokio::time::timeout(EVENT_WAIT, async {
+        while let Some(event) = events.recv().await {
+            if matches!(event, DriverEvent::SinkClosed { .. }) {
+                return Some(event);
+            }
         }
-    );
+        None
+    })
+    .await;
+    assert_eq!(closed, Ok(Some(DriverEvent::SinkClosed { entry: a })));
     handle.shutdown().await;
 }
 

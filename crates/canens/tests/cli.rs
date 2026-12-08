@@ -237,3 +237,87 @@ fn cli_probe_fails_when_the_track_is_shorter_than_the_probe() {
         .stdout(predicate::str::contains("frames:    600/800"))
         .stderr(predicate::str::contains("ended"));
 }
+
+/// Serves a homeserver that answers `versions` and a `well-known` without
+/// a call focus; everything else is 404. Returns its port.
+fn serve_homeserver() -> u16 {
+    use axum::Router;
+    use axum::routing::get;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let app = Router::new()
+                .route(
+                    "/_matrix/client/versions",
+                    get(|| async { r#"{"versions":["v1.11"]}"# }),
+                )
+                .route(
+                    "/.well-known/matrix/client",
+                    get(|| async { r#"{"m.homeserver":{"base_url":"http://localhost"}}"# }),
+                );
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            axum::serve(listener, app).await.unwrap();
+        });
+    });
+    port
+}
+
+fn doctor_cmd(dir: &tempfile::TempDir, port: u16, config: &str) -> Command {
+    let mut cmd = Command::cargo_bin("canens").unwrap();
+    cmd.arg("doctor")
+        .args(["--config", config])
+        .env(
+            "CANENS_MATRIX__HOMESERVER",
+            format!("http://127.0.0.1:{port}"),
+        )
+        .env("CANENS_MATRIX__USER", "@canens:example.org")
+        .env("CANENS_MATRIX__PASSWORD", "doctor-test-password")
+        .env("CANENS_PATHS__DATA", dir.path())
+        .env("CANENS_YOUTUBE__ENABLED", "false")
+        .env("CANENS_HTTP_SOURCE__ENABLED", "false");
+    cmd
+}
+
+#[test]
+fn doctor_fails_without_a_livekit_focus_and_keeps_secrets_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = serve_homeserver();
+    doctor_cmd(&dir, port, "/nonexistent/canens.toml")
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("ok   config: loaded"))
+        .stdout(predicate::str::contains("ok   data dir:"))
+        .stdout(predicate::str::contains("ok   homeserver:"))
+        .stdout(predicate::str::contains("ok   whoami: not logged in yet"))
+        .stdout(predicate::str::contains("FAIL livekit focus:"))
+        .stdout(predicate::str::contains("doctor-test-password").not())
+        .stderr(predicate::str::contains("doctor-test-password").not());
+}
+
+#[test]
+fn doctor_reports_an_unreachable_homeserver() {
+    let dir = tempfile::tempdir().unwrap();
+    doctor_cmd(&dir, 1, "/nonexistent/canens.toml")
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("FAIL homeserver:"));
+}
+
+#[test]
+fn doctor_rejects_the_removed_self_update_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("canens.toml");
+    std::fs::write(&config, "[youtube]\nself_update = true\n").unwrap();
+    doctor_cmd(&dir, 1, config.to_str().unwrap())
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("FAIL config:"))
+        .stdout(predicate::str::contains("self_update"));
+}

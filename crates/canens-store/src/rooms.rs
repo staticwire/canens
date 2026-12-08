@@ -93,4 +93,22 @@ impl Store {
             })
             .collect()
     }
+
+    /// The settings of every saved room, for the command prefixes that must
+    /// be known before the rooms' actors exist.
+    pub async fn room_settings(&self) -> Result<Vec<(RoomKey, RoomSettings)>, StoreError> {
+        let rows = sqlx::query("SELECT room_id, settings_json FROM rooms ORDER BY room_id")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.iter()
+            .map(|row| {
+                let id: String = row.try_get("room_id")?;
+                let json: String = row.try_get("settings_json")?;
+                Ok((
+                    RoomKey::parse(&id).map_err(|_| StoreError::Corrupt("room_id"))?,
+                    serde_json::from_str(&json)?,
+                ))
+            })
+            .collect()
+    }
 }

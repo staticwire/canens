@@ -6,7 +6,11 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::command::ParseError;
 use crate::ids::UserId;
+
+/// Type of the room state event (state key `""`) that holds [`RoomRules`].
+pub const PERMS_EVENT_TYPE: &str = "io.github.staticwire.canens.permissions";
 
 /// Power level at or above which a room member counts as a moderator.
 pub const MODERATOR_PL: i64 = 50;
@@ -221,6 +225,122 @@ pub fn check(actor: &Actor, need: &Need, rules: &RoomRules) -> Result<(), Denied
             } else {
                 require(*all)
             }
+        }
+    }
+}
+
+/// A `perm` command, parsed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermOp {
+    /// Show the current rules.
+    Show,
+    /// Add a rule, replacing one with the same permission and subject.
+    Set {
+        /// The permission the rule is about.
+        permission: Permission,
+        /// Whom it applies to.
+        subject: Subject,
+        /// Grant or withhold.
+        effect: Effect,
+    },
+    /// Remove every rule about a permission.
+    Reset(Permission),
+    /// Remove every rule.
+    Clear,
+}
+
+fn parse_permission(word: &str) -> Result<Permission, ParseError> {
+    Permission::from_name(&word.to_lowercase()).ok_or_else(|| ParseError::BadArg {
+        arg: "permission",
+        reason: format!("unknown permission `{word}`"),
+    })
+}
+
+fn parse_subject(word: &str) -> Result<Subject, ParseError> {
+    let bad = |reason: String| ParseError::BadArg {
+        arg: "subject",
+        reason,
+    };
+    if word.eq_ignore_ascii_case("everyone") {
+        return Ok(Subject::Everyone);
+    }
+    if word.starts_with('@') {
+        return UserId::parse(word)
+            .map(Subject::User)
+            .map_err(|e| bad(e.to_string()));
+    }
+    let level = word
+        .get(..3)
+        .filter(|head| head.eq_ignore_ascii_case("pl:"))
+        .and_then(|_| word[3..].parse::<i64>().ok())
+        .ok_or_else(|| bad("expected @user:server, pl:<level> or everyone".to_owned()))?;
+    Ok(Subject::MinPowerLevel(level))
+}
+
+/// Parses the arguments of the `perm` command:
+/// `allow|deny <permission> <@user:server|pl:N|everyone>`, `reset <permission>`,
+/// `clear`, or nothing to show the rules.
+pub fn parse_perm_args(args: &[String]) -> Result<PermOp, ParseError> {
+    let too_many = || ParseError::BadArg {
+        arg: "perm",
+        reason: "too many arguments".to_owned(),
+    };
+    let Some((verb, rest)) = args.split_first() else {
+        return Ok(PermOp::Show);
+    };
+    match verb.to_lowercase().as_str() {
+        "allow" | "deny" => {
+            let effect = if verb.eq_ignore_ascii_case("allow") {
+                Effect::Allow
+            } else {
+                Effect::Deny
+            };
+            let [permission, subject, extra @ ..] = rest else {
+                return Err(ParseError::MissingArg("permission and subject"));
+            };
+            if !extra.is_empty() {
+                return Err(too_many());
+            }
+            Ok(PermOp::Set {
+                permission: parse_permission(permission)?,
+                subject: parse_subject(subject)?,
+                effect,
+            })
+        }
+        "reset" => match rest {
+            [] => Err(ParseError::MissingArg("permission")),
+            [permission] => parse_permission(permission).map(PermOp::Reset),
+            _ => Err(too_many()),
+        },
+        "clear" if rest.is_empty() => Ok(PermOp::Clear),
+        "clear" => Err(too_many()),
+        _ => Err(ParseError::BadArg {
+            arg: "perm",
+            reason: format!("unknown action `{verb}`; expected allow, deny, reset or clear"),
+        }),
+    }
+}
+
+impl RoomRules {
+    /// Applies a change. `Show` changes nothing.
+    pub fn apply(&mut self, op: &PermOp) {
+        match op {
+            PermOp::Show => {}
+            PermOp::Set {
+                permission,
+                subject,
+                effect,
+            } => {
+                self.rules
+                    .retain(|r| !(r.permission == *permission && r.subject == *subject));
+                self.rules.push(Rule {
+                    permission: *permission,
+                    subject: subject.clone(),
+                    effect: *effect,
+                });
+            }
+            PermOp::Reset(permission) => self.rules.retain(|r| r.permission != *permission),
+            PermOp::Clear => self.rules.clear(),
         }
     }
 }
@@ -462,5 +582,85 @@ mod tests {
             assert_eq!(s, format!("\"{}\"", p.as_str()));
             assert_eq!(serde_json::from_str::<Permission>(&s).unwrap(), p);
         }
+    }
+
+    fn args(s: &str) -> Vec<String> {
+        s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn perm_args_forms() {
+        assert_eq!(parse_perm_args(&[]), Ok(PermOp::Show));
+        assert_eq!(
+            parse_perm_args(&args("allow queue.add @u:example.org")),
+            Ok(PermOp::Set {
+                permission: Permission::QueueAdd,
+                subject: Subject::User(uid("@u:example.org")),
+                effect: Effect::Allow,
+            })
+        );
+        assert_eq!(
+            parse_perm_args(&args("deny playback.volume pl:50")),
+            Ok(PermOp::Set {
+                permission: Permission::PlaybackVolume,
+                subject: Subject::MinPowerLevel(50),
+                effect: Effect::Deny,
+            })
+        );
+        assert_eq!(
+            parse_perm_args(&args("allow settings everyone")),
+            Ok(PermOp::Set {
+                permission: Permission::Settings,
+                subject: Subject::Everyone,
+                effect: Effect::Allow,
+            })
+        );
+        assert_eq!(
+            parse_perm_args(&args("reset settings")),
+            Ok(PermOp::Reset(Permission::Settings))
+        );
+        assert_eq!(parse_perm_args(&args("clear")), Ok(PermOp::Clear));
+    }
+
+    #[test]
+    fn perm_args_errors() {
+        for bad in [
+            "allow",
+            "allow queue.add",
+            "allow queue.explode everyone",
+            "allow queue.add pl:x",
+            "allow queue.add someone",
+            "allow queue.add everyone extra",
+            "reset",
+            "clear now",
+            "grant queue.add everyone",
+        ] {
+            assert!(parse_perm_args(&args(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn apply_set_replaces_same_subject() {
+        let mut r = RoomRules::default();
+        let set = |effect| PermOp::Set {
+            permission: Permission::PlaybackVolume,
+            subject: Subject::Everyone,
+            effect,
+        };
+        r.apply(&set(Effect::Allow));
+        r.apply(&set(Effect::Deny));
+        r.apply(&PermOp::Set {
+            permission: Permission::Settings,
+            subject: Subject::Everyone,
+            effect: Effect::Allow,
+        });
+        assert_eq!(r.rules.len(), 2);
+        assert_eq!(r.rules[0].effect, Effect::Deny);
+        r.apply(&PermOp::Reset(Permission::PlaybackVolume));
+        assert_eq!(r.rules.len(), 1);
+        r.apply(&PermOp::Show);
+        assert_eq!(r.rules.len(), 1);
+        r.apply(&PermOp::Clear);
+        assert_eq!(r.rules, Vec::new());
     }
 }

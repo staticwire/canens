@@ -26,3 +26,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `[http_source]` and `[youtube]` sections.
 - `canens probe` command that checks whether a link plays, and a daily smoke
   test of real sources.
+- Matrix support: login with a saved session, end-to-end encryption with
+  recovery key handling, invite policy, command parsing, rendered replies, and
+  per-room state that survives restarts.
+- Playback in Matrix calls over LiveKit: one actor for each room with a queue,
+  player and audio driver, restarts after a crash, and a limit on simultaneous
+  calls.
+- `canens run` connects all parts and reports ready after the first sync.
+- `canens doctor` checks the configuration, data directory, homeserver, login,
+  LiveKit server, cross-signing and external programs.
+
+### Removed
+
+- The `youtube.self_update` setting. Configuration files with unknown keys in
+  a section are rejected with the name of the key.

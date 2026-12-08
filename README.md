@@ -50,6 +50,20 @@ The root filesystem can stay read-only, but `/tmp` must be a tmpfs mounted with
 `XDG_CACHE_HOME=/tmp/cache` and `DENO_DIR=/tmp/cache/deno`). Mounting a volume at
 `/cache` is optional; later versions may use it.
 
+## First run
+
+1. Create an account for the bot on your homeserver. Do not sign in to it from Element or any other client; the bot owns the account.
+2. Start the bot as shown above. On the first start it sets up end-to-end encryption and writes the recovery key to `/data/recovery-key.txt`. It also logs the key once. Save the key outside the container: it is the only way to restore the bot's encryption identity after a lost volume. To restore, pass the key as `CANENS_MATRIX__RECOVERY_KEY_FILE`.
+3. Run `docker exec canens canens doctor`. It prints `ok` or `FAIL` for each check and exits 1 if any failed. The checks cover the configuration, the data directory, the homeserver, the bot's login, the LiveKit server announced for calls, cross-signing, ffmpeg, yt-dlp and Deno. It does not print secrets.
+4. Invite the bot to a room. Without `admins` or `[invites]` lists the bot declines every invite; see [canens.example.toml](canens.example.toml).
+5. Start a call in the room and send `!play <link>`. Send `!help` for the list of commands and `!help <command>` for details. The prefix is configurable per bot and per room.
+
+The homeserver must support sliding sync ([MSC4186](https://github.com/matrix-org/matrix-spec-proposals/pull/4186)) and announce a LiveKit server for calls.
+
+## Permissions
+
+Bot admins (the `admins` setting) pass every check. Moderators (power level 50 and above) hold every permission unless a room rule denies it. Other members may add tracks, manage and skip their own tracks, and bring the bot into the call. `!perm` shows the room's rules and, for users with the `settings` permission, changes them; the rules live in a room state event.
+
 ## Checking a link
 
 `canens probe` looks a link up with the configured sources and decodes the

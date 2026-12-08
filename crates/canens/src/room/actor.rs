@@ -1,0 +1,314 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! The room actor: its state and its event loop.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use canens_audio::DriverEvent;
+use canens_core::{
+    EntryId, Player, PlayerEffect, PlayerError, PlayerInput, PlayerNotice, PlayerState, Queue,
+    Reply, RoomKey, RoomSettings, TrackView, sanitize_title,
+};
+use canens_store::RoomState;
+use time::OffsetDateTime;
+use tokio::sync::{mpsc, watch};
+
+use super::persist::paused_player;
+use super::ports::{GaugeShare, RoomDeps};
+use super::resolver::{Done, Placement, Resolver};
+use super::router::SAVE_EVERY;
+use super::voice::{Call, CallStep, Timer, call_event, call_timer};
+use super::{Resume, RoomMsg};
+
+/// Entries in the queue, the current one included.
+fn queued_total(queue: &Queue) -> i64 {
+    i64::try_from(queue.len_upcoming() + usize::from(queue.current().is_some())).unwrap_or(i64::MAX)
+}
+
+/// What woke the actor.
+enum Step {
+    Msg(Option<RoomMsg>),
+    Call(CallStep),
+    Timer(Timer),
+    Resolved(Option<Done>),
+    Save,
+}
+
+/// The state of one room, owned by its task.
+pub(super) struct RoomActor {
+    pub(super) room: RoomKey,
+    pub(super) deps: RoomDeps,
+    pub(super) queue: Queue,
+    pub(super) player: Player,
+    pub(super) settings: RoomSettings,
+    pub(super) settings_tx: watch::Sender<RoomSettings>,
+    /// The latest ICY title and the entry it belongs to.
+    pub(super) icy: Option<(EntryId, String)>,
+    pub(super) call: Option<Call>,
+    pub(super) resolver: Resolver,
+    /// Bumped by `stop` and `leave`; resolve results of an older generation
+    /// are dropped. Automatic exits keep the queue, so they keep results too.
+    pub(super) generation: u64,
+    /// What the store holds for this room, as far as the actor knows.
+    pub(super) saved: RoomState,
+    /// Whether this start follows a restart or a crash.
+    resume: Resume,
+    /// This room's share of the queued-entries gauge.
+    queued: GaugeShare,
+}
+
+impl RoomActor {
+    /// Builds the actor and the receiver of its settings.
+    pub(super) fn new(
+        room: RoomKey,
+        state: Option<RoomState>,
+        deps: RoomDeps,
+        resume: Resume,
+    ) -> (Self, watch::Receiver<RoomSettings>) {
+        let saved = state.unwrap_or_else(|| RoomState {
+            queue: Queue::with_history_cap(deps.limits.history),
+            position: Duration::ZERO,
+            volume: deps.playback.default_volume,
+            settings: RoomSettings::default(),
+            was_playing: false,
+        });
+        let mut queue = saved.queue.clone();
+        let volume = saved.volume;
+        let settings = saved.settings.clone();
+        // A track left half done waits paused where it was, as after an
+        // exit from a call.
+        let player = (!saved.position.is_zero())
+            .then(|| paused_player(&mut queue, volume, saved.position))
+            .flatten()
+            .unwrap_or_else(|| Player::new(volume));
+        let queued = GaugeShare::new(deps.metrics.queued_entries.clone(), queued_total(&queue));
+        let (settings_tx, settings_rx) = watch::channel(settings.clone());
+        let resolver = Resolver::spawn(Arc::clone(&deps.registry), deps.store.clone());
+        let actor = Self {
+            room,
+            deps,
+            queue,
+            player,
+            settings,
+            settings_tx,
+            icy: None,
+            call: None,
+            resolver,
+            generation: 0,
+            saved,
+            resume,
+            queued,
+        };
+        (actor, settings_rx)
+    }
+
+    /// Runs until `Shutdown` or until every sender is gone.
+    pub(super) async fn run(mut self, mut rx: mpsc::Receiver<RoomMsg>) {
+        if self.resume != Resume::No {
+            self.resume_after_restart(self.resume).await;
+        }
+        self.persist().await;
+        let mut save_tick =
+            tokio::time::interval_at(tokio::time::Instant::now() + SAVE_EVERY, SAVE_EVERY);
+        save_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            // Biased: everything that happened comes before a timer, so a
+            // participant who just returned beats the alone deadline. Call
+            // events come first so that a barrier command sees them handled.
+            let deadlines = self.call.as_ref().map_or((None, None), Call::deadlines);
+            let step = tokio::select! {
+                biased;
+                step = call_event(self.call.as_mut()) => Step::Call(step),
+                msg = rx.recv() => Step::Msg(msg),
+                done = self.resolver.done.recv() => Step::Resolved(done),
+                timer = call_timer(deadlines) => Step::Timer(timer),
+                _ = save_tick.tick() => Step::Save,
+            };
+            match step {
+                Step::Msg(Some(RoomMsg::Command {
+                    event_id,
+                    actor,
+                    rules,
+                    command,
+                })) => self.command(&event_id, &actor, &rules, command).await,
+                // The resolver task lives as long as the actor, so its end
+                // means the actor is going away too.
+                Step::Msg(Some(RoomMsg::Shutdown) | None) | Step::Resolved(None) => break,
+                Step::Call(CallStep::Driver(Some(event))) => self.driver_event(event).await,
+                Step::Call(CallStep::Driver(None)) => {
+                    tracing::warn!(room = %self.room.as_str(), "playback driver stopped");
+                    self.exit_call().await;
+                }
+                Step::Call(CallStep::Voice(event)) => self.voice_event(event).await,
+                Step::Timer(timer) => {
+                    tracing::info!(room = %self.room.as_str(), ?timer, "leaving the call");
+                    self.exit_call().await;
+                }
+                Step::Resolved(Some(done)) => self.resolved(done).await,
+                Step::Save => self.persist_position().await,
+            }
+            self.refresh_idle();
+            self.queued.set(queued_total(&self.queue));
+            self.persist().await;
+        }
+        // Saved before leaving, so a shutdown keeps `was_playing` as it was
+        // and the bot comes back after the restart.
+        self.persist().await;
+        self.persist_position().await;
+        self.leave_call().await;
+    }
+
+    /// Feeds one input to the player and carries out the effects.
+    pub(super) async fn feed(&mut self, input: PlayerInput) -> Result<(), PlayerError> {
+        let effects = self.player.handle(&mut self.queue, input)?;
+        self.carry_out(effects).await;
+        Ok(())
+    }
+
+    /// Hands effects to the driver, then posts the notices among them.
+    async fn carry_out(&mut self, effects: Vec<PlayerEffect>) {
+        let (notices, effects): (Vec<_>, Vec<_>) = effects
+            .into_iter()
+            .partition(|e| matches!(e, PlayerEffect::Notice(_)));
+        if let Some(call) = &self.call {
+            call.driver.apply(effects);
+        }
+        for notice in notices {
+            if let PlayerEffect::Notice(notice) = notice {
+                self.announce(notice).await;
+            }
+        }
+    }
+
+    async fn announce(&mut self, notice: PlayerNotice) {
+        let reply = match notice {
+            PlayerNotice::NowPlaying(id) => {
+                let Some(entry) = self.queue.current().filter(|e| e.id == id) else {
+                    return;
+                };
+                Reply::NowPlaying {
+                    track: TrackView::from_entry(entry),
+                    at: Duration::ZERO,
+                    paused: false,
+                    icy: None,
+                }
+            }
+            PlayerNotice::TrackFailed { entry, reason } => {
+                let title = self
+                    .queue
+                    .history()
+                    .chain(self.queue.upcoming())
+                    .chain(self.queue.current())
+                    .find(|e| e.id == entry)
+                    .map_or_else(|| "a track".to_owned(), |e| TrackView::from_entry(e).title);
+                self.deps.metrics.track_failures.inc();
+                Reply::Notice(format!("Could not play {title}: {reason}"))
+            }
+            PlayerNotice::PausedAfterFailures => Reply::Notice(
+                "Several tracks in a row could not be played, so playback is paused. \
+                 Use play to try again."
+                    .to_owned(),
+            ),
+            PlayerNotice::QueueFinished => Reply::Notice("The queue is finished.".to_owned()),
+        };
+        self.deps.chat.notice(&self.room, reply).await;
+    }
+
+    async fn driver_event(&mut self, event: DriverEvent) {
+        match event {
+            DriverEvent::SinkClosed { .. } => {
+                // The sink is closed: the call is lost, not the track.
+                tracing::warn!(room = %self.room.as_str(), "the call's audio sink closed");
+                self.exit_call().await;
+                let text = "Lost the connection to the call; playback is paused.";
+                self.deps
+                    .chat
+                    .notice(&self.room, Reply::Notice(text.to_owned()))
+                    .await;
+            }
+            DriverEvent::Input(input) => {
+                // A refused input from the driver is a stale fact; nothing to do.
+                let _ = self.feed(input).await;
+            }
+            DriverEvent::IcyTitle { entry, title } => {
+                if self.queue.current().is_some_and(|e| e.id == entry) {
+                    self.icy = Some((entry, sanitize_title(&title)));
+                }
+            }
+        }
+    }
+
+    /// The ICY title of the current entry, if any.
+    pub(super) fn current_icy(&self) -> Option<String> {
+        let current = self.queue.current()?.id;
+        self.icy
+            .as_ref()
+            .filter(|(entry, _)| *entry == current)
+            .map(|(_, title)| title.clone())
+    }
+
+    /// Whether the player is paused.
+    pub(super) fn paused(&self) -> bool {
+        matches!(self.player.state(), PlayerState::Paused { .. })
+    }
+
+    /// Queues resolved tracks and answers the command that asked for them.
+    async fn resolved(&mut self, done: Done) {
+        if done.generation != self.generation {
+            tracing::debug!(room = %self.room.as_str(), "dropped a stale resolve result");
+            return;
+        }
+        let batch = match done.result {
+            Ok(batch) => batch,
+            Err(reason) => {
+                self.reply(&done.event_id, Reply::Failed(reason)).await;
+                return;
+            }
+        };
+        let limits = self.deps.limits.effective(&self.settings);
+        let now = OffsetDateTime::now_utc();
+        let outcome = match done.placement {
+            Placement::Back => self.queue.push_back(batch.tracks, &done.user, now, &limits),
+            Placement::Next => self.queue.push_next(batch.tracks, &done.user, now, &limits),
+            Placement::Now => self.queue.play_now(batch.tracks, &done.user, now, &limits),
+        };
+        if !outcome.added.is_empty() && self.in_call() {
+            let input = match self.player.state() {
+                PlayerState::Idle | PlayerState::Halted => PlayerInput::Play,
+                _ => PlayerInput::QueueChanged,
+            };
+            // Neither input is refused.
+            let _ = self.feed(input).await;
+        }
+        let first_id = outcome.added.first().copied();
+        let first = first_id.and_then(|id| {
+            self.queue
+                .current()
+                .into_iter()
+                .chain(self.queue.upcoming())
+                .find(|e| e.id == id)
+                .map(TrackView::from_entry)
+        });
+        let position = first_id.and_then(|id| {
+            self.queue
+                .upcoming()
+                .position(|e| e.id == id)
+                .map(|i| i + 1)
+        });
+        let reply = Reply::Added {
+            playlist: batch.playlist,
+            first,
+            count: outcome.added.len(),
+            dropped: outcome.dropped + batch.dropped,
+            reason: outcome.reason.or(batch.reason),
+            position,
+        };
+        self.reply(&done.event_id, reply).await;
+    }
+
+    /// Answers a command event.
+    pub(super) async fn reply(&self, event_id: &str, reply: Reply) {
+        self.deps.chat.reply(&self.room, event_id, reply).await;
+    }
+}

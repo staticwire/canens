@@ -1,0 +1,32 @@
+[package]
+name = "canens-voice"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+# In-memory transport for tests of the room actors.
+fake = []
+
+[dependencies]
+async-trait.workspace = true
+canens-audio = { path = "../canens-audio", version = "0.0.0" }
+canens-core = { path = "../canens-core", version = "0.0.0" }
+livekit.workspace = true
+matrix-rtc-call.workspace = true
+matrix-rtc-call-sdk.workspace = true
+matrix-rtc-core.workspace = true
+matrix-sdk.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing = "0.1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+canens-voice = { path = ".", features = ["fake"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "test-util", "time"] }

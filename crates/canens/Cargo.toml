@@ -13,19 +13,25 @@ workspace = true
 anyhow = "1"
 async-trait.workspace = true
 canens-audio = { path = "../canens-audio", version = "0.0.0" }
+canens-matrix = { path = "../canens-matrix", version = "0.0.0" }
 canens-net = { path = "../canens-net", version = "0.0.0" }
 canens-providers = { path = "../canens-providers", version = "0.0.0" }
 canens-api = { path = "../canens-api", version = "0.0.0" }
 canens-store = { path = "../canens-store", version = "0.0.0" }
+canens-voice = { path = "../canens-voice", version = "0.0.0" }
+prometheus-client = "0.26"
 clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-std", "io-util"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "signal", "sync", "time", "io-std", "io-util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 figment = { version = "0.10.19", features = ["toml", "env"] }
 canens-core = { path = "../canens-core", version = "0.0.0" }
 humantime-serde.workspace = true
+serde_json.workspace = true
+rand = "0.10.4"
 time.workspace = true
 serde.workspace = true
 thiserror.workspace = true
@@ -36,5 +42,13 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "proc
 
 [dev-dependencies]
 assert_cmd = "2"
+canens-voice = { path = "../canens-voice", version = "0.0.0", features = ["fake"] }
+futures-util = { version = "0.3", default-features = false }
+matrix-rtc-call-sdk.workspace = true
+matrix-rtc-core.workspace = true
+matrix-rtc-transport.workspace = true
+matrix-sdk.workspace = true
+matrix-sdk-ui.workspace = true
 predicates = "3"
 tempfile = "3.27.0"
+tokio = { version = "1", features = ["test-util"] }
