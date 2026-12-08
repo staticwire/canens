@@ -40,12 +40,14 @@ const SECRET_KEYS: [(&str, &str); 6] = [
 /// Environment keys (lowercase, dotted) whose values are parsed as
 /// TOML-like structured values. Everything else is kept as a plain string, so
 /// a numeric-looking password stays a string.
-const STRUCTURED_KEYS: [&str; 7] = [
+const STRUCTURED_KEYS: [&str; 9] = [
     "admins",
     "invites.allow_users",
     "invites.allow_servers",
     "youtube.enabled",
     "youtube.self_update",
+    "http_source.enabled",
+    "http_source.allow_private_networks",
     "playback.default_volume",
     "playback.max_active_calls",
 ];
@@ -103,6 +105,10 @@ pub struct Config {
     pub playback: PlaybackConfig,
     #[serde(default)]
     pub youtube: YoutubeConfig,
+    #[serde(default)]
+    pub audio: AudioConfig,
+    #[serde(default)]
+    pub http_source: HttpSourceConfig,
     #[serde(default)]
     pub admins: Vec<UserId>,
     #[serde(default)]
@@ -210,21 +216,93 @@ impl Default for PlaybackConfig {
 #[serde(default)]
 pub struct YoutubeConfig {
     pub enabled: bool,
+    /// Path or name of the `yt-dlp` program.
+    pub program: PathBuf,
     /// Content of a Netscape-format `cookies.txt`, not a path.
     pub cookies: Option<Secret>,
     pub po_token: Option<Secret>,
     pub self_update: bool,
+    /// Time limit for resolving a link.
+    #[serde(with = "humantime_serde")]
+    pub resolve_timeout: Duration,
+    /// Time limit for obtaining the stream of a track.
+    #[serde(with = "humantime_serde")]
+    pub stream_timeout: Duration,
 }
 
 impl Default for YoutubeConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            program: PathBuf::from("yt-dlp"),
             cookies: None,
             po_token: None,
             self_update: false,
+            resolve_timeout: Duration::from_secs(60),
+            stream_timeout: Duration::from_secs(30),
         }
     }
+}
+
+/// Audio decoding.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct AudioConfig {
+    /// Longest wait for the first audio of a stream.
+    #[serde(with = "humantime_serde")]
+    pub start_timeout: Duration,
+    /// Longest gap in the audio of a playing stream.
+    #[serde(with = "humantime_serde")]
+    pub stall_timeout: Duration,
+    /// How long a paused decoder is kept running.
+    #[serde(with = "humantime_serde")]
+    pub pause_keep: Duration,
+    /// Path or name of the `ffmpeg` program.
+    pub ffmpeg: PathBuf,
+}
+
+impl Default for AudioConfig {
+    fn default() -> Self {
+        Self {
+            start_timeout: Duration::from_secs(20),
+            stall_timeout: Duration::from_secs(15),
+            pause_keep: Duration::from_secs(60),
+            ffmpeg: PathBuf::from("ffmpeg"),
+        }
+    }
+}
+
+/// Direct HTTP(S) streams and radio stations.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct HttpSourceConfig {
+    pub enabled: bool,
+    /// Whether links may point into loopback, private and other internal
+    /// networks.
+    pub allow_private_networks: bool,
+}
+
+impl Default for HttpSourceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allow_private_networks: false,
+        }
+    }
+}
+
+/// The part of the configuration that describes the audio sources; it can be
+/// loaded without a Matrix account (see [`load_sources`]).
+#[derive(Debug, Clone, Deserialize)]
+pub struct SourcesConfig {
+    #[serde(default)]
+    pub audio: AudioConfig,
+    #[serde(default)]
+    pub http_source: HttpSourceConfig,
+    #[serde(default)]
+    pub youtube: YoutubeConfig,
+    #[serde(default)]
+    pub limits: Limits,
 }
 
 /// Who may invite the bot to rooms.
@@ -258,6 +336,42 @@ impl Default for PathsConfig {
 /// The process environment is never read here; see [`load_from_process`].
 #[allow(clippy::implicit_hasher)]
 pub fn load(path: Option<&Path>, env: &HashMap<String, String>) -> Result<Config, ConfigError> {
+    let (figment, known_secrets) = merged(path, env)?;
+    let config: Config = figment
+        .extract()
+        .map_err(|e| convert_figment_error(&e, &known_secrets))?;
+    validate(&config)?;
+    Ok(config)
+}
+
+/// Loads only the source settings (`[audio]`, `[http_source]`, `[youtube]`
+/// and `[limits]`) from the same sources as [`load`]; the Matrix settings
+/// are neither required nor checked.
+#[allow(clippy::implicit_hasher)]
+pub fn load_sources(
+    path: Option<&Path>,
+    env: &HashMap<String, String>,
+) -> Result<SourcesConfig, ConfigError> {
+    let (figment, known_secrets) = merged(path, env)?;
+    let config: SourcesConfig = figment
+        .extract()
+        .map_err(|e| convert_figment_error(&e, &known_secrets))?;
+    validate_sources(&config.audio, &config.youtube)?;
+    Ok(config)
+}
+
+/// Like [`load_sources`], using the real process environment.
+pub fn load_sources_from_process(path: Option<&Path>) -> Result<SourcesConfig, ConfigError> {
+    let env = env_from_os(std::env::vars_os())?;
+    load_sources(path, &env)
+}
+
+/// Merges the file, the environment and the `*_FILE` secrets. Also returns
+/// the secret values seen, so that errors can redact them.
+fn merged(
+    path: Option<&Path>,
+    env: &HashMap<String, String>,
+) -> Result<(Figment, Vec<String>), ConfigError> {
     let path = path.unwrap_or_else(|| Path::new(DEFAULT_CONFIG_PATH));
     let mut figment = Figment::new();
     if let Some(text) = read_config_file(path)? {
@@ -311,11 +425,7 @@ pub fn load(path: Option<&Path>, env: &HashMap<String, String>) -> Result<Config
         ));
     }
 
-    let config: Config = figment
-        .extract()
-        .map_err(|e| convert_figment_error(&e, &known_secrets))?;
-    validate(&config)?;
-    Ok(config)
+    Ok((figment, known_secrets))
 }
 
 /// Loads the configuration using the real process environment.
@@ -441,6 +551,21 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
     }
     // User ids in `admins` and `invites.allow_users` are validated while
     // deserializing (`UserId` parses itself).
+    validate_sources(&config.audio, &config.youtube)
+}
+
+fn validate_sources(audio: &AudioConfig, youtube: &YoutubeConfig) -> Result<(), ConfigError> {
+    let durations = [
+        ("audio.start_timeout", audio.start_timeout),
+        ("audio.stall_timeout", audio.stall_timeout),
+        ("youtube.resolve_timeout", youtube.resolve_timeout),
+        ("youtube.stream_timeout", youtube.stream_timeout),
+    ];
+    for (field, value) in durations {
+        if value.is_zero() {
+            return Err(validation(field, "must be longer than zero"));
+        }
+    }
     Ok(())
 }
 
@@ -497,6 +622,61 @@ mod tests {
         assert_eq!(cfg.invites.allow_servers.len(), 0);
         assert_eq!(cfg.paths.data, std::path::PathBuf::from("/data"));
         assert_eq!(cfg.paths.cache, std::path::PathBuf::from("/cache"));
+    }
+
+    #[test]
+    fn source_sections_have_defaults() {
+        let cfg = load(None, &env(&minimal())).unwrap();
+        assert_eq!(cfg.audio.start_timeout, Duration::from_secs(20));
+        assert_eq!(cfg.audio.stall_timeout, Duration::from_secs(15));
+        assert_eq!(cfg.audio.pause_keep, Duration::from_secs(60));
+        assert_eq!(cfg.audio.ffmpeg, PathBuf::from("ffmpeg"));
+        assert!(cfg.http_source.enabled);
+        assert!(!cfg.http_source.allow_private_networks);
+        assert_eq!(cfg.youtube.program, PathBuf::from("yt-dlp"));
+        assert_eq!(cfg.youtube.resolve_timeout, Duration::from_secs(60));
+        assert_eq!(cfg.youtube.stream_timeout, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn source_sections_from_env() {
+        let mut pairs = minimal();
+        pairs.push(("CANENS_AUDIO__STALL_TIMEOUT", "7s"));
+        pairs.push(("CANENS_AUDIO__FFMPEG", "/usr/local/bin/ffmpeg"));
+        pairs.push(("CANENS_HTTP_SOURCE__ALLOW_PRIVATE_NETWORKS", "true"));
+        pairs.push(("CANENS_HTTP_SOURCE__ENABLED", "false"));
+        pairs.push(("CANENS_YOUTUBE__RESOLVE_TIMEOUT", "2m"));
+        let cfg = load(None, &env(&pairs)).unwrap();
+        assert_eq!(cfg.audio.stall_timeout, Duration::from_secs(7));
+        assert_eq!(cfg.audio.ffmpeg, PathBuf::from("/usr/local/bin/ffmpeg"));
+        assert!(cfg.http_source.allow_private_networks);
+        assert!(!cfg.http_source.enabled);
+        assert_eq!(cfg.youtube.resolve_timeout, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn zero_timeout_rejected() {
+        let mut pairs = minimal();
+        pairs.push(("CANENS_AUDIO__START_TIMEOUT", "0s"));
+        let err = load(None, &env(&pairs)).unwrap_err();
+        assert!(err.to_string().contains("audio.start_timeout"), "{err}");
+    }
+
+    #[test]
+    fn sources_load_without_matrix() {
+        let pairs = [
+            ("CANENS_HTTP_SOURCE__ALLOW_PRIVATE_NETWORKS", "true"),
+            ("CANENS_AUDIO__STALL_TIMEOUT", "3s"),
+        ];
+        let cfg = load_sources(None, &env(&pairs)).unwrap();
+        assert!(cfg.http_source.allow_private_networks);
+        assert_eq!(cfg.audio.stall_timeout, Duration::from_secs(3));
+        assert!(cfg.youtube.enabled);
+        assert_eq!(cfg.limits, Limits::default());
+
+        let err =
+            load_sources(None, &env(&[("CANENS_YOUTUBE__STREAM_TIMEOUT", "0s")])).unwrap_err();
+        assert!(err.to_string().contains("youtube.stream_timeout"), "{err}");
     }
 
     #[test]
@@ -805,5 +985,8 @@ max_track_duration = "10m"
             "https://matrix.example.org/"
         );
         assert_eq!(cfg.matrix.user, "@canens:example.org");
+        assert_eq!(cfg.audio.stall_timeout, Duration::from_secs(15));
+        assert!(!cfg.http_source.allow_private_networks);
+        assert_eq!(cfg.youtube.stream_timeout, Duration::from_secs(30));
     }
 }

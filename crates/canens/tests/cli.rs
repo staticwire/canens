@@ -110,3 +110,130 @@ fn cli_healthcheck_default_url_uses_bind_port() {
             "http://127.0.0.1:{port}/healthz"
         )));
 }
+
+/// The ffmpeg binary: `CANENS_TEST_FFMPEG`, else `ffmpeg` from `PATH`.
+fn ffmpeg() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("CANENS_TEST_FFMPEG").filter(|p| !p.is_empty()) {
+        return std::path::PathBuf::from(path);
+    }
+    std::env::var_os("PATH")
+        .and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join("ffmpeg"))
+                .find(|p| p.is_file())
+        })
+        .unwrap_or_else(|| panic!("ffmpeg is required for these tests; set CANENS_TEST_FFMPEG"))
+}
+
+/// A 6 s, 440 Hz mono WAV at half scale.
+fn sine_wav() -> Vec<u8> {
+    const RATE: u32 = 8000;
+    let samples: Vec<i16> = (0..RATE * 6)
+        .map(|n| {
+            let t = f64::from(n) / f64::from(RATE);
+            #[allow(clippy::cast_possible_truncation)]
+            let s = ((t * 440.0 * std::f64::consts::TAU).sin() * 16_384.0) as i16;
+            s
+        })
+        .collect();
+    let data_len = u32::try_from(samples.len() * 2).unwrap();
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16_u32.to_le_bytes());
+    wav.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1_u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&RATE.to_le_bytes());
+    wav.extend_from_slice(&(RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2_u16.to_le_bytes());
+    wav.extend_from_slice(&16_u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    wav
+}
+
+/// Serves `sine.wav` on a loopback port until the test process ends.
+fn serve_sine() -> u16 {
+    use std::io::{Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let body = sine_wav();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let body = body.clone();
+            std::thread::spawn(move || {
+                let mut buf = [0_u8; 2048];
+                let _ = stream.read(&mut buf);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: audio/wav\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            });
+        }
+    });
+    port
+}
+
+fn probe_cmd(dir: &tempfile::TempDir, port: u16) -> Command {
+    let mut cmd = Command::cargo_bin("canens").unwrap();
+    cmd.env_clear()
+        .env("CANENS_AUDIO__FFMPEG", ffmpeg())
+        .args(["probe", "--config"])
+        .arg(dir.path().join("absent.toml"))
+        .arg(format!("http://127.0.0.1:{port}/sine.wav"));
+    cmd
+}
+
+#[test]
+fn cli_probe_refuses_private_address_by_default() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = serve_sine();
+    probe_cmd(&dir, port)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("address not allowed"));
+}
+
+#[test]
+fn cli_probe_plays_a_local_file_when_private_networks_are_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = serve_sine();
+    probe_cmd(&dir, port)
+        .env("CANENS_HTTP_SOURCE__ALLOW_PRIVATE_NETWORKS", "true")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("provider:  http"))
+        .stdout(predicate::str::contains("title:     sine"))
+        .stdout(predicate::str::contains("frames:    500/500"))
+        .stdout(predicate::str::contains("RMS"));
+}
+
+#[test]
+fn cli_probe_rejects_too_many_seconds() {
+    Command::cargo_bin("canens")
+        .unwrap()
+        .args(["probe", "--seconds", "61", "https://radio.example.org/"])
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn cli_probe_fails_when_the_track_is_shorter_than_the_probe() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = serve_sine();
+    probe_cmd(&dir, port)
+        .env("CANENS_HTTP_SOURCE__ALLOW_PRIVATE_NETWORKS", "true")
+        .args(["--seconds", "8"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("frames:    600/800"))
+        .stderr(predicate::str::contains("ended"));
+}

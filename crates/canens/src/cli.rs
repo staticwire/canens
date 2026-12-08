@@ -14,6 +14,8 @@ use tracing_subscriber::EnvFilter;
 
 use canens::config::{self, DEFAULT_CONFIG_PATH, LogFormat};
 
+use crate::probe;
+
 const DEFAULT_HEALTH_PORT: u16 = 8080;
 const BIND_ENV: &str = "CANENS_HTTP__BIND";
 const DATA_PROBE_FILE: &str = ".canens-write-probe";
@@ -41,6 +43,23 @@ pub enum Command {
         #[arg(long)]
         url: Option<String>,
     },
+    /// Resolve a link and decode its first track for a few seconds without
+    /// playing it anywhere; exit 0 if enough audible audio arrived.
+    Probe {
+        /// Link to check.
+        url: String,
+        /// Seconds of audio to decode.
+        #[arg(
+            long,
+            default_value_t = probe::DEFAULT_SECONDS,
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(probe::MAX_SECONDS)),
+        )]
+        seconds: u32,
+        /// Path to the configuration file (a missing file is fine). Only the
+        /// source settings are read; no Matrix account is needed.
+        #[arg(long, default_value = DEFAULT_CONFIG_PATH)]
+        config: PathBuf,
+    },
 }
 
 /// Executes the parsed command.
@@ -52,6 +71,11 @@ pub async fn execute(cli: Cli) -> Result<()> {
                 url.unwrap_or_else(|| default_health_url(std::env::var(BIND_ENV).ok().as_deref()));
             healthcheck(&url).await
         }
+        Command::Probe {
+            url,
+            seconds,
+            config,
+        } => probe::run(&config, &url, seconds).await,
     }
 }
 

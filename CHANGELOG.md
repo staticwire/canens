@@ -21,3 +21,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and `canens healthcheck` commands.
 - Container image (ffmpeg, Deno and yt-dlp included, non-root, read-only root
   filesystem) with publishing and automated yt-dlp update workflows.
+- Audio pipeline (ffmpeg decoding, volume, playback driver) and sources for
+  YouTube and direct HTTP streams and radio, configured in the `[audio]`,
+  `[http_source]` and `[youtube]` sections.
+- `canens probe` command that checks whether a link plays, and a daily smoke
+  test of real sources.

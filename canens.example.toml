@@ -64,9 +64,31 @@ idle_timeout = "10m"
 # Maximum number of simultaneous calls.
 max_active_calls = 8
 
+[audio]
+# Longest wait for the first audio of a stream.
+start_timeout = "20s"
+# Longest gap in the audio of a playing stream before it counts as failed.
+stall_timeout = "15s"
+# How long a paused stream is kept open; resuming later reopens it.
+pause_keep = "60s"
+# The ffmpeg program used for decoding.
+ffmpeg = "ffmpeg"
+
+[http_source]
+# Play direct links to audio files, radio streams and m3u/pls playlists.
+enabled = true
+# Enable only if the bot must play streams from your internal network.
+allow_private_networks = false
+
 [youtube]
 # Enable the YouTube source.
 enabled = true
+# The yt-dlp program.
+program = "yt-dlp"
+# Time limit for looking up a link (a video or a whole playlist).
+resolve_timeout = "60s"
+# Time limit for getting the audio stream of a track.
+stream_timeout = "30s"
 # Whether the bundled downloader may update itself.
 self_update = false
 # Optional secrets (env or *_FILE only):

@@ -1,0 +1,42 @@
+name: Smoke
+
+on:
+  schedule:
+    # After yt-dlp-update.yml, so a fresh yt-dlp bump is already on main
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+
+# One run at a time; a manual run does not cancel the scheduled one
+concurrency:
+  group: smoke
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  # Builds the image like the docker job in ci.yml and plays a real YouTube video and a real radio
+  # station through it. A red run means a source changed (for example YouTube broke yt-dlp).
+  probe:
+    name: probe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build image (amd64, no push)
+        run: >
+          docker build -f docker/Dockerfile
+          --build-arg YT_DLP_VERSION="$(tr -d '[:space:]' < docker/yt-dlp.version)"
+          -t canens:smoke .
+      - name: Probe YouTube
+        run: >
+          docker run --rm --read-only --tmpfs /tmp:exec canens:smoke
+          probe 'https://www.youtube.com/watch?v=jNQXAC9IVRw' --seconds 10
+      - name: Probe radio
+        if: ${{ !cancelled() }}
+        run: >
+          docker run --rm --read-only --tmpfs /tmp:exec canens:smoke
+          probe 'https://ice1.somafm.com/groovesalad-128-mp3' --seconds 10

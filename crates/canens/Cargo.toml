@@ -11,17 +11,22 @@ workspace = true
 
 [dependencies]
 anyhow = "1"
+async-trait.workspace = true
+canens-audio = { path = "../canens-audio", version = "0.0.0" }
+canens-net = { path = "../canens-net", version = "0.0.0" }
+canens-providers = { path = "../canens-providers", version = "0.0.0" }
 canens-api = { path = "../canens-api", version = "0.0.0" }
 canens-store = { path = "../canens-store", version = "0.0.0" }
 clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-std", "io-util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 figment = { version = "0.10.19", features = ["toml", "env"] }
 canens-core = { path = "../canens-core", version = "0.0.0" }
 humantime-serde.workspace = true
+time.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 url = { version = "2.5.8", features = ["serde"] }

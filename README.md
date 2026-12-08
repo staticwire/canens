@@ -50,6 +50,21 @@ The root filesystem can stay read-only, but `/tmp` must be a tmpfs mounted with
 `XDG_CACHE_HOME=/tmp/cache` and `DENO_DIR=/tmp/cache/deno`). Mounting a volume at
 `/cache` is optional; later versions may use it.
 
+## Checking a link
+
+`canens probe` looks a link up with the configured sources and decodes the
+first few seconds of its first track, without joining any room. It prints what
+it found and the audio levels, and exits non-zero if the link does not play:
+
+```sh
+docker run --rm --read-only --tmpfs /tmp:exec \
+  staticwire/canens:edge probe https://radio.example.org/stream
+```
+
+`--seconds` sets how much audio to decode. It needs no Matrix account; pass the
+same configuration file or `CANENS_*` variables as the bot to check with its
+source settings.
+
 ## Building
 
 ```sh
