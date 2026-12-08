@@ -3,7 +3,9 @@
 //! Pure domain types for Canens. No I/O.
 
 pub mod ids;
+pub mod limits;
 pub mod track;
 
 pub use ids::{IdError, RoomKey, UserId};
+pub use limits::{Limits, RoomSettingChange, RoomSettings, SettingError, validate_setting};
 pub use track::{EntryId, QueueEntry, Source, TrackRef};

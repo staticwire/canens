@@ -9,6 +9,7 @@ publish = false
 workspace = true
 
 [dependencies]
+humantime-serde.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 time.workspace = true
