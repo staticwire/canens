@@ -49,6 +49,13 @@ const STDERR_LINES: usize = 20;
 const STDERR_LINE_BYTES: usize = 512;
 /// Read size for ffmpeg stdout.
 const READ_BYTES: usize = 64 * 1024;
+/// Protocols ffmpeg may open for a `Url` input: the network protocols
+/// HLS needs, `crypto` for encrypted HLS segments and `httpproxy` for HTTPS
+/// through a proxy. Never `file` or `data`, so a playlist cannot make ffmpeg
+/// read local files.
+const URL_PROTOCOLS: &str = "https,http,tls,tcp,crypto,httpproxy";
+/// Protocols ffmpeg may open for inputs piped into its stdin.
+const PIPE_PROTOCOLS: &str = "pipe";
 
 /// Time limits of a decoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -545,6 +552,14 @@ fn ffmpeg_args(input: &StreamInput, from: Duration) -> Vec<String> {
         }
         StreamInput::Fetched { .. } | StreamInput::Command { .. } => "pipe:0".into(),
     };
+    args.push("-protocol_whitelist".into());
+    args.push(
+        match input {
+            StreamInput::Url { .. } => URL_PROTOCOLS,
+            StreamInput::Fetched { .. } | StreamInput::Command { .. } => PIPE_PROTOCOLS,
+        }
+        .into(),
+    );
     args.push("-i".into());
     args.push(source);
     args.extend(["-vn", "-ac", "2", "-ar", "48000", "-f", "s16le", "pipe:1"].map(String::from));
@@ -804,5 +819,35 @@ mod tests {
         assert!(ss < i);
         assert_eq!(args[i + 1], "pipe:0");
         assert!(!args.join(" ").contains("example.org"));
+    }
+
+    /// The value of `-protocol_whitelist`, which must come before `-i`.
+    fn whitelist(args: &[String]) -> &str {
+        let w = args
+            .iter()
+            .position(|a| a == "-protocol_whitelist")
+            .expect("no protocol whitelist");
+        let i = args.iter().position(|a| a == "-i").unwrap();
+        assert!(w < i, "whitelist after -i: {args:?}");
+        &args[w + 1]
+    }
+
+    #[test]
+    fn protocols_are_restricted_per_input() {
+        let args = ffmpeg_args(&url(vec![]), Duration::ZERO);
+        let net = whitelist(&args);
+        assert_eq!(net, "https,http,tls,tcp,crypto,httpproxy");
+        assert!(!net.split(',').any(|p| p == "file" || p == "data"));
+        let fetched = StreamInput::Fetched {
+            url: "https://radio.example.org/".into(),
+            icy: false,
+        };
+        let command = StreamInput::Command {
+            program: "yt-dlp".into(),
+            args: vec![],
+        };
+        for input in [fetched, command] {
+            assert_eq!(whitelist(&ffmpeg_args(&input, Duration::ZERO)), "pipe");
+        }
     }
 }
