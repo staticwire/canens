@@ -9,6 +9,15 @@ publish = false
 workspace = true
 
 [dependencies]
+anyhow = "1"
+canens-api = { path = "../canens-api", version = "0.0.0" }
+canens-store = { path = "../canens-store", version = "0.0.0" }
+clap = { version = "4", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 figment = { version = "0.10.19", features = ["toml", "env"] }
 canens-core = { path = "../canens-core", version = "0.0.0" }
 humantime-serde.workspace = true
@@ -17,4 +26,6 @@ thiserror.workspace = true
 url = { version = "2.5.8", features = ["serde"] }
 
 [dev-dependencies]
+assert_cmd = "2"
+predicates = "3"
 tempfile = "3.27.0"
