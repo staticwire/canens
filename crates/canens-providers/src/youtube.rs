@@ -228,12 +228,12 @@ impl Provider for Youtube {
         input: &Url,
         limits: &ResolveLimits,
     ) -> Result<Resolved, ProviderError> {
+        let mut flags = vec!["--dump-single-json", "--flat-playlist"];
+        if is_mix_with_video(input) {
+            flags.push("--no-playlist");
+        }
         let out = self
-            .run(
-                &["--dump-single-json", "--flat-playlist"],
-                input.as_str(),
-                self.opts.resolve_timeout,
-            )
+            .run(&flags, input.as_str(), self.opts.resolve_timeout)
             .await?;
         let info: Info = parse(&out)?;
         if info.kind.as_deref() == Some("playlist") || info.entries.is_some() {
@@ -391,6 +391,21 @@ fn is_video_id(id: &str) -> bool {
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Whether `input` names a video inside an auto-generated Mix (`list=RD…`).
+/// A Mix is an endless radio of related songs, so only the video is queued.
+fn is_mix_with_video(input: &Url) -> bool {
+    let mut video = input.host_str() == Some("youtu.be") && input.path().len() > 1;
+    let mut mix = false;
+    for (key, value) in input.query_pairs() {
+        match &*key {
+            "v" if !value.is_empty() => video = true,
+            "list" if value.starts_with("RD") => mix = true,
+            _ => {}
+        }
+    }
+    video && mix
 }
 
 fn watch_url(id: &str) -> String {

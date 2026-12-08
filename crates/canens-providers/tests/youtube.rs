@@ -760,3 +760,44 @@ async fn dropped_registry_call_kills_yt_dlp() {
     .await;
     assert!(gone.is_ok(), "yt-dlp {pid} still runs");
 }
+
+#[tokio::test]
+async fn mix_url_resolves_only_the_song() {
+    for input in [
+        "https://www.youtube.com/watch?v=exampleId01&list=RDexampleId01&start_radio=1",
+        "https://music.youtube.com/watch?v=exampleId01&list=RDAMVMexampleId01",
+        "https://youtu.be/exampleId01?list=RDexampleId01",
+    ] {
+        let fake = Fake::print("video.json");
+        let got = fake
+            .provider()
+            .resolve(&url(input), &no_limits())
+            .await
+            .unwrap();
+        assert_eq!(got.items.len(), 1, "{input}");
+        let args = fake.arg_lines();
+        assert!(
+            args.iter().any(|a| a == "--no-playlist"),
+            "{input}: {args:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn playlist_urls_keep_the_playlist() {
+    for input in [
+        "https://www.youtube.com/watch?v=exampleId01&list=PLexamplePlaylist",
+        "https://www.youtube.com/playlist?list=RDexampleId01",
+    ] {
+        let fake = Fake::print("playlist.json");
+        fake.provider()
+            .resolve(&url(input), &no_limits())
+            .await
+            .unwrap();
+        let args = fake.arg_lines();
+        assert!(
+            !args.iter().any(|a| a == "--no-playlist"),
+            "{input}: {args:?}"
+        );
+    }
+}
