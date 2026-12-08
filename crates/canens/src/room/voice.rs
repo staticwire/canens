@@ -42,7 +42,6 @@ pub(super) enum Timer {
 pub(super) enum CallStep {
     Driver(Option<DriverEvent>),
     Voice(Result<VoiceEvent, RecvError>),
-    Timer(Timer),
 }
 
 /// Text of the reply when the bot may not join.
@@ -57,17 +56,34 @@ async fn until(deadline: Option<Instant>) {
     }
 }
 
-/// Waits for the next event of the call; never finishes without one.
+impl Call {
+    /// The alone and idle deadlines, copied so a timer future need not
+    /// borrow the call.
+    pub(super) fn deadlines(&self) -> (Option<Instant>, Option<Instant>) {
+        (self.alone_deadline, self.idle_deadline)
+    }
+}
+
+/// Waits for the next driver or voice event of the call; never finishes
+/// without one.
 pub(super) async fn call_event(call: Option<&mut Call>) -> CallStep {
     let Some(call) = call else {
         return pending().await;
     };
-    let (alone, idle) = (call.alone_deadline, call.idle_deadline);
     tokio::select! {
+        biased;
         event = call.events.recv() => CallStep::Driver(event),
         event = call.voice.recv() => CallStep::Voice(event),
-        () = until(alone) => CallStep::Timer(Timer::Alone),
-        () = until(idle) => CallStep::Timer(Timer::Idle),
+    }
+}
+
+/// Waits for a deadline of the call, if it has any. The room loop polls this
+/// after everything else, so an event that is ready always wins.
+pub(super) async fn call_timer(deadlines: (Option<Instant>, Option<Instant>)) -> Timer {
+    let (alone, idle) = deadlines;
+    tokio::select! {
+        () = until(alone) => Timer::Alone,
+        () = until(idle) => Timer::Idle,
     }
 }
 
@@ -110,12 +126,6 @@ impl RoomActor {
                     from: *at,
                 });
                 effects.push(PlayerEffect::Suspend);
-            }
-            (PlayerState::Loading { entry, from }, Some(current)) if current.id == *entry => {
-                effects.push(PlayerEffect::Start {
-                    entry: current.clone(),
-                    from: *from,
-                });
             }
             _ => {}
         }

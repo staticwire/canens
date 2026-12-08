@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use canens_audio::{DriverEvent, VOICE_DISCONNECTED};
+use canens_audio::DriverEvent;
 use canens_core::{
     EntryId, Player, PlayerEffect, PlayerError, PlayerInput, PlayerNotice, PlayerState, Queue,
     Reply, RoomKey, RoomSettings, TrackView, sanitize_title,
@@ -17,12 +17,13 @@ use tokio::sync::{mpsc, watch};
 use super::RoomMsg;
 use super::ports::RoomDeps;
 use super::resolver::{Done, Placement, Resolver};
-use super::voice::{Call, CallStep, call_event};
+use super::voice::{Call, CallStep, Timer, call_event, call_timer};
 
 /// What woke the actor.
 enum Step {
     Msg(Option<RoomMsg>),
     Call(CallStep),
+    Timer(Timer),
     Resolved(Option<Done>),
 }
 
@@ -79,10 +80,16 @@ impl RoomActor {
     /// Runs until `Shutdown` or until every sender is gone.
     pub(super) async fn run(mut self, mut rx: mpsc::Receiver<RoomMsg>) {
         loop {
+            // Biased: everything that happened comes before a timer, so a
+            // participant who just returned beats the alone deadline. Call
+            // events come first so that a barrier command sees them handled.
+            let deadlines = self.call.as_ref().map_or((None, None), Call::deadlines);
             let step = tokio::select! {
-                msg = rx.recv() => Step::Msg(msg),
+                biased;
                 step = call_event(self.call.as_mut()) => Step::Call(step),
+                msg = rx.recv() => Step::Msg(msg),
                 done = self.resolver.done.recv() => Step::Resolved(done),
+                timer = call_timer(deadlines) => Step::Timer(timer),
             };
             match step {
                 Step::Msg(Some(RoomMsg::Command {
@@ -100,7 +107,7 @@ impl RoomActor {
                     self.exit_call().await;
                 }
                 Step::Call(CallStep::Voice(event)) => self.voice_event(event).await,
-                Step::Call(CallStep::Timer(timer)) => {
+                Step::Timer(timer) => {
                     tracing::info!(room = %self.room.as_str(), ?timer, "leaving the call");
                     self.exit_call().await;
                 }
@@ -168,9 +175,7 @@ impl RoomActor {
 
     async fn driver_event(&mut self, event: DriverEvent) {
         match event {
-            DriverEvent::Input(PlayerInput::Failed { reason, .. })
-                if reason == VOICE_DISCONNECTED =>
-            {
+            DriverEvent::SinkClosed { .. } => {
                 // The sink is closed: the call is lost, not the track.
                 tracing::warn!(room = %self.room.as_str(), "the call's audio sink closed");
                 self.exit_call().await;

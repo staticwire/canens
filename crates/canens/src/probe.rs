@@ -280,6 +280,9 @@ async fn play(
                 Some(DriverEvent::Input(PlayerInput::Failed { entry, reason })) if entry == id => {
                     break Outcome::Failed(reason);
                 }
+                Some(DriverEvent::SinkClosed { entry }) if entry == id => {
+                    break Outcome::Failed("voice disconnected".to_owned());
+                }
                 Some(DriverEvent::IcyTitle { title, .. }) => {
                     print(&format!("now:       {title}\n")).await?;
                 }

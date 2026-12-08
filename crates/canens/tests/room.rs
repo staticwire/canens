@@ -409,7 +409,8 @@ impl TestRoom {
                 default_volume: 100,
                 alone_timeout: Duration::from_secs(120),
                 idle_timeout: Duration::from_secs(600),
-                max_active_calls: 8,
+                // Agrees with the semaphore the room is built with.
+                max_active_calls: calls.available_permits(),
             },
             calls,
         };
@@ -887,6 +888,7 @@ async fn idle_timeout_leaves() {
         Reply::Done
     );
     room.session().set_participants(1);
+    barrier(&room, "b1").await;
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(599)).await;
     tokio::task::yield_now().await;
@@ -906,7 +908,7 @@ async fn max_active_calls_refuses_ninth() {
     assert_eq!(first.ask("e1", &alice, Command::Join).await, Reply::Done);
     let refused = second.ask("e1", &alice, Command::Join).await;
     assert!(
-        failed_with(&refused, "already playing in 8 calls; try again later"),
+        failed_with(&refused, "already playing in 1 calls; try again later"),
         "{refused:?}"
     );
     assert_eq!(calls.available_permits(), 0);
