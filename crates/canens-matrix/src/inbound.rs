@@ -2,17 +2,24 @@
 
 //! Room messages: decide which ones address the bot and parse them.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use canens_core::{
     Actor, Command, PERMS_EVENT_TYPE, ParseError, RoomKey, RoomRules, UserId, parse,
 };
+use futures_util::StreamExt;
 use matrix_sdk::event_handler::Ctx;
-use matrix_sdk::ruma::events::StateEventType;
+use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
 use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::events::room::message::{
     MessageType, OriginalSyncRoomMessageEvent, Relation,
 };
+use matrix_sdk::ruma::events::{
+    AnySyncMessageLikeEvent, AnySyncTimelineEvent, StateEventType, SyncMessageLikeEvent,
+};
+use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, RoomId};
 use matrix_sdk::{Client, Room};
 use tokio::sync::mpsc;
 
@@ -179,8 +186,69 @@ async fn state_content(room: &Room, event_type: StateEventType) -> Option<serde_
     Some(value.get_mut("content")?.take())
 }
 
+/// Most events that wait for their room key at a time.
+const PENDING_CAP: usize = 256;
+/// How long an event waits for its room key.
+const PENDING_TTL: Duration = Duration::from_secs(60);
+/// Pause before the room key stream is opened again after it ended.
+const KEYS_REOPEN_PAUSE: Duration = Duration::from_secs(5);
+
+/// Encrypted events that could not be decrypted yet, oldest first. The set
+/// holds at most [`PENDING_CAP`] entries, each for [`PENDING_TTL`].
+#[derive(Debug, Default)]
+struct PendingEvents {
+    entries: VecDeque<(Instant, OwnedRoomId, OwnedEventId)>,
+}
+
+impl PendingEvents {
+    fn expire(&mut self, now: Instant) {
+        while self
+            .entries
+            .front()
+            .is_some_and(|(at, ..)| now.saturating_duration_since(*at) >= PENDING_TTL)
+        {
+            self.entries.pop_front();
+        }
+    }
+
+    /// Records an event; the oldest entry makes room when the set is full.
+    fn insert(&mut self, now: Instant, room: OwnedRoomId, event: OwnedEventId) {
+        self.expire(now);
+        if self
+            .entries
+            .iter()
+            .any(|(_, r, e)| *r == room && *e == event)
+        {
+            return;
+        }
+        if self.entries.len() >= PENDING_CAP {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((now, room, event));
+    }
+
+    /// The live entries of the rooms `wanted` accepts.
+    fn in_rooms(
+        &mut self,
+        now: Instant,
+        wanted: impl Fn(&RoomId) -> bool,
+    ) -> Vec<(OwnedRoomId, OwnedEventId)> {
+        self.expire(now);
+        self.entries
+            .iter()
+            .filter(|(_, room, _)| wanted(room))
+            .map(|(_, room, event)| (room.clone(), event.clone()))
+            .collect()
+    }
+
+    fn remove(&mut self, room: &RoomId, event: &OwnedEventId) {
+        self.entries.retain(|(_, r, e)| !(r == room && e == event));
+    }
+}
+
 #[derive(Clone)]
 struct HandlerState {
+    pending: Arc<Mutex<PendingEvents>>,
     filter: InboundFilter,
     prefix_for: Arc<dyn Fn(&RoomKey) -> String + Send + Sync>,
     tx: mpsc::Sender<Incoming>,
@@ -197,16 +265,79 @@ pub fn spawn_inbound(
     prefix_for: Arc<dyn Fn(&RoomKey) -> String + Send + Sync>,
     tx: mpsc::Sender<Incoming>,
 ) {
-    client.add_event_handler_context(HandlerState {
+    let state = HandlerState {
+        pending: Arc::default(),
         filter: f,
         prefix_for,
         tx,
-    });
+    };
+    client.add_event_handler_context(state.clone());
     client.add_event_handler(
         |ev: OriginalSyncRoomMessageEvent, room: Room, state: Ctx<HandlerState>| async move {
             handle(ev, room, &state.0).await;
         },
     );
+    // The SDK's redecryptor only updates the event cache; event handlers
+    // never see an event again once it failed to decrypt. A command that
+    // arrives before its room key is kept here and read again when keys come.
+    client.add_event_handler(
+        |ev: OriginalSyncRoomEncryptedEvent, room: Room, state: Ctx<HandlerState>| async move {
+            state
+                .pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(Instant::now(), room.room_id().to_owned(), ev.event_id);
+        },
+    );
+    tokio::spawn(retry_on_keys(client.clone(), state));
+}
+
+/// Reads the waiting events again each time room keys arrive.
+async fn retry_on_keys(client: Client, st: HandlerState) {
+    while !st.tx.is_closed() {
+        if let Some(mut keys) = client.encryption().room_keys_received_stream().await {
+            while let Some(batch) = keys.next().await {
+                // A lagging stream lost some batches, so every room counts.
+                let rooms: Option<Vec<OwnedRoomId>> = batch
+                    .ok()
+                    .map(|infos| infos.into_iter().map(|i| i.room_id).collect());
+                let waiting = st
+                    .pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .in_rooms(Instant::now(), |room| {
+                        rooms
+                            .as_ref()
+                            .is_none_or(|rooms| rooms.iter().any(|r| r == room))
+                    });
+                for (room_id, event_id) in waiting {
+                    redeliver(&client, &st, &room_id, event_id).await;
+                }
+            }
+        }
+        // The stream ends when the crypto machine is replaced.
+        tokio::time::sleep(KEYS_REOPEN_PAUSE).await;
+    }
+}
+
+/// Fetches a waiting event and handles it as a message once it decrypts.
+async fn redeliver(client: &Client, st: &HandlerState, room_id: &RoomId, event_id: OwnedEventId) {
+    let Some(room) = client.get_room(room_id) else {
+        return;
+    };
+    let Ok(event) = room.event(&event_id, None).await else {
+        return;
+    };
+    if let Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
+        SyncMessageLikeEvent::Original(message),
+    ))) = event.raw().deserialize()
+    {
+        st.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(room_id, &event_id);
+        handle(message, room, st).await;
+    }
 }
 
 async fn handle(ev: OriginalSyncRoomMessageEvent, room: Room, st: &HandlerState) {
@@ -303,4 +434,61 @@ async fn handle(ev: OriginalSyncRoomMessageEvent, room: Room, st: &HandlerState)
     };
     tracing::warn!("the command queue is full; the sync waits for the router");
     let _ = st.tx.send(incoming).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use matrix_sdk::ruma::{event_id, room_id};
+
+    use super::*;
+
+    fn ids(n: usize) -> (OwnedRoomId, OwnedEventId) {
+        (
+            room_id!("!r:example.org").to_owned(),
+            OwnedEventId::try_from(format!("$e{n}")).unwrap(),
+        )
+    }
+
+    #[test]
+    fn pending_events_are_capped_oldest_first() {
+        let now = Instant::now();
+        let mut pending = PendingEvents::default();
+        for n in 0..=PENDING_CAP {
+            let (room, event) = ids(n);
+            pending.insert(now, room, event);
+        }
+        let all = pending.in_rooms(now, |_| true);
+        assert_eq!(all.len(), PENDING_CAP);
+        assert_eq!(all[0].1, ids(1).1);
+        assert_eq!(all[PENDING_CAP - 1].1, ids(PENDING_CAP).1);
+    }
+
+    #[test]
+    fn pending_events_expire() {
+        let start = Instant::now();
+        let mut pending = PendingEvents::default();
+        let (room, old) = ids(1);
+        pending.insert(start, room.clone(), old);
+        let later = start + Duration::from_secs(59);
+        pending.insert(later, room, ids(2).1);
+        assert_eq!(pending.in_rooms(later, |_| true).len(), 2);
+        let expired = start + PENDING_TTL;
+        let left = pending.in_rooms(expired, |_| true);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].1, ids(2).1);
+    }
+
+    #[test]
+    fn pending_events_filter_dedupe_and_remove() {
+        let now = Instant::now();
+        let mut pending = PendingEvents::default();
+        let (room, event) = ids(1);
+        pending.insert(now, room.clone(), event.clone());
+        pending.insert(now, room.clone(), event.clone());
+        let other = room_id!("!other:example.org");
+        pending.insert(now, other.to_owned(), event_id!("$x").to_owned());
+        assert_eq!(pending.in_rooms(now, |r| r == room).len(), 1);
+        pending.remove(&room, &event);
+        assert_eq!(pending.in_rooms(now, |_| true).len(), 1);
+    }
 }
