@@ -17,7 +17,8 @@ pub use command::{Command, ParseError, RemoveSpec, SeekTo, parse, required};
 pub use ids::{IdError, RoomKey, UserId};
 pub use limits::{Limits, RoomSettingChange, RoomSettings, SettingError, validate_setting};
 pub use perms::{
-    Actor, Denied, Effect, MODERATOR_PL, Need, Permission, RoomRules, Rule, Subject, allowed, check,
+    Actor, Denied, Effect, MODERATOR_PL, Need, PERMS_EVENT_TYPE, Permission, RoomRules, Rule,
+    Subject, allowed, check,
 };
 pub use player::{
     MAX_CONSECUTIVE_FAILURES, PREFETCH_BEFORE_END, Player, PlayerEffect, PlayerError, PlayerInput,

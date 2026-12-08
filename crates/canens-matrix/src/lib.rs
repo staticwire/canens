@@ -2,6 +2,7 @@
 
 //! Matrix client: login, sync and call signalling for Canens.
 
+mod inbound;
 mod invites;
 mod recovery;
 mod session;
@@ -15,6 +16,9 @@ use matrix_sdk::encryption::EncryptionSettings;
 use matrix_sdk::{SessionMeta, SessionTokens};
 use url::Url;
 
+pub use inbound::{
+    InboundFilter, Incoming, addressed, power_level, rules_from_json, spawn_inbound,
+};
 pub use invites::{InvitePolicy, spawn_invite_handler};
 pub use recovery::{RecoveryOutcome, ensure_recovery};
 pub use session::{load_session, save_session, write_secret_file};

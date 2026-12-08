@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Pure tests of message filtering and room state parsing.
+
+#![allow(clippy::expect_used)]
+
+use canens_core::{Command, RoomRules, UserId};
+use canens_matrix::{InboundFilter, addressed, power_level, rules_from_json};
+use serde_json::json;
+
+fn uid(s: &str) -> UserId {
+    UserId::parse(s).expect("valid user id")
+}
+
+fn filter() -> InboundFilter {
+    InboundFilter {
+        bot: uid("@canens:example.org"),
+        started_at_ms: 1_000,
+        admins: vec![],
+    }
+}
+
+fn run(body: &str, text: bool, edit: bool, sender: &str, ts: u64, mention: bool) -> bool {
+    addressed(
+        body,
+        text,
+        edit,
+        &uid(sender),
+        ts,
+        mention,
+        Some("Canens"),
+        "!",
+        &filter(),
+    )
+    .is_some()
+}
+
+#[test]
+fn prefix_and_mention() {
+    let f = filter();
+    let alice = uid("@alice:example.org");
+    let by_prefix = addressed("!play x", true, false, &alice, 2_000, false, None, "!", &f);
+    assert!(matches!(by_prefix, Some(Ok(Command::Play { .. }))));
+    let by_mention = addressed(
+        "Canens: play x",
+        true,
+        false,
+        &alice,
+        2_000,
+        true,
+        Some("Canens"),
+        "!",
+        &f,
+    );
+    assert!(matches!(by_mention, Some(Ok(Command::Play { .. }))));
+    let by_localpart = addressed(
+        "canens: play x",
+        true,
+        false,
+        &alice,
+        2_000,
+        true,
+        None,
+        "!",
+        &f,
+    );
+    assert!(matches!(by_localpart, Some(Ok(Command::Play { .. }))));
+    assert!(!run(
+        "hello",
+        true,
+        false,
+        "@alice:example.org",
+        2_000,
+        false
+    ));
+}
+
+#[test]
+fn ignores_own_notice_and_edits() {
+    assert!(!run(
+        "!play x",
+        true,
+        false,
+        "@canens:example.org",
+        2_000,
+        false
+    ));
+    assert!(!run(
+        "!play x",
+        false,
+        false,
+        "@alice:example.org",
+        2_000,
+        false
+    ));
+    assert!(!run(
+        "!play x",
+        true,
+        true,
+        "@alice:example.org",
+        2_000,
+        false
+    ));
+    assert!(run(
+        "!play x",
+        true,
+        false,
+        "@alice:example.org",
+        2_000,
+        false
+    ));
+}
+
+#[test]
+fn ignores_events_before_start() {
+    for ts in 0..100 {
+        assert!(!run(
+            "!play x",
+            true,
+            false,
+            "@alice:example.org",
+            ts,
+            false
+        ));
+    }
+    assert!(run(
+        "!play x",
+        true,
+        false,
+        "@alice:example.org",
+        1_000,
+        false
+    ));
+}
+
+#[test]
+fn mention_without_m_mentions_is_ignored() {
+    assert!(!run(
+        "canens: play x",
+        true,
+        false,
+        "@alice:example.org",
+        2_000,
+        false
+    ));
+}
+
+#[test]
+fn power_level_from_users_and_default() {
+    let content = json!({"users": {"@a:x.org": 100}, "users_default": 10});
+    assert_eq!(power_level(&content, &uid("@a:x.org")), 100);
+    assert_eq!(power_level(&content, &uid("@b:x.org")), 10);
+    assert_eq!(power_level(&json!({}), &uid("@b:x.org")), 0);
+}
+
+#[test]
+fn invalid_rules_fall_back_to_default() {
+    assert_eq!(rules_from_json(None), RoomRules::default());
+    assert_eq!(rules_from_json(Some("{not json")), RoomRules::default());
+    assert_eq!(
+        rules_from_json(Some(r#"{"rules": 5}"#)),
+        RoomRules::default()
+    );
+    assert_eq!(
+        rules_from_json(Some(r#"{"rules": []}"#)),
+        RoomRules::default()
+    );
+}

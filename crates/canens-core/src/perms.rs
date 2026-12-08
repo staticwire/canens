@@ -8,6 +8,9 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::ids::UserId;
 
+/// Type of the room state event (state key `""`) that holds [`RoomRules`].
+pub const PERMS_EVENT_TYPE: &str = "io.github.staticwire.canens.permissions";
+
 /// Power level at or above which a room member counts as a moderator.
 pub const MODERATOR_PL: i64 = 50;
 
