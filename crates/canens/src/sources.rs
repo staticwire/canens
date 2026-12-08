@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Wiring of the configured audio sources: the provider registry, the
+//! decoder settings and the stream source the playback driver uses.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use canens_audio::{DEFAULT_PREFETCH_TTL, DriverConfig, FfmpegConfig, StreamSource, Timeouts};
+use canens_core::{StreamSpec, TrackRef};
+use canens_net::NetPolicy;
+use canens_providers::youtube::{Youtube, YoutubeOptions};
+use canens_providers::{Http, Provider, Registry, ResolveLimits};
+
+use crate::config::SourcesConfig;
+
+/// Time limit for resolving a direct HTTP link (headers, or a playlist
+/// file and the station it names).
+pub const HTTP_RESOLVE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Time between SIGTERM and SIGKILL when a decoder is stopped.
+pub const KILL_GRACE: Duration = Duration::from_secs(2);
+
+/// Network policy for user-supplied links.
+#[must_use]
+pub fn net_policy(cfg: &SourcesConfig) -> NetPolicy {
+    NetPolicy {
+        allow_private_networks: cfg.http_source.allow_private_networks,
+        ..NetPolicy::default()
+    }
+}
+
+/// Builds the registry of the enabled providers, in priority order:
+/// `youtube`, then `http`, which matches any remaining http(s) link.
+#[must_use]
+pub fn registry(cfg: &SourcesConfig) -> Registry {
+    let mut providers: Vec<Arc<dyn Provider>> = Vec::new();
+    if cfg.youtube.enabled {
+        let yt = &cfg.youtube;
+        providers.push(Arc::new(Youtube::new(YoutubeOptions {
+            program: yt.program.clone(),
+            cookies: yt.cookies.as_ref().map(|s| s.expose().to_owned()),
+            po_token: yt.po_token.as_ref().map(|s| s.expose().to_owned()),
+            resolve_timeout: yt.resolve_timeout,
+            stream_timeout: yt.stream_timeout,
+        })));
+    }
+    if cfg.http_source.enabled {
+        providers.push(Arc::new(Http::new(net_policy(cfg), HTTP_RESOLVE_TIMEOUT)));
+    }
+    Registry::new(providers)
+}
+
+/// Limits applied when resolving a link.
+#[must_use]
+pub fn resolve_limits(cfg: &SourcesConfig) -> ResolveLimits {
+    ResolveLimits {
+        max_tracks: cfg.limits.max_from_playlist,
+        max_track_duration: cfg.limits.max_track_duration,
+    }
+}
+
+/// Settings of the playback driver.
+#[must_use]
+pub fn driver_config(cfg: &SourcesConfig) -> DriverConfig {
+    DriverConfig {
+        ffmpeg: FfmpegConfig {
+            program: cfg.audio.ffmpeg.clone(),
+            timeouts: Timeouts {
+                first_byte: cfg.audio.start_timeout,
+                stall: cfg.audio.stall_timeout,
+                kill_grace: KILL_GRACE,
+            },
+            net: net_policy(cfg),
+        },
+        pause_keep: cfg.audio.pause_keep,
+        prefetch_ttl: DEFAULT_PREFETCH_TTL,
+    }
+}
+
+/// Lets the playback driver obtain streams from the provider registry.
+#[derive(Debug, Clone)]
+pub struct RegistrySource(pub Arc<Registry>);
+
+#[async_trait]
+impl StreamSource for RegistrySource {
+    async fn stream(&self, track: &TrackRef) -> Result<StreamSpec, String> {
+        // Provider errors display user-safe text without URLs or secrets.
+        self.0.stream(track).await.map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use canens_core::Source;
+    use url::Url;
+
+    use super::*;
+    use crate::config::load_sources;
+
+    fn sources(pairs: &[(&str, &str)]) -> SourcesConfig {
+        let env = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        load_sources(Some(std::path::Path::new("/nonexistent/canens.toml")), &env).unwrap()
+    }
+
+    #[test]
+    fn registry_follows_enabled_flags() {
+        let yt = Url::parse("https://www.youtube.com/watch?v=jNQXAC9IVRw").unwrap();
+        let radio = Url::parse("https://radio.example.org/stream").unwrap();
+
+        let all = registry(&sources(&[]));
+        assert_eq!(all.find(&yt).unwrap().id(), "youtube");
+        assert_eq!(all.find(&radio).unwrap().id(), "http");
+
+        let no_yt = registry(&sources(&[("CANENS_YOUTUBE__ENABLED", "false")]));
+        assert_eq!(no_yt.find(&yt).unwrap().id(), "http");
+
+        let none = registry(&sources(&[
+            ("CANENS_YOUTUBE__ENABLED", "false"),
+            ("CANENS_HTTP_SOURCE__ENABLED", "false"),
+        ]));
+        assert!(none.find(&radio).is_none());
+    }
+
+    #[tokio::test]
+    async fn stream_source_reports_user_safe_errors() {
+        let cfg = sources(&[("CANENS_HTTP_SOURCE__ENABLED", "false")]);
+        let source = RegistrySource(Arc::new(registry(&cfg)));
+        let track = TrackRef {
+            source: Source::Http,
+            locator: "https://radio.example.org/secret-token".to_owned(),
+            title: None,
+            artist: None,
+            duration: None,
+            is_live: true,
+            original_url: None,
+        };
+        let err = source.stream(&track).await.unwrap_err();
+        assert_eq!(err, "this input is not supported");
+    }
+
+    #[test]
+    fn driver_config_uses_audio_section() {
+        let cfg = sources(&[
+            ("CANENS_AUDIO__START_TIMEOUT", "5s"),
+            ("CANENS_AUDIO__FFMPEG", "/opt/ffmpeg"),
+            ("CANENS_HTTP_SOURCE__ALLOW_PRIVATE_NETWORKS", "true"),
+        ]);
+        let driver = driver_config(&cfg);
+        assert_eq!(driver.ffmpeg.timeouts.first_byte, Duration::from_secs(5));
+        assert_eq!(
+            driver.ffmpeg.program,
+            std::path::PathBuf::from("/opt/ffmpeg")
+        );
+        assert!(driver.ffmpeg.net.allow_private_networks);
+        assert_eq!(driver.pause_keep, Duration::from_secs(60));
+    }
+}
