@@ -44,6 +44,7 @@ jobs:
         run: |
           echo "IMAGE=${REGISTRY}/${OWNER,,}/canens" >> "${GITHUB_ENV}"
           echo "PAIR=${PLATFORM//\//-}" >> "${GITHUB_ENV}"
+          echo "FFMPEG_VERSION=$(tr -d '[:space:]' < docker/ffmpeg.version)" >> "${GITHUB_ENV}"
           echo "DENO_VERSION=$(tr -d '[:space:]' < docker/deno.version)" >> "${GITHUB_ENV}"
           echo "YT_DLP_VERSION=$(tr -d '[:space:]' < docker/yt-dlp.version)" >> "${GITHUB_ENV}"
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -60,6 +61,7 @@ jobs:
           file: docker/Dockerfile
           platforms: ${{ matrix.platform }}
           build-args: |
+            FFMPEG_VERSION=${{ env.FFMPEG_VERSION }}
             DENO_VERSION=${{ env.DENO_VERSION }}
             YT_DLP_VERSION=${{ env.YT_DLP_VERSION }}
           labels: |

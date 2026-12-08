@@ -61,6 +61,7 @@ jobs:
           # Pull requests created with GITHUB_TOKEN do not trigger CI, so the
           # bump is validated here before anything is pushed.
           docker build -f docker/Dockerfile \
+            --build-arg FFMPEG_VERSION="$(tr -d '[:space:]' < docker/ffmpeg.version)" \
             --build-arg DENO_VERSION="$(tr -d '[:space:]' < docker/deno.version)" \
             --build-arg YT_DLP_VERSION="${latest}" \
             -t canens:bump .
