@@ -94,7 +94,7 @@ fn sdk_err(e: impl fmt::Display) -> MatrixError {
 /// `<data_dir>/session.json` (mode 0600). Waits for the end-to-end
 /// encryption initialisation tasks before returning.
 pub async fn connect(s: &MatrixSettings) -> Result<Client, MatrixError> {
-    tokio::fs::create_dir_all(&s.data_dir).await?;
+    create_private_dir(&s.data_dir.join("store")).await?;
     let client = Client::builder()
         .homeserver_url(s.homeserver.as_str())
         .sqlite_store(s.data_dir.join("store"), s.store_passphrase.as_deref())
@@ -149,6 +149,20 @@ pub async fn connect(s: &MatrixSettings) -> Result<Client, MatrixError> {
     Ok(client)
 }
 
+/// Creates `dir` and its parents with mode 0700 (existing dirs are kept).
+pub(crate) async fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
 /// Resolves the user and device of an access token with `whoami`.
 async fn session_for_token(homeserver: &Url, token: &str) -> Result<MatrixSession, MatrixError> {
     let mut base = homeserver.clone();
@@ -160,6 +174,7 @@ async fn session_for_token(homeserver: &Url, token: &str) -> Result<MatrixSessio
         .join("_matrix/client/v3/account/whoami")
         .map_err(sdk_err)?;
     let http = matrix_sdk::reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(sdk_err)?;
     let bytes = http
@@ -188,4 +203,23 @@ async fn session_for_token(homeserver: &Url, token: &str) -> Result<MatrixSessio
             refresh_token: None,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::create_private_dir;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    #[allow(clippy::expect_used)]
+    async fn private_dirs_are_0700() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = tmp.path().join("matrix").join("store");
+        create_private_dir(&store).await.expect("create");
+        create_private_dir(&store).await.expect("idempotent");
+        for d in [store.clone(), store.parent().expect("parent").to_path_buf()] {
+            let mode = std::fs::metadata(&d).expect("meta").permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", d.display());
+        }
+    }
 }
