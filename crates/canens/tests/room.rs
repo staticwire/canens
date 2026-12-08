@@ -1479,22 +1479,26 @@ async fn full_channel_refuses_without_waiting() {
     router
         .dispatch(Rig::incoming(ROOM_A, "hold-1", Command::NowPlaying))
         .await;
-    let mut refused = None;
     for n in 0..500 {
         let event = format!("flood-{n}");
         router
             .dispatch(Rig::incoming(ROOM_A, &event, Command::NowPlaying))
             .await;
-        if let Some(Said::Reply(_, Reply::Failed(text))) = rig.chat.log().last() {
-            refused = Some(text.clone());
-            break;
-        }
     }
+    // The router answers a refusal from a task of its own.
+    let refused = rig
+        .chat
+        .wait_for(|log| {
+            log.iter().find_map(|s| match s {
+                Said::Reply(to, Reply::Failed(text)) if to.starts_with("flood-") => {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+        })
+        .await;
     rig.chat.hold.store(false, Ordering::SeqCst);
-    assert_eq!(
-        refused.as_deref(),
-        Some("this room is busy; try again in a moment")
-    );
+    assert_eq!(refused, "this room is busy; try again in a moment");
     router.shutdown().await;
 }
 
