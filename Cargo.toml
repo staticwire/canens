@@ -5,6 +5,8 @@ members = ["crates/*"]
 [workspace.package]
 edition = "2024"
 license = "AGPL-3.0-or-later"
+# Keep in step with rust-toolchain.toml and the builder image in docker/Dockerfile.
+rust-version = "1.100"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

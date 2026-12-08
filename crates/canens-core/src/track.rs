@@ -10,7 +10,11 @@ use time::OffsetDateTime;
 use crate::ids::UserId;
 
 /// Where a track comes from.
+///
+/// Persisted as an internally tagged object, for example `{"kind":"youtube"}`
+/// or `{"kind":"open_subsonic","server":"music"}`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Source {
     /// A `YouTube` video.
     Youtube,
@@ -108,6 +112,54 @@ mod tests {
             server: "music".into(),
         };
         assert_eq!(s.as_str(), "opensubsonic");
+    }
+
+    #[test]
+    fn source_json_is_internally_tagged_snake_case() {
+        let cases = [
+            (Source::Youtube, r#"{"kind":"youtube"}"#),
+            (Source::Http, r#"{"kind":"http"}"#),
+            (
+                Source::OpenSubsonic {
+                    server: "music".into(),
+                },
+                r#"{"kind":"open_subsonic","server":"music"}"#,
+            ),
+        ];
+        for (source, json) in cases {
+            assert_eq!(serde_json::to_string(&source).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Source>(json).unwrap(), source);
+        }
+    }
+
+    /// Pins the persisted format of a queue entry; changing it breaks
+    /// existing databases.
+    #[test]
+    fn queue_entry_golden_json() {
+        let entry = QueueEntry {
+            id: EntryId(3),
+            track: TrackRef {
+                source: Source::OpenSubsonic {
+                    server: "music".into(),
+                },
+                locator: "song-1".into(),
+                title: Some("Title".into()),
+                artist: Some("Artist".into()),
+                duration: Some(Duration::from_millis(201_500)),
+                is_live: false,
+                original_url: None,
+            },
+            requested_by: UserId::parse("@a:example.org").unwrap(),
+            requested_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        let golden = concat!(
+            r#"{"id":3,"track":{"source":{"kind":"open_subsonic","server":"music"},"#,
+            r#""locator":"song-1","title":"Title","artist":"Artist","duration":201500,"#,
+            r#""is_live":false,"original_url":null},"requested_by":"@a:example.org","#,
+            r#""requested_at":"1970-01-01T00:00:00Z"}"#,
+        );
+        assert_eq!(serde_json::to_string(&entry).unwrap(), golden);
+        assert_eq!(serde_json::from_str::<QueueEntry>(golden).unwrap(), entry);
     }
 
     #[test]

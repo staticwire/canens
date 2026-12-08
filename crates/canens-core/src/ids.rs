@@ -19,7 +19,7 @@ pub enum IdError {
 
 /// A Matrix user ID such as `@alice:example.org`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(into = "String", try_from = "String")]
 pub struct UserId(String);
 
 impl UserId {
@@ -43,6 +43,20 @@ impl UserId {
     }
 }
 
+impl TryFrom<String> for UserId {
+    type Error = IdError;
+
+    fn try_from(s: String) -> Result<Self, IdError> {
+        Self::parse(&s)
+    }
+}
+
+impl From<UserId> for String {
+    fn from(id: UserId) -> Self {
+        id.0
+    }
+}
+
 impl fmt::Display for UserId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
@@ -52,7 +66,7 @@ impl fmt::Display for UserId {
 /// A Matrix room ID. Room version 12 IDs have no server part, so only the
 /// leading `!` and a non-empty remainder are required.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(into = "String", try_from = "String")]
 pub struct RoomKey(String);
 
 impl RoomKey {
@@ -68,6 +82,20 @@ impl RoomKey {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl TryFrom<String> for RoomKey {
+    type Error = IdError;
+
+    fn try_from(s: String) -> Result<Self, IdError> {
+        Self::parse(&s)
+    }
+}
+
+impl From<RoomKey> for String {
+    fn from(key: RoomKey) -> Self {
+        key.0
     }
 }
 
@@ -113,5 +141,23 @@ mod tests {
     fn serde_is_transparent_string() {
         let id = UserId::parse("@a:example.org").unwrap();
         assert_eq!(serde_json::to_string(&id).unwrap(), "\"@a:example.org\"");
+        let key = RoomKey::parse("!abc").unwrap();
+        assert_eq!(serde_json::to_string(&key).unwrap(), "\"!abc\"");
+    }
+
+    #[test]
+    fn deserialize_validates() {
+        assert_eq!(
+            serde_json::from_str::<UserId>("\"@a:example.org\"").unwrap(),
+            UserId::parse("@a:example.org").unwrap()
+        );
+        assert_eq!(
+            serde_json::from_str::<RoomKey>("\"!abc\"").unwrap(),
+            RoomKey::parse("!abc").unwrap()
+        );
+        for bad in ["\"\"", "\"garbage\""] {
+            assert!(serde_json::from_str::<UserId>(bad).is_err(), "{bad}");
+            assert!(serde_json::from_str::<RoomKey>(bad).is_err(), "{bad}");
+        }
     }
 }

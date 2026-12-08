@@ -11,6 +11,8 @@
 #   4. yt-dlp (version pinned in docker/yt-dlp.version), always the top layer
 # Bumping yt-dlp therefore rebuilds and re-pushes only the last layer.
 
+# Keep the Rust version in step with rust-toolchain.toml and rust-version in
+# Cargo.toml.
 FROM rust:1.100-trixie AS builder
 # A later plan adds clang 21 (apt.llvm.org) here for libwebrtc.
 WORKDIR /build

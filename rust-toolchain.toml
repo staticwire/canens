@@ -1,3 +1,5 @@
+# Keep in step with rust-version in Cargo.toml and the builder image in
+# docker/Dockerfile.
 [toolchain]
-channel = "stable"
+channel = "1.100"
 components = ["rustfmt", "clippy"]

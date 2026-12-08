@@ -23,6 +23,7 @@ fn default_history_cap() -> usize {
 
 /// What happens when the current track ends.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Repeat {
     /// Play each entry once.
     #[default]
@@ -485,6 +486,46 @@ mod tests {
 
     fn current_locator(q: &Queue) -> Option<String> {
         q.current().map(|e| e.track.locator.clone())
+    }
+
+    /// Pins the persisted format of a queue snapshot; changing it breaks
+    /// existing databases.
+    #[test]
+    fn queue_golden_json() {
+        let mut q = Queue::with_history_cap(10);
+        push(&mut q, "a", tracks("A", 2));
+        q.advance();
+        q.set_repeat(Repeat::Queue);
+        let entry = |id: u64, locator: &str| {
+            format!(
+                concat!(
+                    r#"{{"id":{},"track":{{"source":{{"kind":"youtube"}},"locator":"{}","#,
+                    r#""title":null,"artist":null,"duration":180000,"is_live":false,"#,
+                    r#""original_url":null}},"requested_by":"@a:example.org","#,
+                    r#""requested_at":"1970-01-01T00:00:00Z"}}"#,
+                ),
+                id, locator
+            )
+        };
+        let golden = format!(
+            r#"{{"current":{},"upcoming":[{}],"history":[],"repeat":"queue","next_id":2,"history_cap":10}}"#,
+            entry(0, "A1"),
+            entry(1, "A2"),
+        );
+        assert_eq!(serde_json::to_string(&q).unwrap(), golden);
+        assert_eq!(serde_json::from_str::<Queue>(&golden).unwrap(), q);
+    }
+
+    #[test]
+    fn repeat_json_is_snake_case() {
+        for (repeat, json) in [
+            (Repeat::Off, "\"off\""),
+            (Repeat::Track, "\"track\""),
+            (Repeat::Queue, "\"queue\""),
+        ] {
+            assert_eq!(serde_json::to_string(&repeat).unwrap(), json);
+            assert_eq!(serde_json::from_str::<Repeat>(json).unwrap(), repeat);
+        }
     }
 
     #[test]
