@@ -330,12 +330,17 @@ impl Queue {
         Ok(())
     }
 
-    /// Skips the current entry: it goes to history and the first upcoming
-    /// entry becomes current, whatever the repeat mode. Returns the new
-    /// current entry.
+    /// Skips the current entry and makes the first upcoming one current.
+    /// The skipped entry goes to history, or to the back of the upcoming
+    /// ones under `Repeat::Queue`; `Repeat::Track` does not hold it. Returns
+    /// the new current entry.
     pub fn skip_current(&mut self) -> Option<&QueueEntry> {
         if let Some(cur) = self.current.take() {
-            self.archive(cur);
+            if self.repeat == Repeat::Queue {
+                self.upcoming.push_back(cur);
+            } else {
+                self.archive(cur);
+            }
         }
         self.current = self.upcoming.pop_front();
         self.current.as_ref()
@@ -919,5 +924,19 @@ mod tests {
         assert!(q.skip_current().is_none());
         assert_eq!(current_locator(&q), None);
         assert_eq!(q.history().count(), 2);
+    }
+
+    #[test]
+    fn skip_current_keeps_repeat_queue_cycle() {
+        let mut q = Queue::new();
+        push(&mut q, "a", tracks("A", 3));
+        q.advance();
+        q.set_repeat(Repeat::Queue);
+        assert_eq!(
+            q.skip_current().map(|e| e.track.locator.clone()),
+            Some("A2".to_owned())
+        );
+        assert_eq!(q.history().count(), 0);
+        assert_eq!(locators(&q), ["A3", "A1"]);
     }
 }

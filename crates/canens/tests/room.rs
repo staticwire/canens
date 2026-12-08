@@ -90,8 +90,14 @@ impl Provider for TestProvider {
         } else {
             Vec::new()
         };
+        let title = (path == "/list").then(|| "mix\u{202e}\nlist".to_owned());
+        let items = if path == "/list" {
+            vec![Item::Ready(track("l1"))]
+        } else {
+            items
+        };
         Ok(Resolved {
-            title: None,
+            title,
             items,
             skipped_too_long: 0,
             truncated: 0,
@@ -633,4 +639,109 @@ async fn settings_prefix_change_is_published() {
         reply,
         Reply::Settings(vec![("prefix".to_owned(), "?".to_owned())])
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn provider_playlist_title_is_sanitized() {
+    let room = TestRoom::start().await;
+    let reply = room
+        .ask("e1", &member("alice"), Command::Play(link("/list")))
+        .await;
+    match reply {
+        Reply::Added {
+            playlist: Some(name),
+            ..
+        } => {
+            assert!(name.starts_with("mix"), "{name:?}");
+            assert!(!name.chars().any(char::is_control), "{name:?}");
+            assert!(!name.contains('\u{202e}'), "{name:?}");
+        }
+        other => panic!("unexpected reply {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn not_a_link_is_refused_before_joining() {
+    let room = TestRoom::start().await;
+    let reply = room
+        .ask("e1", &member("alice"), Command::Play("some words".into()))
+        .await;
+    assert!(failed_with(&reply, "send a link"), "{reply:?}");
+    assert_eq!(room.voice.joins.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn too_many_waiting_links_are_refused() {
+    let room = TestRoom::start().await;
+    let alice = member("alice");
+    for i in 0..40 {
+        room.send(&format!("e{i}"), &alice, Command::Play(link("/slow/a")))
+            .await;
+    }
+    room.chat
+        .wait_for(|log| {
+            log.iter().find_map(|s| match s {
+                Said::Reply(_, Reply::Failed(why)) if why.contains("too many links") => Some(()),
+                _ => None,
+            })
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resolve_result_after_stop_is_dropped() {
+    let room = TestRoom::start().await;
+    let alice = member("alice");
+    room.send("e1", &alice, Command::Play(link("/slow/a")))
+        .await;
+    assert_eq!(
+        room.ask("e2", &moderator("mod"), Command::Stop).await,
+        Reply::Done
+    );
+    room.gate.send_replace(true);
+    // Resolved in order, so e3's answer follows the stale one of e1.
+    room.play("e3", &alice, "b").await;
+    assert!(!room.chat.has_reply("e1"));
+    match room.ask("e4", &alice, Command::Queue(None)).await {
+        Reply::Queue(page) => {
+            assert_eq!(page.current.unwrap().0.title, "b");
+            assert_eq!(page.entries.len(), 0);
+        }
+        other => panic!("unexpected reply {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn member_can_show_perm_rules() {
+    let room = TestRoom::start().await;
+    let reply = room
+        .ask("e1", &member("alice"), Command::Perm(vec![]))
+        .await;
+    assert!(matches!(reply, Reply::Rules(_)), "{reply:?}");
+    let args = ["clear".to_owned()].to_vec();
+    let reply = room.ask("e2", &member("alice"), Command::Perm(args)).await;
+    assert!(failed_with(&reply, "settings"), "{reply:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn skip_under_repeat_queue_keeps_the_track_in_the_loop() {
+    let room = TestRoom::start().await;
+    let alice = member("alice");
+    room.play("e1", &alice, "a").await;
+    room.play("e2", &alice, "b").await;
+    room.chat.now_playing("a").await;
+    let mode = Command::Repeat(Repeat::Queue);
+    assert_eq!(room.ask("e3", &moderator("mod"), mode).await, Reply::Done);
+    assert_eq!(
+        room.ask("e4", &alice, Command::Skip(None)).await,
+        Reply::Done
+    );
+    match room.ask("e5", &alice, Command::Queue(None)).await {
+        Reply::Queue(page) => {
+            assert_eq!(page.current.unwrap().0.title, "b");
+            assert_eq!(page.entries.len(), 1);
+            assert_eq!(page.entries[0].1.title, "a");
+        }
+        other => panic!("unexpected reply {other:?}"),
+    }
 }

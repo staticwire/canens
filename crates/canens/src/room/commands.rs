@@ -6,15 +6,31 @@ use std::time::Duration;
 
 use canens_core::{
     Actor, Command, PERMS_EVENT_TYPE, PermOp, PlayerError, PlayerInput, PlayerState,
-    QUEUE_PAGE_SIZE, RemoveSpec, Reply, RoomRules, SettingError, TrackRef, TrackView, UserId,
-    check, help, parse_perm_args, queue_page, required, sanitize_title, validate_setting,
+    QUEUE_PAGE_SIZE, RemoveSpec, Repeat, Reply, RoomRules, SettingError, TrackRef, TrackView,
+    UserId, check, help, parse_perm_args, queue_page, required, sanitize_title, validate_setting,
 };
 use canens_providers::ResolveLimits;
 use canens_store::StoreError;
+use tokio::sync::mpsc::error::TrySendError;
 
 use super::actor::RoomActor;
 use super::ports::RulesWriteError;
-use super::resolver::{Job, Placement, Request};
+use super::resolver::{Job, NOT_A_LINK, Placement, Request, TOO_MANY_JOBS, parse_link};
+
+/// The commands that show or change the queue.
+enum QueueOp {
+    Skip(Option<usize>),
+    Previous,
+    Show(Option<usize>),
+    Remove(RemoveSpec),
+    Move(usize, usize),
+    Swap(usize, usize),
+    Shuffle,
+    Reverse,
+    Clear,
+    Repeat(Repeat),
+    History,
+}
 
 /// Turns a player result into a reply.
 fn done_or(result: Result<(), PlayerError>) -> Reply {
@@ -110,17 +126,17 @@ impl RoomActor {
             Command::Pause => done_or(self.feed(PlayerInput::Pause).await),
             Command::Resume => done_or(self.feed(PlayerInput::Resume).await),
             Command::Seek(to) => done_or(self.feed(PlayerInput::Seek(to)).await),
-            Command::Skip(_)
-            | Command::Previous
-            | Command::Queue(_)
-            | Command::Remove(_)
-            | Command::Move(..)
-            | Command::Swap(..)
-            | Command::Shuffle
-            | Command::Reverse
-            | Command::Clear
-            | Command::Repeat(_)
-            | Command::History => self.queue_command(command).await,
+            Command::Skip(pos) => self.queue_command(QueueOp::Skip(pos)).await,
+            Command::Previous => self.queue_command(QueueOp::Previous).await,
+            Command::Queue(page) => self.queue_command(QueueOp::Show(page)).await,
+            Command::Remove(spec) => self.queue_command(QueueOp::Remove(spec)).await,
+            Command::Move(from, to) => self.queue_command(QueueOp::Move(from, to)).await,
+            Command::Swap(a, b) => self.queue_command(QueueOp::Swap(a, b)).await,
+            Command::Shuffle => self.queue_command(QueueOp::Shuffle).await,
+            Command::Reverse => self.queue_command(QueueOp::Reverse).await,
+            Command::Clear => self.queue_command(QueueOp::Clear).await,
+            Command::Repeat(mode) => self.queue_command(QueueOp::Repeat(mode)).await,
+            Command::History => self.queue_command(QueueOp::History).await,
             Command::Stop => {
                 // Stop never fails.
                 let _ = self.feed(PlayerInput::Stop).await;
@@ -145,7 +161,11 @@ impl RoomActor {
             Command::NowPlaying => self.now_playing(),
             Command::Save(name) => self.save(&actor.user, &name).await,
             Command::Playlists => match self.deps.store.list_playlists(&actor.user).await {
-                Ok(list) => Reply::Playlists(list),
+                Ok(list) => Reply::Playlists(
+                    list.into_iter()
+                        .map(|(name, n)| (sanitize_title(&name), n))
+                        .collect(),
+                ),
                 Err(e) => store_failure(&e, "listing playlists"),
             },
             Command::DelPlaylist(name) => {
@@ -166,51 +186,51 @@ impl RoomActor {
     }
 
     /// Commands that show or change the queue.
-    async fn queue_command(&mut self, command: Command) -> Reply {
-        match command {
-            Command::Skip(None) => {
+    async fn queue_command(&mut self, op: QueueOp) -> Reply {
+        match op {
+            QueueOp::Skip(None) => {
                 self.queue.skip_current();
-                self.queue_changed().await
+                self.skip_changed().await
             }
-            Command::Skip(Some(pos)) => match self.queue.skip_to(pos) {
+            QueueOp::Skip(Some(pos)) => match self.queue.skip_to(pos) {
+                Ok(()) => self.skip_changed().await,
+                Err(e) => Reply::Failed(e.to_string()),
+            },
+            QueueOp::Previous => match self.queue.previous() {
                 Ok(()) => self.queue_changed().await,
                 Err(e) => Reply::Failed(e.to_string()),
             },
-            Command::Previous => match self.queue.previous() {
-                Ok(()) => self.queue_changed().await,
-                Err(e) => Reply::Failed(e.to_string()),
-            },
-            Command::Queue(page) => Reply::Queue(queue_page(
+            QueueOp::Show(page) => Reply::Queue(queue_page(
                 &self.queue,
                 self.player.position(),
                 page.unwrap_or(1),
             )),
-            Command::Remove(spec) => self.remove(spec).await,
-            Command::Move(from, to) => match self.queue.move_entry(from, to) {
+            QueueOp::Remove(spec) => self.remove(spec).await,
+            QueueOp::Move(from, to) => match self.queue.move_entry(from, to) {
                 Ok(()) => self.queue_changed().await,
                 Err(e) => Reply::Failed(e.to_string()),
             },
-            Command::Swap(a, b) => match self.queue.swap(a, b) {
+            QueueOp::Swap(a, b) => match self.queue.swap(a, b) {
                 Ok(()) => self.queue_changed().await,
                 Err(e) => Reply::Failed(e.to_string()),
             },
-            Command::Shuffle => {
+            QueueOp::Shuffle => {
                 self.queue.shuffle(&mut rand::rng());
                 self.queue_changed().await
             }
-            Command::Reverse => {
+            QueueOp::Reverse => {
                 self.queue.reverse();
                 self.queue_changed().await
             }
-            Command::Clear => {
+            QueueOp::Clear => {
                 self.queue.clear();
                 self.queue_changed().await
             }
-            Command::Repeat(mode) => {
+            QueueOp::Repeat(mode) => {
                 self.queue.set_repeat(mode);
                 Reply::Done
             }
-            Command::History => {
+            QueueOp::History => {
                 let skip = self.queue.history().count().saturating_sub(QUEUE_PAGE_SIZE);
                 Reply::History(
                     self.queue
@@ -220,7 +240,6 @@ impl RoomActor {
                         .collect(),
                 )
             }
-            _ => Reply::Failed("this command does not change the queue".to_owned()),
         }
     }
 
@@ -233,11 +252,18 @@ impl RoomActor {
         placement: Placement,
         request: Request,
     ) -> Option<Reply> {
+        // Refuse what is no link before joining a call for it.
+        if let Request::Link(input) = &request
+            && parse_link(input).is_none()
+        {
+            return Some(Reply::Failed(NOT_A_LINK.to_owned()));
+        }
         if let Err(e) = self.ensure_call().await {
             return Some(Reply::Failed(e));
         }
         let effective = self.deps.limits.effective(&self.settings);
         let job = Job {
+            generation: self.generation,
             event_id: event_id.to_owned(),
             user: actor.user.clone(),
             placement,
@@ -254,13 +280,16 @@ impl RoomActor {
                 ),
             },
         };
-        if self.resolver.jobs.send(job).is_err() {
-            tracing::error!(room = %self.room.as_str(), "the resolver task is gone");
-            return Some(Reply::Failed(
-                "the bot cannot resolve links right now".to_owned(),
-            ));
+        match self.resolver.jobs.try_send(job) {
+            Ok(()) => None,
+            Err(TrySendError::Full(_)) => Some(Reply::Failed(TOO_MANY_JOBS.to_owned())),
+            Err(TrySendError::Closed(_)) => {
+                tracing::error!(room = %self.room.as_str(), "the resolver task is gone");
+                Some(Reply::Failed(
+                    "the bot cannot resolve links right now".to_owned(),
+                ))
+            }
         }
-        None
     }
 
     /// Lets the player react to a changed queue.
@@ -268,12 +297,23 @@ impl RoomActor {
         done_or(self.feed(PlayerInput::QueueChanged).await)
     }
 
+    /// Lets the player react to a skip; a halted player starts the new
+    /// current track.
+    async fn skip_changed(&mut self) -> Reply {
+        if self.in_call() && *self.player.state() == PlayerState::Halted {
+            // Play never fails.
+            let _ = self.feed(PlayerInput::Play).await;
+            return Reply::Done;
+        }
+        self.queue_changed().await
+    }
+
     async fn join(&mut self) -> Reply {
         if let Err(e) = self.ensure_call().await {
             return Reply::Failed(e);
         }
         let has_tracks = self.queue.current().is_some() || self.queue.len_upcoming() > 0;
-        if has_tracks && *self.player.state() == PlayerState::Idle {
+        if has_tracks && matches!(self.player.state(), PlayerState::Idle | PlayerState::Halted) {
             // Play never fails.
             let _ = self.feed(PlayerInput::Play).await;
         }

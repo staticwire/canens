@@ -7,7 +7,7 @@
 //! the actor keeps answering other commands.
 
 use canens_core::{DropReason, TrackRef, UserId, sanitize_title};
-use canens_providers::{Item, Registry, ResolveLimits};
+use canens_providers::{Item, ProviderError, Registry, ResolveLimits};
 use canens_store::Store;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -17,7 +17,20 @@ use url::Url;
 /// Shown when a link yields no playable track.
 pub const NOTHING_PLAYABLE: &str = "nothing playable was found at this link";
 /// Shown when the input is not a link.
-const NOT_A_LINK: &str = "send a link to play; search is not supported yet";
+pub(super) const NOT_A_LINK: &str = "send a link to play; search is not supported yet";
+
+/// Jobs waiting for the resolver of one room before new ones are refused.
+pub(super) const JOB_QUEUE_CAPACITY: usize = 32;
+
+/// Shown when the resolver has too many jobs waiting.
+pub(super) const TOO_MANY_JOBS: &str = "too many links are waiting; try again shortly";
+
+/// Reads user input as an http(s) link.
+pub(super) fn parse_link(input: &str) -> Option<Url> {
+    Url::parse(input.trim())
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+}
 
 /// Where resolved tracks go in the queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +55,8 @@ pub(crate) enum Request {
 /// One request, with what the actor needs to apply the answer.
 #[derive(Debug)]
 pub(crate) struct Job {
+    /// The room's stop generation when the job was made.
+    pub generation: u64,
     pub event_id: String,
     pub user: UserId,
     pub placement: Placement,
@@ -64,6 +79,8 @@ pub(crate) struct Batch {
 /// The answer to a [`Job`].
 #[derive(Debug)]
 pub(crate) struct Done {
+    /// The stop generation of the job.
+    pub generation: u64,
     pub event_id: String,
     pub user: UserId,
     pub placement: Placement,
@@ -74,7 +91,7 @@ pub(crate) struct Done {
 /// The resolver task; dropping this aborts it.
 #[derive(Debug)]
 pub(crate) struct Resolver {
-    pub jobs: mpsc::UnboundedSender<Job>,
+    pub jobs: mpsc::Sender<Job>,
     pub done: mpsc::UnboundedReceiver<Done>,
     task: JoinHandle<()>,
 }
@@ -88,7 +105,7 @@ impl Drop for Resolver {
 impl Resolver {
     /// Starts the resolver task of a room.
     pub fn spawn(registry: Arc<Registry>, store: Store) -> Self {
-        let (jobs, mut job_rx) = mpsc::unbounded_channel::<Job>();
+        let (jobs, mut job_rx) = mpsc::channel::<Job>(JOB_QUEUE_CAPACITY);
         let (done_tx, done) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
             while let Some(job) = job_rx.recv().await {
@@ -97,6 +114,7 @@ impl Resolver {
                     Request::Playlist { owner, name } => load_playlist(&store, owner, name).await,
                 };
                 let answer = Done {
+                    generation: job.generation,
                     event_id: job.event_id,
                     user: job.user,
                     placement: job.placement,
@@ -111,19 +129,27 @@ impl Resolver {
     }
 }
 
+/// A provider failure as users see it; internal details go to the log.
+fn provider_failure(e: &ProviderError) -> String {
+    match e {
+        ProviderError::Internal(_) => {
+            tracing::warn!(error = %e, "resolving a link failed");
+            "the link could not be resolved; try again later".to_owned()
+        }
+        _ => e.to_string(),
+    }
+}
+
 async fn resolve_link(
     registry: &Registry,
     input: &str,
     limits: &ResolveLimits,
 ) -> Result<Batch, String> {
-    let url = Url::parse(input.trim())
-        .ok()
-        .filter(|u| matches!(u.scheme(), "http" | "https"))
-        .ok_or_else(|| NOT_A_LINK.to_owned())?;
+    let url = parse_link(input).ok_or_else(|| NOT_A_LINK.to_owned())?;
     let resolved = registry
         .resolve(&url, limits)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| provider_failure(&e))?;
     let mut tracks = Vec::with_capacity(resolved.items.len());
     let mut unresolved = 0;
     for item in resolved.items {
@@ -143,7 +169,7 @@ async fn resolve_link(
         None
     };
     Ok(Batch {
-        playlist: resolved.title,
+        playlist: resolved.title.as_deref().map(sanitize_title),
         tracks,
         dropped: unresolved + resolved.skipped_too_long + resolved.truncated,
         reason,
@@ -153,7 +179,7 @@ async fn resolve_link(
 async fn load_playlist(store: &Store, owner: &UserId, name: &str) -> Result<Batch, String> {
     match store.load_playlist(owner, name).await {
         Ok(Some(tracks)) if !tracks.is_empty() => Ok(Batch {
-            playlist: Some(name.trim().to_owned()),
+            playlist: Some(sanitize_title(name.trim())),
             tracks,
             dropped: 0,
             reason: None,

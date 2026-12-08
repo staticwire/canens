@@ -403,7 +403,7 @@ pub const COMMANDS: &[CommandInfo] = &[
         &[],
         "[args]",
         "inspect or change permission rules",
-        "settings",
+        "anyone to show, settings to change",
     ),
     info("help", &[], "[command]", "show help", "anyone"),
 ];
@@ -587,6 +587,8 @@ pub fn required(cmd: &Command, queue: &Queue, _actor: &UserId) -> Result<Need, Q
         Command::Repeat(_) | Command::Stop => Need::Perm(Permission::PlaybackControl),
         Command::Join => Need::Perm(Permission::SessionJoin),
         Command::Leave => Need::Perm(Permission::SessionLeave),
+        // Showing the rules is open to members; changing them is not.
+        Command::Perm(args) if args.is_empty() => Need::None,
         Command::Settings(Some(_), Some(_)) | Command::Perm(_) => Need::Perm(Permission::Settings),
         Command::NowPlaying
         | Command::Queue(_)
@@ -1085,7 +1087,7 @@ mod tests {
             Need::Perm(Permission::Settings)
         );
         assert_eq!(
-            perm(&Command::Perm(vec![])),
+            perm(&Command::Perm(vec!["clear".into()])),
             Need::Perm(Permission::Settings)
         );
         for c in [
@@ -1095,6 +1097,7 @@ mod tests {
             Command::Volume(None),
             Command::Settings(None, None),
             Command::Settings(Some("k".into()), None),
+            Command::Perm(vec![]),
             Command::Help(None),
             Command::Playlists,
             Command::Save("x".into()),
@@ -1140,7 +1143,7 @@ mod tests {
             ("playlists", &[""]),
             ("delplaylist", &["x"]),
             ("settings", &["", "k v"]),
-            ("perm", &[""]),
+            ("perm", &["", "clear"]),
             ("help", &[""]),
         ];
         let covered: Vec<&str> = samples.iter().map(|(n, _)| *n).collect();

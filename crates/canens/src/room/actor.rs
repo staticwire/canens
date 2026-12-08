@@ -12,7 +12,7 @@ use canens_core::{
     Reply, RoomKey, RoomSettings, TrackView, sanitize_title,
 };
 use canens_store::RoomState;
-use canens_voice::{VoiceEvent, VoiceSession};
+use canens_voice::{VoiceError, VoiceEvent, VoiceSession};
 use time::OffsetDateTime;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, watch};
@@ -67,6 +67,9 @@ pub(super) struct RoomActor {
     pub(super) icy: Option<(EntryId, String)>,
     pub(super) call: Option<Call>,
     pub(super) resolver: Resolver,
+    /// Bumped whenever the bot leaves the call; resolve results of an older
+    /// generation are dropped.
+    pub(super) generation: u64,
 }
 
 impl RoomActor {
@@ -97,6 +100,7 @@ impl RoomActor {
             icy: None,
             call: None,
             resolver,
+            generation: 0,
         };
         (actor, settings_rx)
     }
@@ -136,12 +140,14 @@ impl RoomActor {
         if self.call.is_some() {
             return Ok(());
         }
-        let session = self
-            .deps
-            .voice
-            .join(&self.room)
-            .await
-            .map_err(|e| e.to_string())?;
+        let session = self.deps.voice.join(&self.room).await.map_err(|e| {
+            if let VoiceError::Failed(_) = e {
+                tracing::warn!(room = %self.room.as_str(), error = %e, "could not join the call");
+                "could not join the call; try again later".to_owned()
+            } else {
+                e.to_string()
+            }
+        })?;
         let (driver, events) = Driver::spawn(
             self.deps.driver.clone(),
             Arc::clone(&self.deps.source),
@@ -166,6 +172,8 @@ impl RoomActor {
 
     /// Stops the driver and leaves the call, if the bot is in one.
     pub(super) async fn leave_call(&mut self) {
+        // Links still being resolved belong to the call that is ending.
+        self.generation = self.generation.wrapping_add(1);
         let Some(call) = self.call.take() else {
             return;
         };
@@ -288,6 +296,10 @@ impl RoomActor {
 
     /// Queues resolved tracks and answers the command that asked for them.
     async fn resolved(&mut self, done: Done) {
+        if done.generation != self.generation {
+            tracing::debug!(room = %self.room.as_str(), "dropped a stale resolve result");
+            return;
+        }
         let batch = match done.result {
             Ok(batch) => batch,
             Err(reason) => {
