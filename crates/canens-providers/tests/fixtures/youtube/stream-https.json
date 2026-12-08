@@ -1,0 +1,33 @@
+{
+  "_type": "video",
+  "id": "exampleId01",
+  "title": "Example Song",
+  "duration": 212,
+  "live_status": "not_live",
+  "is_live": false,
+  "format_id": "251",
+  "url": "https://media.example.org/videoplayback?itag=251&sig=EXAMPLESIG",
+  "protocol": "https",
+  "http_headers": {
+    "User-Agent": "Mozilla/5.0 (example)",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-us,en;q=0.5",
+    "Sec-Fetch-Mode": "navigate"
+  },
+  "requested_downloads": [
+    {
+      "format_id": "251",
+      "ext": "webm",
+      "acodec": "opus",
+      "vcodec": "none",
+      "url": "https://media.example.org/videoplayback?itag=251&sig=EXAMPLESIG",
+      "protocol": "https",
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (example)",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-us,en;q=0.5",
+        "Sec-Fetch-Mode": "navigate"
+      }
+    }
+  ]
+}

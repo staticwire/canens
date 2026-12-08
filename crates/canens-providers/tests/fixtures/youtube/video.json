@@ -1,0 +1,13 @@
+{
+  "_type": "video",
+  "id": "exampleId01",
+  "title": "Example Song",
+  "duration": 212,
+  "channel": "Example Channel",
+  "uploader": "Example Uploader",
+  "live_status": "not_live",
+  "is_live": false,
+  "webpage_url": "https://www.youtube.com/watch?v=exampleId01",
+  "extractor": "youtube",
+  "extractor_key": "Youtube"
+}

@@ -1,0 +1,45 @@
+{
+  "_type": "playlist",
+  "id": "PLexamplePlaylist0000000000000000",
+  "title": "Example Playlist",
+  "channel": "Example Channel",
+  "webpage_url": "https://www.youtube.com/playlist?list=PLexamplePlaylist0000000000000000",
+  "extractor": "youtube:tab",
+  "extractor_key": "YoutubeTab",
+  "playlist_count": 3,
+  "entries": [
+    {
+      "_type": "url",
+      "ie_key": "Youtube",
+      "id": "exampleId01",
+      "url": "https://www.youtube.com/watch?v=exampleId01",
+      "title": "First Song",
+      "duration": 180.0,
+      "channel": "First Artist",
+      "uploader": "First Artist",
+      "live_status": null
+    },
+    {
+      "_type": "url",
+      "ie_key": "Youtube",
+      "id": "examplePrv1",
+      "url": "https://www.youtube.com/watch?v=examplePrv1",
+      "title": "[Private video]",
+      "duration": null,
+      "channel": null,
+      "uploader": null,
+      "live_status": null
+    },
+    {
+      "_type": "url",
+      "ie_key": "Youtube",
+      "id": "exampleId03",
+      "url": "https://www.youtube.com/watch?v=exampleId03",
+      "title": "Third Song",
+      "duration": 4000.0,
+      "channel": "Third Artist",
+      "uploader": "Third Artist",
+      "live_status": null
+    }
+  ]
+}

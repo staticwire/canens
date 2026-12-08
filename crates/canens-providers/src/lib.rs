@@ -3,6 +3,7 @@
 //! Provider abstraction: turning user input into playable tracks and streams.
 
 mod registry;
+pub mod youtube;
 
 use std::time::Duration;
 

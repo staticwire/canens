@@ -1,0 +1,27 @@
+{
+  "_type": "video",
+  "id": "exampleLiv1",
+  "title": "Example Live Radio",
+  "duration": null,
+  "live_status": "is_live",
+  "is_live": true,
+  "format_id": "233",
+  "url": "https://media.example.org/manifest/hls_playlist/itag/233/index.m3u8",
+  "protocol": "m3u8_native",
+  "http_headers": {
+    "User-Agent": "Mozilla/5.0 (example)"
+  },
+  "requested_downloads": [
+    {
+      "format_id": "233",
+      "ext": "mp4",
+      "acodec": "mp4a.40.5",
+      "vcodec": "none",
+      "url": "https://media.example.org/manifest/hls_playlist/itag/233/index.m3u8",
+      "protocol": "m3u8_native",
+      "http_headers": {
+        "User-Agent": "Mozilla/5.0 (example)"
+      }
+    }
+  ]
+}

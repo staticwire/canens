@@ -30,3 +30,4 @@ time = { version = "0.3.55", features = ["serde", "formatting", "parsing"] }
 humantime-serde = "1.1.1"
 async-trait = "0.1"
 url = "2.5.9"
+tempfile = "3.27.0"

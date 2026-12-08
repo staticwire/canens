@@ -1,0 +1,18 @@
+{
+  "_type": "video",
+  "id": "exampleId01",
+  "title": "Example Song",
+  "duration": 212,
+  "live_status": "not_live",
+  "is_live": false,
+  "format_id": "140",
+  "url": "https://media.example.org/manifest/dash/example.mpd",
+  "protocol": "http_dash_segments",
+  "requested_downloads": [
+    {
+      "format_id": "140",
+      "url": "https://media.example.org/manifest/dash/example.mpd",
+      "protocol": "http_dash_segments"
+    }
+  ]
+}
