@@ -11,14 +11,18 @@
 //! fills and ffmpeg blocks; for `Fetched` inputs the feeder then blocks on
 //! ffmpeg's stdin and stops reading the HTTP body.
 //!
-//! Timeouts: the first-byte and stall timeouts wrap the channel receive inside
-//! [`Decoder::next`], so they only run while the consumer is polling. A
-//! paused consumer finds buffered frames when it resumes and is never told
+//! Timeouts: the first-byte and stall timeouts run from the first poll of
+//! [`Decoder::next`] after a frame, and only frames move them; ICY titles do
+//! not. Frames already buffered are returned even when the deadline has
+//! passed, so a paused consumer finds them when it resumes and is never told
 //! the stream stalled.
+//!
+//! Dropping a [`Decoder`] aborts its tasks and kills its processes; [`Decoder::stop`]
+//! additionally gives them a grace period and reaps them.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -27,14 +31,15 @@ use canens_net::{IcyDemux, NetPolicy};
 use rustix::process::{Pid, Signal, kill_process};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::mpsc;
+use tokio::sync::mpsc::{self, error::TryRecvError};
 use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout_at};
 
 use crate::{Frame, Framer};
 
 /// Frames buffered between the reader task and the consumer (0.5 s).
 const CHANNEL_FRAMES: usize = 50;
-/// Lines of ffmpeg stderr kept for error reports.
+/// Lines of stderr kept for error reports.
 const STDERR_LINES: usize = 20;
 /// Longest stderr line kept, in bytes.
 const STDERR_LINE_BYTES: usize = 512;
@@ -70,9 +75,10 @@ pub enum DecodeError {
     FirstByteTimeout,
     #[error("the stream stalled")]
     Stalled,
-    /// ffmpeg failed. `stderr_tail` holds its last stderr lines with every
-    /// `http://` and `https://` token removed.
-    #[error("ffmpeg exited with code {code:?}")]
+    /// ffmpeg, or the `Command` input process feeding it, failed.
+    /// `stderr_tail` holds the last stderr lines of the failed process with
+    /// every token containing `://` removed.
+    #[error("a decoder process exited with code {code:?}")]
     Exit {
         code: Option<i32>,
         stderr_tail: String,
@@ -102,24 +108,6 @@ enum Msg {
     Eof,
 }
 
-type Tail = Arc<Mutex<VecDeque<String>>>;
-
-/// A running ffmpeg decoder, with the process feeding it if any.
-#[derive(Debug)]
-pub struct Decoder {
-    ffmpeg: Child,
-    /// The `Command` input process, piped into ffmpeg's stdin.
-    source: Option<Child>,
-    rx: mpsc::Receiver<Msg>,
-    reader: JoinHandle<()>,
-    stderr: JoinHandle<()>,
-    feeder: Option<JoinHandle<()>>,
-    tail: Tail,
-    timeouts: Timeouts,
-    got_frame: bool,
-    finished: bool,
-}
-
 impl std::fmt::Debug for Msg {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -129,6 +117,122 @@ impl std::fmt::Debug for Msg {
             Self::Eof => "Eof",
         })
     }
+}
+
+type Tail = Arc<Mutex<VecDeque<String>>>;
+
+/// How a process ended, as far as the stream is concerned.
+#[derive(Debug, Clone, Copy)]
+enum Outcome {
+    Clean,
+    Failed(Option<i32>),
+}
+
+impl Outcome {
+    fn of(status: Option<ExitStatus>) -> Self {
+        match status {
+            Some(s) if s.success() => Self::Clean,
+            Some(s) => Self::Failed(s.code()),
+            None => Self::Failed(None),
+        }
+    }
+}
+
+/// Progress of the end of a stream after ffmpeg closed its stdout. Every
+/// step stores its result here, so a cancelled [`Decoder::next`] resumes
+/// where it stopped.
+#[derive(Debug, Default)]
+struct Exiting {
+    /// Deadline of the step in progress, set when the step starts.
+    deadline: Option<Instant>,
+    ffmpeg: Option<Outcome>,
+    /// The source did not exit in time and was sent SIGTERM by us.
+    source_signalled: bool,
+    source: Option<Outcome>,
+}
+
+impl Exiting {
+    fn deadline(&mut self, limit: Duration) -> Instant {
+        *self.deadline.get_or_insert_with(|| Instant::now() + limit)
+    }
+}
+
+#[derive(Debug)]
+enum Phase {
+    Running,
+    Exiting(Exiting),
+    Done,
+}
+
+/// A stderr collector: the task and the lines it keeps.
+#[derive(Debug)]
+struct Stderr {
+    /// `None` once the task has been joined.
+    task: Option<JoinHandle<()>>,
+    tail: Tail,
+}
+
+impl Stderr {
+    fn spawn(stderr: impl AsyncRead + Unpin + Send + 'static) -> Self {
+        let tail: Tail = Arc::default();
+        let task = tokio::spawn(collect_stderr(stderr, Arc::clone(&tail)));
+        Self {
+            task: Some(task),
+            tail,
+        }
+    }
+
+    /// Waits until stderr closes or `deadline`. Cancel safe.
+    async fn settle(&mut self, deadline: Instant) {
+        if let Some(task) = self.task.as_mut()
+            && timeout_at(deadline, task).await.is_ok()
+        {
+            self.task = None;
+        }
+    }
+
+    fn abort(&self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+
+    fn text(&self) -> String {
+        self.tail
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// The `Command` input process, piped into ffmpeg's stdin.
+#[derive(Debug)]
+struct Source {
+    child: Child,
+    stderr: Stderr,
+}
+
+/// A running ffmpeg decoder, with the process feeding it if any.
+///
+/// Dropping it aborts its tasks and kills its processes without waiting;
+/// [`Decoder::stop`] terminates them gracefully and reaps them.
+#[derive(Debug)]
+pub struct Decoder {
+    ffmpeg: Child,
+    stderr: Stderr,
+    source: Option<Source>,
+    rx: mpsc::Receiver<Msg>,
+    reader: JoinHandle<()>,
+    feeder: Option<JoinHandle<()>>,
+    timeouts: Timeouts,
+    got_frame: bool,
+    /// When the frame being waited for is overdue. Set on the first poll
+    /// after a frame, cleared by the next frame.
+    deadline: Option<Instant>,
+    phase: Phase,
 }
 
 impl Decoder {
@@ -158,7 +262,7 @@ impl Decoder {
                     .args(args)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
+                    .stderr(Stdio::piped())
                     .kill_on_drop(true)
                     .spawn()
                     .map_err(|_| DecodeError::Spawn)?;
@@ -167,31 +271,35 @@ impl Decoder {
                     .take()
                     .and_then(|out| out.into_owned_fd().ok())
                     .map(Stdio::from);
-                let Some(piped) = piped else {
+                let (Some(piped), Some(stderr)) = (piped, child.stderr.take()) else {
                     terminate(&mut child, cfg.timeouts.kill_grace).await;
                     return Err(DecodeError::Spawn);
                 };
                 cmd.stdin(piped);
-                source = Some(child);
+                source = Some(Source {
+                    child,
+                    stderr: Stderr::spawn(stderr),
+                });
             }
         }
 
         let Ok(mut ffmpeg) = cmd.spawn() else {
-            if let Some(child) = source.as_mut() {
-                terminate(child, cfg.timeouts.kill_grace).await;
+            if let Some(source) = source.as_mut() {
+                source.stderr.abort();
+                terminate(&mut source.child, cfg.timeouts.kill_grace).await;
             }
             return Err(DecodeError::Spawn);
         };
         let (Some(stdout), Some(stderr)) = (ffmpeg.stdout.take(), ffmpeg.stderr.take()) else {
             terminate(&mut ffmpeg, cfg.timeouts.kill_grace).await;
-            if let Some(child) = source.as_mut() {
-                terminate(child, cfg.timeouts.kill_grace).await;
+            if let Some(source) = source.as_mut() {
+                source.stderr.abort();
+                terminate(&mut source.child, cfg.timeouts.kill_grace).await;
             }
             return Err(DecodeError::Spawn);
         };
 
         let (tx, rx) = mpsc::channel(CHANNEL_FRAMES);
-        let tail: Tail = Arc::default();
         let feeder = match (&spec.input, ffmpeg.stdin.take()) {
             (StreamInput::Fetched { url, icy }, Some(stdin)) => Some(tokio::spawn(feed(
                 cfg.net,
@@ -203,19 +311,18 @@ impl Decoder {
             _ => None,
         };
         let reader = tokio::spawn(read_frames(stdout, tx));
-        let stderr = tokio::spawn(collect_stderr(stderr, Arc::clone(&tail)));
 
         Ok(Self {
             ffmpeg,
+            stderr: Stderr::spawn(stderr),
             source,
             rx,
             reader,
-            stderr,
             feeder,
-            tail,
             timeouts: cfg.timeouts,
             got_frame: false,
-            finished: false,
+            deadline: None,
+            phase: Phase::Running,
         })
     }
 
@@ -225,40 +332,56 @@ impl Decoder {
         self.ffmpeg.id()
     }
 
-    /// Waits for the next event. Nothing is read while this is not polled,
-    /// and the timeouts only run while it is.
+    /// Waits for the next event. Nothing is read while this is not polled.
+    ///
+    /// Cancel safe: dropping the future (for example in `tokio::select!`)
+    /// loses no event. The timeout deadline survives the cancellation, and
+    /// the end of the stream resumes where it stopped, so a failure is
+    /// never turned into `Ended`.
     pub async fn next(&mut self) -> DecodeEvent {
-        if self.finished {
-            return DecodeEvent::Ended;
+        match self.phase {
+            Phase::Done => return DecodeEvent::Ended,
+            Phase::Exiting(_) => return self.finish().await,
+            Phase::Running => {}
         }
-        let limit = if self.got_frame {
-            self.timeouts.stall
-        } else {
-            self.timeouts.first_byte
+        let msg = match self.rx.try_recv() {
+            Ok(msg) => Some(msg),
+            Err(TryRecvError::Disconnected) => None,
+            Err(TryRecvError::Empty) => {
+                let limit = if self.got_frame {
+                    self.timeouts.stall
+                } else {
+                    self.timeouts.first_byte
+                };
+                let deadline = *self.deadline.get_or_insert_with(|| Instant::now() + limit);
+                if let Ok(msg) = timeout_at(deadline, self.rx.recv()).await {
+                    msg
+                } else {
+                    self.phase = Phase::Done;
+                    return DecodeEvent::Failed(if self.got_frame {
+                        DecodeError::Stalled
+                    } else {
+                        DecodeError::FirstByteTimeout
+                    });
+                }
+            }
         };
-        match tokio::time::timeout(limit, self.rx.recv()).await {
-            Ok(Some(Msg::Frame(frame))) => {
+        match msg {
+            Some(Msg::Frame(frame)) => {
                 self.got_frame = true;
+                self.deadline = None;
                 DecodeEvent::Frame(frame)
             }
-            Ok(Some(Msg::Title(title))) => DecodeEvent::IcyTitle(title),
-            Ok(Some(Msg::Failed(err))) => {
-                self.finished = true;
+            Some(Msg::Title(title)) => DecodeEvent::IcyTitle(title),
+            Some(Msg::Failed(err)) => {
+                self.phase = Phase::Done;
                 DecodeEvent::Failed(err)
             }
             // The reader also ends without `Eof` if it panicked; the exit
-            // status decides either way.
-            Ok(Some(Msg::Eof) | None) => {
-                self.finished = true;
-                self.exit_event().await
-            }
-            Err(_) => {
-                self.finished = true;
-                DecodeEvent::Failed(if self.got_frame {
-                    DecodeError::Stalled
-                } else {
-                    DecodeError::FirstByteTimeout
-                })
+            // statuses decide either way.
+            Some(Msg::Eof) | None => {
+                self.phase = Phase::Exiting(Exiting::default());
+                self.finish().await
             }
         }
     }
@@ -266,52 +389,109 @@ impl Decoder {
     /// Stops both processes: SIGTERM, then SIGKILL after `kill_grace`. Every
     /// child is waited for, so none is left as a zombie.
     pub async fn stop(mut self) {
-        if let Some(feeder) = self.feeder.take() {
-            feeder.abort();
-        }
-        self.reader.abort();
+        self.abort_tasks();
         let grace = self.timeouts.kill_grace;
         let source = async {
-            if let Some(child) = self.source.as_mut() {
-                terminate(child, grace).await;
+            if let Some(source) = self.source.as_mut() {
+                terminate(&mut source.child, grace).await;
             }
         };
         tokio::join!(terminate(&mut self.ffmpeg, grace), source);
-        self.stderr.abort();
     }
 
-    /// Turns ffmpeg's exit into `Ended` or `Exit` once stdout is closed.
-    async fn exit_event(&mut self) -> DecodeEvent {
-        let grace = self.timeouts.kill_grace;
+    fn abort_tasks(&self) {
+        if let Some(feeder) = &self.feeder {
+            feeder.abort();
+        }
+        self.reader.abort();
+        self.stderr.abort();
+        if let Some(source) = &self.source {
+            source.stderr.abort();
+        }
+    }
+
+    /// Turns the exit of ffmpeg and of the source into `Ended` or `Exit`
+    /// once ffmpeg's stdout is closed. Cancel safe: each step records its
+    /// result in the `Exiting` phase, and the phase becomes `Done` only once
+    /// the event is produced.
+    async fn finish(&mut self) -> DecodeEvent {
+        let Phase::Exiting(exiting) = &mut self.phase else {
+            return DecodeEvent::Ended;
+        };
+        let Timeouts {
+            stall,
+            kill_grace: grace,
+            ..
+        } = self.timeouts;
+
         // ffmpeg exits right after closing stdout; bound the wait anyway.
-        let status = match tokio::time::timeout(self.timeouts.stall, self.ffmpeg.wait()).await {
-            Ok(Ok(status)) => Some(status),
-            Ok(Err(_)) => None,
-            Err(_) => {
-                terminate(&mut self.ffmpeg, grace).await;
-                None
+        let ffmpeg = if let Some(outcome) = exiting.ffmpeg {
+            outcome
+        } else {
+            let deadline = exiting.deadline(stall);
+            let outcome = match timeout_at(deadline, self.ffmpeg.wait()).await {
+                Ok(Ok(status)) => Outcome::of(Some(status)),
+                Ok(Err(_)) => Outcome::Failed(None),
+                Err(_) => {
+                    let _ = self.ffmpeg.start_kill();
+                    let _ = self.ffmpeg.wait().await;
+                    Outcome::Failed(None)
+                }
+            };
+            exiting.ffmpeg = Some(outcome);
+            exiting.deadline = None;
+            outcome
+        };
+
+        // The source closed its stdout before ffmpeg saw EOF, so it should
+        // be exiting too. If ffmpeg failed, its own report wins and the
+        // source is not waited for.
+        let source = match (self.source.as_mut(), exiting.source) {
+            (None, _) => Outcome::Clean,
+            (Some(_), Some(outcome)) => outcome,
+            (Some(source), None) => {
+                if matches!(ffmpeg, Outcome::Clean) && !exiting.source_signalled {
+                    let deadline = exiting.deadline(stall);
+                    match timeout_at(deadline, source.child.wait()).await {
+                        Ok(Ok(status)) => exiting.source = Some(Outcome::of(Some(status))),
+                        Ok(Err(_)) => exiting.source = Some(Outcome::Failed(None)),
+                        Err(_) => exiting.source_signalled = true,
+                    }
+                } else {
+                    exiting.source_signalled = true;
+                }
+                if exiting.source.is_none() {
+                    // Our own SIGTERM is not a failure of the source.
+                    terminate(&mut source.child, grace).await;
+                    exiting.source = Some(Outcome::Clean);
+                }
+                exiting.deadline = None;
+                exiting.source.unwrap_or(Outcome::Clean)
             }
         };
-        if let Some(child) = self.source.as_mut() {
-            terminate(child, grace).await;
-        }
-        if status.is_some_and(|s| s.success()) {
-            return DecodeEvent::Ended;
-        }
-        // stderr reaches EOF once ffmpeg is gone; wait for the last lines.
-        let _ = tokio::time::timeout(grace, &mut self.stderr).await;
-        let stderr_tail = self
-            .tail
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .join("\n");
-        DecodeEvent::Failed(DecodeError::Exit {
-            code: status.and_then(|s| s.code()),
-            stderr_tail,
-        })
+
+        let (code, stderr) = match (ffmpeg, source, self.source.as_mut()) {
+            (Outcome::Failed(code), _, _) => (code, &mut self.stderr),
+            (Outcome::Clean, Outcome::Failed(code), Some(source)) => (code, &mut source.stderr),
+            _ => {
+                self.phase = Phase::Done;
+                return DecodeEvent::Ended;
+            }
+        };
+        // stderr reaches EOF once the process is gone; wait for the last lines.
+        let deadline = exiting.deadline(grace);
+        stderr.settle(deadline).await;
+        let stderr_tail = stderr.text();
+        self.phase = Phase::Done;
+        DecodeEvent::Failed(DecodeError::Exit { code, stderr_tail })
+    }
+}
+
+impl Drop for Decoder {
+    /// Aborts the tasks, which drops the HTTP connection of a `Fetched`
+    /// input; the processes are killed by `kill_on_drop`.
+    fn drop(&mut self) {
+        self.abort_tasks();
     }
 }
 
@@ -355,12 +535,15 @@ fn ffmpeg_args(input: &StreamInput, from: Duration) -> Vec<String> {
     args
 }
 
-/// `Name: value\r\n` lines for `-headers`. A header containing CR or LF is
-/// dropped, so it cannot inject further headers.
+/// `Name: value\r\n` lines for `-headers`. A header whose name is not an
+/// HTTP token or whose value is not visible ASCII (which excludes CR and LF)
+/// is dropped, so it cannot inject further headers.
 fn header_lines(headers: &[Header]) -> String {
     let mut out = String::new();
     for h in headers {
-        if !(h.name.contains(['\r', '\n']) || h.value.contains(['\r', '\n'])) {
+        if http::HeaderName::from_bytes(h.name.as_bytes()).is_ok()
+            && http::HeaderValue::from_str(&h.value).is_ok()
+        {
             out.push_str(&h.name);
             out.push_str(": ");
             out.push_str(&h.value);
@@ -483,15 +666,12 @@ async fn collect_stderr(stderr: impl AsyncRead + Unpin, tail: Tail) {
     }
 }
 
-/// Removes every whitespace-separated token containing `http://` or
-/// `https://` and caps the line length.
+/// Removes every whitespace-separated token containing `://` (a URL of any
+/// scheme) and caps the line length.
 fn strip_urls(line: &str) -> String {
     let mut out = line
         .split_whitespace()
-        .filter(|token| {
-            let lower = token.to_ascii_lowercase();
-            !(lower.contains("http://") || lower.contains("https://"))
-        })
+        .filter(|token| !token.contains("://"))
         .collect::<Vec<_>>()
         .join(" ");
     if out.len() > STDERR_LINE_BYTES {
@@ -533,6 +713,10 @@ mod tests {
         let out = strip_urls(line);
         assert_eq!(out, "[http @ 0x1] HTTP error 403 Forbidden");
         assert!(!strip_urls("HTTPS://A.EXAMPLE.ORG/x").contains("EXAMPLE"));
+        assert_eq!(
+            strip_urls("open rtmp://live.example.org/k ftp://f.example.org/x failed"),
+            "open failed"
+        );
     }
 
     #[test]
@@ -559,6 +743,22 @@ mod tests {
                 Header {
                     name: "X-Bad".into(),
                     value: "v\r\nInjected: 1".into(),
+                },
+                Header {
+                    name: "Bad Name".into(),
+                    value: "v".into(),
+                },
+                Header {
+                    name: "X-Injected: 1\r\nX-More".into(),
+                    value: "v".into(),
+                },
+                Header {
+                    name: "X-Control".into(),
+                    value: "a\u{7f}b".into(),
+                },
+                Header {
+                    name: String::new(),
+                    value: "v".into(),
                 },
             ]),
             Duration::ZERO,

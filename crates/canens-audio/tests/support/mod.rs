@@ -138,6 +138,7 @@ fn icy_body() -> Vec<u8> {
 pub struct TestServer {
     pub addr: SocketAddr,
     hits: Arc<AtomicUsize>,
+    closed: Arc<AtomicUsize>,
 }
 
 impl TestServer {
@@ -149,6 +150,21 @@ impl TestServer {
     /// Number of requests the server has seen.
     pub fn hits(&self) -> usize {
         self.hits.load(Ordering::SeqCst)
+    }
+
+    /// Number of `/stall` response bodies the server has dropped, which
+    /// happens when the client closes the connection.
+    pub fn closed(&self) -> usize {
+        self.closed.load(Ordering::SeqCst)
+    }
+}
+
+/// Counts a dropped response body.
+struct DropCount(Arc<AtomicUsize>);
+
+impl Drop for DropCount {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -182,7 +198,8 @@ async fn icy(headers: HeaderMap) -> Response {
 ///
 /// Four 0.5 s chunks go out 250 ms apart: ffmpeg probes a piped WAV for
 /// a little more than 1 s of audio before it writes anything.
-async fn stall() -> Response {
+async fn stall(State(closed): State<Arc<AtomicUsize>>) -> Response {
+    let guard = DropCount(closed);
     let pcm = sine_pcm(2.0);
     let mut chunks: Vec<Vec<u8>> = pcm.chunks(pcm.len() / 4).map(<[u8]>::to_vec).collect();
     chunks[0].splice(0..0, wav_header(u32::MAX - 64));
@@ -192,10 +209,56 @@ async fn stall() -> Response {
         }
         Ok::<_, Infallible>(Bytes::from(chunk))
     });
-    let body = paced.chain(stream::pending());
+    let body = paced.chain(stream::pending()).map(move |chunk| {
+        let _ = &guard;
+        chunk
+    });
     (
         [(header::CONTENT_TYPE, "audio/wav")],
         Body::from_stream(body),
+    )
+        .into_response()
+}
+
+/// `icy-metaint` of the `/icy-stall` stream.
+pub const STALL_METAINT: usize = 16;
+
+/// Like `/stall` with ICY metadata every `STALL_METAINT` bytes, but after the
+/// audio a new title arrives every 200 ms, each after only `STALL_METAINT`
+/// bytes of silence: far too little audio for a frame.
+async fn icy_stall() -> Response {
+    let mut audio = sine_wav(2.0);
+    audio.resize(audio.len().next_multiple_of(STALL_METAINT), 0);
+    let mut body = Vec::new();
+    for chunk in audio.chunks(STALL_METAINT) {
+        body.extend_from_slice(chunk);
+        body.push(0);
+    }
+    let chunks: Vec<Vec<u8>> = body
+        .chunks(body.len() / 4 + 1)
+        .map(<[u8]>::to_vec)
+        .collect();
+    let paced = stream::iter(chunks.into_iter().enumerate()).then(|(i, chunk)| async move {
+        if i > 0 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        Ok::<_, Infallible>(Bytes::from(chunk))
+    });
+    let titles = stream::iter(0u32..).then(|n| async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut chunk = vec![0; STALL_METAINT];
+        chunk.extend_from_slice(&icy_block(Some(&format!("Tick {n}"))));
+        Ok::<_, Infallible>(Bytes::from(chunk))
+    });
+    (
+        [
+            (header::CONTENT_TYPE, "audio/wav".to_owned()),
+            (
+                header::HeaderName::from_static("icy-metaint"),
+                STALL_METAINT.to_string(),
+            ),
+        ],
+        Body::from_stream(paced.chain(titles)),
     )
         .into_response()
 }
@@ -214,17 +277,20 @@ async fn silent() -> Response {
 ///
 /// Routes: `/sine.wav` (3 s, 440 Hz), `/icy` (ICY stream with two titles when
 /// requested with `Icy-MetaData: 1`), `/stall` (audio for 1 s, then silence),
-/// `/silent` (no data at all),
+/// `/icy-stall` (audio for 1 s, then only ICY titles), `/silent` (no data at
+/// all),
 /// `/page.html` (HTML).
 pub async fn serve() -> TestServer {
     let hits = Arc::new(AtomicUsize::new(0));
+    let closed = Arc::new(AtomicUsize::new(0));
     let app = Router::new()
         .route(
             "/sine.wav",
             get(|| async { ([(header::CONTENT_TYPE, "audio/wav")], sine_wav(3.0)) }),
         )
         .route("/icy", get(icy))
-        .route("/stall", get(stall))
+        .route("/stall", get(stall).with_state(Arc::clone(&closed)))
+        .route("/icy-stall", get(icy_stall))
         .route("/silent", get(silent))
         .route(
             "/page.html",
@@ -241,7 +307,7 @@ pub async fn serve() -> TestServer {
     tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
-    TestServer { addr, hits }
+    TestServer { addr, hits, closed }
 }
 
 /// Default timeouts for tests.

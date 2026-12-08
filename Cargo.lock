@@ -328,6 +328,7 @@ dependencies = [
  "canens-core",
  "canens-net",
  "futures-util",
+ "http",
  "rustix",
  "thiserror",
  "tokio",

@@ -12,6 +12,7 @@ use canens_audio::{DecodeError, DecodeEvent, Decoder, FfmpegConfig, Frame};
 use canens_core::stream::{Header, StreamInput, StreamSpec};
 use canens_net::NetPolicy;
 use support::{ICY_TITLES, TONE_HZ, TestServer};
+use tokio::time::timeout;
 
 fn config(net: NetPolicy) -> FfmpegConfig {
     FfmpegConfig {
@@ -331,4 +332,164 @@ async fn command_output_is_piped_into_ffmpeg() {
     assert_frames_near(run.frames.len(), 100, 1);
     let hz = frequency(&run.frames);
     assert!((hz - TONE_HZ).abs() <= 2.0, "frequency {hz}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn drop_releases_the_connection() {
+    let server = support::serve().await;
+    let mut cfg = config(support::lax_policy());
+    cfg.timeouts.stall = Duration::from_secs(1);
+    let mut decoder = Decoder::start(
+        &cfg,
+        &fetched_input(&server, "/stall", false),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    let run = drain(&mut decoder).await;
+    assert!(
+        matches!(run.end, DecodeEvent::Failed(DecodeError::Stalled)),
+        "{:?}",
+        run.end
+    );
+    assert_eq!(server.closed(), 0, "the connection closed before the drop");
+    drop(decoder);
+    let closed = timeout(Duration::from_secs(3), async {
+        while server.closed() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the server still holds the connection");
+}
+
+/// Writes a wrapper that runs ffmpeg, closes its stdout, and only exits
+/// (with ffmpeg's status) 0.5 s later, so the decoder has to wait for it.
+fn slow_exit_wrapper() -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::temp_dir().join(format!("canens-slow-exit-{}.sh", std::process::id()));
+    let ffmpeg = support::ffmpeg().to_string_lossy().replace('\'', r"'\''");
+    let script =
+        format!("#!/bin/sh\n'{ffmpeg}' \"$@\"\nstatus=$?\nexec >&-\nsleep 0.5\nexit $status\n");
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancelled_next_still_reports_exit() {
+    let server = support::serve().await;
+    let wrapper = slow_exit_wrapper();
+    let mut cfg = config(support::lax_policy());
+    cfg.program.clone_from(&wrapper);
+    let spec = url_input(&server, "/page.html");
+    // Other tests spawning processes can briefly hold the new script open
+    // for writing (ETXTBSY), so retry the start.
+    let mut decoder = None;
+    for _ in 0..20 {
+        if let Ok(started) = Decoder::start(&cfg, &spec, Duration::ZERO).await {
+            decoder = Some(started);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let mut decoder = decoder.expect("the wrapper did not start");
+    // Cancel `next()` after a few microseconds, again and again, as a
+    // `tokio::select!` loop with a busy other branch would. The 0.5 s exit
+    // wait is cancelled many times.
+    let started = Instant::now();
+    let (end, cancelled) = timeout(Duration::from_secs(60), async {
+        let mut cancelled = 0u32;
+        loop {
+            match timeout(Duration::from_micros(50), decoder.next()).await {
+                Err(_) => cancelled += 1,
+                Ok(DecodeEvent::Frame(_) | DecodeEvent::IcyTitle(_)) => {}
+                Ok(end) => return (end, cancelled),
+            }
+        }
+    })
+    .await
+    .expect("decoder did not finish");
+    let _ = std::fs::remove_file(&wrapper);
+    assert!(cancelled > 0, "next() was never cancelled");
+    assert!(
+        started.elapsed() >= Duration::from_millis(400),
+        "the end did not wait for the exit"
+    );
+    let DecodeEvent::Failed(DecodeError::Exit { code, stderr_tail }) = &end else {
+        panic!("expected an exit failure, got {end:?}");
+    };
+    assert_ne!(*code, Some(0));
+    assert!(!stderr_tail.trim().is_empty(), "stderr tail is empty");
+    assert!(matches!(decoder.next().await, DecodeEvent::Ended));
+    decoder.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failing_source_is_reported() {
+    // lavfi generates the input here only; production code never uses it.
+    let script = r#""$0" -hide_banner -loglevel error -nostdin -f lavfi \
+        -i sine=frequency=440:sample_rate=48000:duration=1 -f wav pipe:1 &&
+        echo "source broke reading https://media.example.org/a?sig=S" >&2
+        exit 1"#;
+    let input = StreamInput::Command {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            script.into(),
+            support::ffmpeg().to_string_lossy().into_owned(),
+        ],
+    };
+    let run = decode(&config(support::lax_policy()), &spec(input), Duration::ZERO).await;
+    // ffmpeg decodes the audio cleanly; only the source's status shows it failed.
+    assert_frames_near(run.frames.len(), 100, 1);
+    let DecodeEvent::Failed(DecodeError::Exit { code, stderr_tail }) = &run.end else {
+        panic!("expected an exit failure, got {:?}", run.end);
+    };
+    assert_eq!(*code, Some(1));
+    assert_eq!(stderr_tail, "source broke reading");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn icy_titles_do_not_hide_a_stall() {
+    let server = support::serve().await;
+    let mut cfg = config(support::lax_policy());
+    cfg.timeouts.stall = Duration::from_secs(2);
+    let mut decoder = Decoder::start(
+        &cfg,
+        &fetched_input(&server, "/icy-stall", true),
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    let mut frames = 0;
+    let mut titles_after_audio = 0;
+    let mut last = Instant::now();
+    let end = timeout(Duration::from_secs(20), async {
+        loop {
+            match decoder.next().await {
+                DecodeEvent::Frame(_) => {
+                    frames += 1;
+                    titles_after_audio = 0;
+                    last = Instant::now();
+                }
+                DecodeEvent::IcyTitle(_) => titles_after_audio += 1,
+                end => return end,
+            }
+        }
+    })
+    .await
+    .expect("titles hid the stall");
+    let waited = last.elapsed();
+    decoder.stop().await;
+    assert!(
+        matches!(end, DecodeEvent::Failed(DecodeError::Stalled)),
+        "{end:?}"
+    );
+    assert!(frames > 0, "no audio before the stall");
+    assert!(titles_after_audio >= 3, "{titles_after_audio} titles");
+    assert!(
+        waited >= Duration::from_secs(1) && waited <= Duration::from_secs(3),
+        "stall reported after {waited:?}"
+    );
 }
