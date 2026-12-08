@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
-use matrix_rtc_call_sdk::{CallEvent, LiveKitCall, LiveKitCallOptions, open_slot};
-use matrix_rtc_core::SlotEncryption;
+use matrix_rtc_call_sdk::{CallEvent, LiveKitCall, LiveKitCallOptions};
+use matrix_rtc_core::compat::MembershipFormat;
 use matrix_rtc_transport::MediaStreamKind;
 use matrix_sdk::encryption::EncryptionSettings;
 use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoomRequest;
@@ -19,11 +19,14 @@ use matrix_sdk::ruma::events::InitialStateEvent;
 use matrix_sdk::ruma::events::room::history_visibility::{
     HistoryVisibility, RoomHistoryVisibilityEventContent,
 };
-use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+use matrix_sdk::ruma::events::room::message::{
+    MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContent,
+};
 use matrix_sdk::ruma::{OwnedUserId, UserId};
 use matrix_sdk::{Client, Room, RoomMemberships};
 use matrix_sdk_ui::sync_service::SyncService;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 /// The slot of a room's main call.
@@ -36,6 +39,8 @@ const MEASURE_EVERY: Duration = Duration::from_millis(500);
 const STREAM_WAIT: Duration = Duration::from_secs(60);
 /// Longest wait for a clean window of tone once the stream runs.
 const TONE_WAIT: Duration = Duration::from_secs(45);
+/// Longest wait for a member to show up in the roster after its stream began.
+const ROSTER_WAIT: Duration = Duration::from_secs(5);
 /// Longest silence of the frame stream before the track is fetched again.
 const STALL: Duration = Duration::from_secs(5);
 /// Power at 440 Hz must exceed power at 1000 Hz at least this many times.
@@ -128,7 +133,7 @@ impl Listener {
         })
     }
 
-    /// Creates an encrypted room, opens the call slot in it and invites `bot`.
+    /// Creates an encrypted room and invites `bot`; no call slot is opened.
     pub async fn create_room(&self, bot: &UserId) -> Result<Room> {
         let mut request = CreateRoomRequest::new();
         request.invite = vec![bot.to_owned()];
@@ -146,19 +151,6 @@ impl Listener {
         room.enable_encryption()
             .await
             .context("enabling encryption")?;
-        // Without an open slot, nobody counts as being in the call.
-        open_slot(
-            &self.client,
-            room.room_id().as_str(),
-            SLOT_ID,
-            "m.call",
-            Some(SlotEncryption {
-                encryption_type: "m.per_member".to_owned(),
-                extra: std::collections::BTreeMap::default(),
-            }),
-        )
-        .await
-        .context("opening the call slot")?;
         Ok(room)
     }
 
@@ -182,12 +174,49 @@ impl Listener {
         }
     }
 
+    /// Starts collecting the notices that other users send to `room`.
+    pub fn watch_notices(&self, room: &Room) -> Notices {
+        let (tx, rx) = unbounded_channel();
+        let own = self.client.user_id().map(ToOwned::to_owned);
+        room.add_event_handler(move |event: OriginalSyncRoomMessageEvent| {
+            let tx = tx.clone();
+            let own = own.clone();
+            async move {
+                if let MessageType::Notice(notice) = event.content.msgtype
+                    && own.as_deref() != Some(event.sender.as_ref())
+                {
+                    // The test may have stopped listening.
+                    let _ = tx.send(notice.body);
+                }
+            }
+        });
+        Notices(rx)
+    }
+
     /// Sends a plain text message.
     pub async fn say(&self, room: &Room, text: &str) -> Result<()> {
         room.send(RoomMessageEventContent::text_plain(text))
             .await
             .with_context(|| format!("sending {text:?}"))?;
         Ok(())
+    }
+}
+
+/// Notices of a room, in the order they arrived.
+pub struct Notices(UnboundedReceiver<String>);
+
+impl Notices {
+    /// Waits for a notice whose text is `text`.
+    pub async fn wait_for(&mut self, text: &str, within: Duration) -> Result<()> {
+        let deadline = Instant::now() + within;
+        loop {
+            match timeout_at(deadline, self.0.recv()).await {
+                Err(_) => bail!("no notice {text:?} within {within:?}"),
+                Ok(None) => bail!("the room stopped delivering messages"),
+                Ok(Some(body)) if body == text => return Ok(()),
+                Ok(Some(_)) => {}
+            }
+        }
     }
 }
 
@@ -198,13 +227,15 @@ pub struct Call {
 }
 
 impl Call {
-    /// Joins the main call of `room` with `auto_subscribe: true`.
+    /// Joins the main call of `room` in the room-state format with
+    /// `auto_subscribe: true`; the call is already open when the bot is in it.
     pub async fn join(room: &Room) -> Result<Self> {
         let call = LiveKitCall::join(
             room,
             LiveKitCallOptions {
                 slot_id: SLOT_ID.to_owned(),
                 auto_subscribe: true,
+                format: MembershipFormat::RoomState,
                 ..LiveKitCallOptions::default()
             },
         )
@@ -232,16 +263,27 @@ impl Call {
             else {
                 continue;
             };
-            let Some(peer) = self
-                .call
-                .participants()
-                .into_iter()
-                .find(|p| p.member_id == member_id && !p.is_local)
-            else {
+            let Some(peer) = self.find_remote(&member_id).await else {
                 continue;
             };
             let user = UserId::parse(&peer.user_id).context("parsing the streaming user")?;
             return Ok((member_id, user));
+        }
+    }
+
+    /// The roster entry of `member_id`, which may trail the stream event.
+    async fn find_remote(&self, member_id: &str) -> Option<matrix_rtc_call_sdk::Participant> {
+        let deadline = Instant::now() + ROSTER_WAIT;
+        loop {
+            let found = self
+                .call
+                .participants()
+                .into_iter()
+                .find(|p| p.member_id == member_id && !p.is_local);
+            if found.is_some() || Instant::now() >= deadline {
+                return found;
+            }
+            sleep(Duration::from_millis(100)).await;
         }
     }
 
@@ -286,21 +328,31 @@ impl Call {
                     break;
                 }
             }
+            sleep(Duration::from_millis(250)).await;
         }
         bail!("no {WINDOW:?} window of the 440 Hz tone arrived; last measurement {last:?}")
     }
 
-    /// Waits until no other member is left in the call.
-    pub async fn wait_until_alone(&self, within: Duration) -> Result<()> {
+    /// Waits until the member `member` has left the call.
+    pub async fn wait_until_gone(&mut self, member: &str, within: Duration) -> Result<()> {
         let deadline = Instant::now() + within;
         loop {
-            if self.call.participants().iter().all(|p| p.is_local) {
+            if !self
+                .call
+                .participants()
+                .iter()
+                .any(|p| p.member_id == member)
+            {
                 return Ok(());
             }
-            if Instant::now() >= deadline {
-                bail!("the bot was still in the call after {within:?}");
+            match timeout_at(deadline, self.events.recv()).await {
+                Err(_) => bail!("the bot was still in the call after {within:?}"),
+                Ok(Err(RecvError::Closed)) => bail!("the call ended before the bot left"),
+                Ok(Ok(CallEvent::ParticipantLeft { member_id, .. })) if member_id == member => {
+                    return Ok(());
+                }
+                Ok(_) => {}
             }
-            sleep(Duration::from_millis(250)).await;
         }
     }
 

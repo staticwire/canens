@@ -31,7 +31,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use matrix_sdk::ruma::UserId;
 use tokio::process::{Child, Command};
 
@@ -41,6 +41,12 @@ use listener::{Call, Listener};
 const HOMESERVER_ENV: &str = "CANENS_E2E_HOMESERVER";
 /// Longest wait for the bot to log in, sync and accept the invite.
 const BOT_JOIN: Duration = Duration::from_secs(120);
+/// Longest run of the whole scenario, bot log printing excluded.
+const OVERALL: Duration = Duration::from_secs(600);
+/// Longest wait for one request of the test's HTTP client.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest wait for the bot to start its own call after `!play`.
+const BOT_CALL: Duration = Duration::from_secs(60);
 /// How soon after `!stop` the bot must be out of the call.
 const LEAVE_WITHIN: Duration = Duration::from_secs(5);
 
@@ -100,7 +106,6 @@ impl Bot {
             r#"[matrix]
 homeserver = "{homeserver}"
 user = "{user}"
-membership_format = "msc"
 
 [http]
 bind = "127.0.0.1:0"
@@ -159,6 +164,9 @@ cache = "{cache}"
     fn print_log(&self) {
         let log = std::fs::read_to_string(&self.log).unwrap_or_default();
         eprintln!("--- canens log ---\n{log}\n--- end of canens log ---");
+        if let Some(copy) = std::env::var_os("CANENS_E2E_LOG") {
+            let _ = std::fs::write(copy, log);
+        }
     }
 }
 
@@ -180,7 +188,11 @@ async fn listener_hears_the_bot_in_an_encrypted_call() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
     let mut bot: Option<Bot> = None;
-    let outcome = scenario(&homeserver, dir.path(), &mut bot).await;
+    let outcome =
+        match tokio::time::timeout(OVERALL, scenario(&homeserver, dir.path(), &mut bot)).await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(anyhow::anyhow!("the scenario took longer than {OVERALL:?}")),
+        };
     if let Err(err) = &outcome {
         eprintln!("e2e failed: {err:#}");
         if let Some(bot) = &bot {
@@ -192,7 +204,7 @@ async fn listener_hears_the_bot_in_an_encrypted_call() {
 }
 
 async fn scenario(homeserver: &str, dir: &Path, bot_slot: &mut Option<Bot>) -> Result<()> {
-    let http = reqwest::Client::new();
+    let http = reqwest::Client::builder().timeout(HTTP_TIMEOUT).build()?;
     let id = suffix();
     let (bot_name, bot_password) = (format!("bot-{id}"), format!("pw-{id}-bot"));
     let (listener_name, listener_password) =
@@ -225,16 +237,20 @@ async fn scenario(homeserver: &str, dir: &Path, bot_slot: &mut Option<Bot>) -> R
         }
     }
 
-    // Already in the call when the bot starts, so nothing is missed.
-    let mut call = Call::join(&room).await?;
+    // The room has no call: the bot starts its own, alone, and asks to be joined.
+    let mut notices = listener.watch_notices(&room);
     listener.say(&room, &format!("!play {tone_url}")).await?;
+    notices
+        .wait_for("Join the call to listen.", BOT_CALL)
+        .await?;
+    let mut call = Call::join(&room).await?;
     let (member, who) = call.wait_for_stream().await?;
-    assert_eq!(who, bot_user, "the stream is not the bot's");
+    ensure!(who == bot_user, "the stream is {who}, not the bot's");
     let heard = call.hear_tone(&member).await?;
     eprintln!("heard the tone: {heard:?}");
-    assert!(heard.is_tone());
+    ensure!(heard.is_tone(), "the audio is not the tone: {heard:?}");
 
     listener.say(&room, "!stop").await?;
-    call.wait_until_alone(LEAVE_WITHIN).await?;
+    call.wait_until_gone(&member, LEAVE_WITHIN).await?;
     call.leave().await
 }

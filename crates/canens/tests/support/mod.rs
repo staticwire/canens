@@ -119,9 +119,9 @@ async fn endless() -> Response {
         .into_response()
 }
 
-/// A 10 s WAV of the sine, served whole.
+/// A 30 s WAV of the sine, served whole.
 async fn tone() -> Response {
-    let pcm = sine_pcm(10.0);
+    let pcm = sine_pcm(30.0);
     let mut body = wav_header(pcm.len() as u32);
     body.extend_from_slice(&pcm);
     ([(header::CONTENT_TYPE, "audio/wav")], body).into_response()
@@ -130,7 +130,7 @@ async fn tone() -> Response {
 /// Starts the server on an ephemeral loopback port.
 ///
 /// Routes: `/endless` (audio for 1 s, then an open connection without data)
-/// and `/tone.wav` (the sine for 10 s, then the end of the file).
+/// and `/tone.wav` (the sine for 30 s, then the end of the file).
 pub async fn serve() -> TestServer {
     let app = Router::new()
         .route("/endless", get(endless))
