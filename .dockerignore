@@ -1,0 +1,12 @@
+# Keep the build context small and free of local-only files.
+.git
+.github
+.claude
+.superpowers
+CLAUDE.md
+docs
+target
+data
+cache
+.env
+*.sqlite*

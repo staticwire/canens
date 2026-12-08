@@ -102,3 +102,26 @@ jobs:
           git fetch --depth 1 "${SERVER/https:\/\//https://x-access-token:${TOKEN}@}/${REPO}" "${SHA}"
           git checkout --detach FETCH_HEAD
       - run: scripts/check-spdx.sh && scripts/check-public.sh
+  docker:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        env:
+          TOKEN: ${{ github.token }}
+          SERVER: ${{ github.server_url }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          git init .
+          git fetch --depth 1 "${SERVER/https:\/\//https://x-access-token:${TOKEN}@}/${REPO}" "${SHA}"
+          git checkout --detach FETCH_HEAD
+      - name: Build image (amd64, no push)
+        run: >
+          docker build -f docker/Dockerfile
+          --build-arg DENO_VERSION="$(cat docker/deno.version)"
+          --build-arg YT_DLP_VERSION="$(cat docker/yt-dlp.version)"
+          -t canens:ci .
+      - name: Check bundled tools
+        run: >
+          docker run --rm --entrypoint sh canens:ci -c
+          'canens --version && ffmpeg -version | head -1 && deno --version | head -1 && yt-dlp --version && id -u'

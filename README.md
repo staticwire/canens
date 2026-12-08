@@ -13,6 +13,33 @@ provide any hosted service, instance or account. Whoever deploys Canens is
 solely responsible for how it is used, including complying with the terms of
 service of every third-party service and content source it connects to.
 
+## Quick start
+
+Canens ships as a single container image with everything inside (ffmpeg,
+Deno and yt-dlp included). Replace `OWNER` with the lowercase GitHub owner that
+publishes the image. Put the bot's Matrix password in `./secrets/matrix_password`
+(readable by uid 10001), then:
+
+```sh
+mkdir -p data
+docker run -d --name canens --restart unless-stopped \
+  --read-only --tmpfs /tmp \
+  -p 127.0.0.1:8080:8080 \
+  -v "$PWD/data:/data" \
+  -v "$PWD/secrets/matrix_password:/run/secrets/matrix_password:ro" \
+  -e CANENS_MATRIX__HOMESERVER=https://matrix.example.org \
+  -e CANENS_MATRIX__USER=@canens:example.org \
+  -e CANENS_MATRIX__PASSWORD_FILE=/run/secrets/matrix_password \
+  ghcr.io/OWNER/canens:latest
+```
+
+The same setup as Docker Compose is in [compose.example.yaml](compose.example.yaml).
+Optionally mount a config file at `/config/canens.toml` (see
+[canens.example.toml](canens.example.toml)); every setting can also be given as a
+`CANENS_<SECTION>__<KEY>` environment variable, and secrets can be passed with the
+`*_FILE` variant. The image runs as uid 10001; `/data` holds the state and must be
+writable by that user. The `edge` tag follows the main branch.
+
 ## Building
 
 ```sh
