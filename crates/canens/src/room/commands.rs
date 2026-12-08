@@ -318,7 +318,7 @@ impl RoomActor {
         self.queue_changed().await
     }
 
-    async fn join(&mut self) -> Reply {
+    pub(super) async fn join(&mut self) -> Reply {
         let joined = match self.ensure_call().await {
             Ok(joined) => joined,
             Err(e) => return Reply::Failed(e),

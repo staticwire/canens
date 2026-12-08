@@ -13,11 +13,13 @@ workspace = true
 anyhow = "1"
 async-trait.workspace = true
 canens-audio = { path = "../canens-audio", version = "0.0.0" }
+canens-matrix = { path = "../canens-matrix", version = "0.0.0" }
 canens-net = { path = "../canens-net", version = "0.0.0" }
 canens-providers = { path = "../canens-providers", version = "0.0.0" }
 canens-api = { path = "../canens-api", version = "0.0.0" }
 canens-store = { path = "../canens-store", version = "0.0.0" }
 canens-voice = { path = "../canens-voice", version = "0.0.0" }
+prometheus-client = "0.26"
 clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }

@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use canens::room::{
-    Chat, NOTHING_PLAYABLE, PlaybackSettings, RoomDeps, RoomHandle, RoomMsg, RulesWriteError,
-    spawn_room,
+    Chat, NOTHING_PLAYABLE, PlaybackSettings, RoomDeps, RoomDepsFactory, RoomHandle, RoomMetrics,
+    RoomMsg, Router, RulesWriteError, spawn_room,
 };
 use canens_audio::{AudioSink, DriverConfig, FfmpegConfig, StreamSource, Timeouts};
 use canens_core::stream::{StreamInput, StreamSpec};
@@ -220,6 +220,8 @@ impl RecordingChat {
 #[async_trait]
 impl Chat for RecordingChat {
     async fn reply(&self, _room: &RoomKey, to_event: &str, reply: Reply) {
+        // Test fault: a reply to an event named `panic...` crashes the actor.
+        assert!(!to_event.starts_with("panic"), "test fault");
         self.log
             .lock()
             .unwrap()
@@ -413,6 +415,7 @@ impl TestRoom {
                 max_active_calls: calls.available_permits(),
             },
             calls,
+            metrics: RoomMetrics::detached(),
         };
         let (handle, _task) = spawn_room(key.clone(), None, deps, false);
         Self {
@@ -1018,4 +1021,358 @@ async fn stalled_sink_leaves_call() {
     // No jump to the next track: the queue is as it was.
     assert_eq!(room.current_title("e3").await.as_deref(), Some("a"));
     assert_eq!(queue_total(&room, "e4").await, 1);
+}
+
+// ---- persistence, resume and supervision ----
+
+const ROOM_A: &str = "!a:example.org";
+const ROOM_B: &str = "!b:example.org";
+
+fn key(id: &str) -> RoomKey {
+    RoomKey::parse(id).unwrap()
+}
+
+/// Everything a router needs, sharing one store and one chat. Tracks never
+/// finish loading, so no audio runs.
+struct Rig {
+    chat: Arc<RecordingChat>,
+    voice: Arc<CountingTransport>,
+    store: Store,
+    metrics: RoomMetrics,
+    factory: RoomDepsFactory,
+}
+
+impl Rig {
+    async fn new() -> Self {
+        let (_gate, gate_rx) = watch::channel(false);
+        let chat = Arc::new(RecordingChat::default());
+        let voice = Arc::new(CountingTransport::default());
+        let store = Store::open_in_memory().await.unwrap();
+        let metrics = RoomMetrics::detached();
+        let limits = Limits::default();
+        let deps = RoomDeps {
+            chat: Arc::clone(&chat) as Arc<dyn Chat>,
+            voice: Arc::clone(&voice) as Arc<dyn VoiceTransport>,
+            registry: Arc::new(Registry::new(vec![Arc::new(TestProvider {
+                gate: gate_rx,
+            })])),
+            source: Arc::new(HangSource),
+            store: store.clone(),
+            driver: driver_config(),
+            resolve: ResolveLimits {
+                max_tracks: limits.max_from_playlist,
+                max_track_duration: limits.max_track_duration,
+            },
+            limits,
+            playback: PlaybackSettings {
+                prefix: "!".to_owned(),
+                default_volume: 100,
+                alone_timeout: Duration::from_secs(120),
+                idle_timeout: Duration::from_secs(600),
+                max_active_calls: 8,
+            },
+            calls: Arc::new(tokio::sync::Semaphore::new(8)),
+            metrics: metrics.clone(),
+        };
+        Self {
+            chat,
+            voice,
+            store,
+            metrics,
+            factory: RoomDepsFactory::new(deps),
+        }
+    }
+
+    fn router(&self) -> Router {
+        Router::new(self.factory.clone())
+    }
+
+    fn incoming(room: &str, event: &str, command: Command) -> canens_matrix::Incoming {
+        canens_matrix::Incoming {
+            room: key(room),
+            event_id: event.to_owned(),
+            actor: moderator("alice"),
+            rules: RoomRules::default(),
+            command: Ok(command),
+        }
+    }
+
+    async fn ask(&self, router: &mut Router, room: &str, event: &str, command: Command) -> Reply {
+        router.dispatch(Self::incoming(room, event, command)).await;
+        self.chat.reply_to(event).await
+    }
+
+    async fn play(&self, router: &mut Router, room: &str, event: &str, name: &str) {
+        let reply = self
+            .ask(
+                router,
+                room,
+                event,
+                Command::Play(link(&format!("/t/{name}"))),
+            )
+            .await;
+        assert!(matches!(reply, Reply::Added { .. }), "{reply:?}");
+    }
+
+    async fn queue_titles(&self, router: &mut Router, room: &str, event: &str) -> Vec<String> {
+        match self.ask(router, room, event, Command::Queue(None)).await {
+            Reply::Queue(page) => page
+                .current
+                .into_iter()
+                .map(|(t, _)| t.title)
+                .chain(page.entries.into_iter().map(|(_, t)| t.title))
+                .collect(),
+            other => panic!("unexpected reply {other:?}"),
+        }
+    }
+
+    /// Saves a room as if the bot had stopped while playing `names`.
+    async fn seed(&self, room: &str, names: &[&str], position: Duration) {
+        let mut queue = canens_core::Queue::with_history_cap(10);
+        let tracks = names.iter().map(|n| track(n)).collect();
+        queue.push_back(
+            tracks,
+            &user("alice"),
+            time::OffsetDateTime::now_utc(),
+            &Limits::default().effective(&canens_core::RoomSettings::default()),
+        );
+        queue.advance();
+        let state = canens_store::RoomState {
+            queue,
+            position,
+            volume: 70,
+            settings: canens_core::RoomSettings::default(),
+            was_playing: true,
+        };
+        self.store.save_room(&key(room), &state).await.unwrap();
+    }
+
+    /// Waits until the room's saved state satisfies `ok`.
+    async fn saved_until(&self, room: &str, ok: impl Fn(&canens_store::RoomState) -> bool) {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let state = self.store.load_room(&key(room)).await.unwrap();
+            if state.as_ref().is_some_and(&ok) {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "saved state: {state:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn notices(&self, text: &str) -> usize {
+        self.chat
+            .log()
+            .iter()
+            .filter(|s| matches!(s, Said::Notice(Reply::Notice(t)) if t == text))
+            .count()
+    }
+}
+
+/// Waits for `router` to deal with one ended actor.
+async fn supervised(router: &mut Router) {
+    tokio::time::timeout(WAIT, router.supervise())
+        .await
+        .expect("no actor ended");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn state_survives_restart() {
+    let rig = Rig::new().await;
+    let mut first = rig.router();
+    rig.play(&mut first, ROOM_A, "e1", "one").await;
+    rig.play(&mut first, ROOM_A, "e2", "two").await;
+    let reply = rig
+        .ask(&mut first, ROOM_A, "e3", Command::Volume(Some(80)))
+        .await;
+    assert_eq!(reply, Reply::Done);
+    // Saved after the commands, before any shutdown.
+    rig.saved_until(ROOM_A, |s| {
+        s.queue.len_upcoming() == 1 && s.volume == 80 && s.was_playing
+    })
+    .await;
+    first.shutdown().await;
+    // Shutdown leaves the call but keeps `was_playing`.
+    assert_eq!(rig.voice.leaves.load(Ordering::SeqCst), 1);
+    let saved = rig.store.load_room(&key(ROOM_A)).await.unwrap().unwrap();
+    assert!(saved.was_playing);
+    assert_eq!(
+        rig.store.rooms_to_resume().await.unwrap(),
+        vec![key(ROOM_A)]
+    );
+
+    let mut second = rig.router();
+    let titles = rig.queue_titles(&mut second, ROOM_A, "e4").await;
+    assert_eq!(titles, ["one", "two"]);
+    assert_eq!(
+        rig.ask(&mut second, ROOM_A, "e5", Command::Volume(None))
+            .await,
+        Reply::Volume(80)
+    );
+    second.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_joins_populated_call() {
+    let rig = Rig::new().await;
+    rig.seed(ROOM_A, &["one", "two"], Duration::from_secs(42))
+        .await;
+    rig.voice.inner.set_members(&key(ROOM_A), Some(2));
+    let mut router = rig.router();
+    assert_eq!(router.resume_all().await, 1);
+    eventually("joins the call", || joins_of(&rig) == 1).await;
+    rig.chat
+        .wait_for(|log| {
+            log.iter()
+                .any(|s| matches!(s, Said::Notice(Reply::Notice(t)) if t == "Back after a restart, continuing."))
+                .then_some(())
+        })
+        .await;
+    match rig
+        .ask(&mut router, ROOM_A, "e1", Command::NowPlaying)
+        .await
+    {
+        Reply::NowPlaying { track, at, .. } => {
+            assert_eq!(track.title, "one");
+            assert_eq!(at, Duration::from_secs(42));
+        }
+        other => panic!("unexpected reply {other:?}"),
+    }
+    router.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_skips_empty_call() {
+    for members in [Some(0), None] {
+        let rig = Rig::new().await;
+        rig.seed(ROOM_A, &["one", "two"], Duration::from_secs(42))
+            .await;
+        rig.voice.inner.set_members(&key(ROOM_A), members);
+        let mut router = rig.router();
+        assert_eq!(router.resume_all().await, 1);
+        // The queue answers, so the actor has passed its start.
+        let titles = rig.queue_titles(&mut router, ROOM_A, "e1").await;
+        assert_eq!(titles, ["one", "two"]);
+        assert_eq!(joins_of(&rig), 0);
+        assert_eq!(rig.notices("Back after a restart, continuing."), 0);
+        // The position is kept for a later join.
+        match rig
+            .ask(&mut router, ROOM_A, "e2", Command::NowPlaying)
+            .await
+        {
+            Reply::NowPlaying { at, paused, .. } => {
+                assert_eq!(at, Duration::from_secs(42));
+                assert!(paused);
+            }
+            other => panic!("unexpected reply {other:?}"),
+        }
+        rig.saved_until(ROOM_A, |s| {
+            !s.was_playing && s.position == Duration::from_secs(42)
+        })
+        .await;
+        router.shutdown().await;
+    }
+}
+
+fn joins_of(rig: &Rig) -> usize {
+    rig.voice.joins.load(Ordering::SeqCst)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn panic_restarts_room_only() {
+    let rig = Rig::new().await;
+    let mut router = rig.router();
+    rig.play(&mut router, ROOM_A, "a1", "one").await;
+    rig.play(&mut router, ROOM_B, "b1", "other").await;
+    let before = joins_of(&rig);
+    router
+        .dispatch(Rig::incoming(ROOM_A, "panic-1", Command::NowPlaying))
+        .await;
+    supervised(&mut router).await;
+    assert_eq!(rig.metrics.actor_restarts.get(), 1);
+    assert_eq!(
+        rig.notices("Playback in this room crashed and was restarted; the queue is kept."),
+        1
+    );
+    // Room A has its queue back; the saved call state needs members to rejoin.
+    assert_eq!(rig.queue_titles(&mut router, ROOM_A, "a2").await, ["one"]);
+    assert_eq!(joins_of(&rig), before);
+    // Room B was not touched: same actor, still in its call.
+    assert_eq!(rig.queue_titles(&mut router, ROOM_B, "b2").await, ["other"]);
+    assert!(rig.voice.inner.session(&key(ROOM_B)).is_some());
+    assert_eq!(rig.metrics.actor_restarts.get(), 1);
+    router.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restart_limit_stops_room() {
+    let rig = Rig::new().await;
+    let mut router = rig.router();
+    rig.play(&mut router, ROOM_A, "a1", "one").await;
+    rig.play(&mut router, ROOM_B, "b1", "other").await;
+    for n in 0..=canens::room::MAX_RESTARTS {
+        router
+            .dispatch(Rig::incoming(
+                ROOM_A,
+                &format!("panic-{n}"),
+                Command::NowPlaying,
+            ))
+            .await;
+        supervised(&mut router).await;
+    }
+    assert_eq!(
+        rig.notices("Playback in this room keeps crashing and is off until the bot restarts."),
+        1
+    );
+    assert_eq!(
+        rig.notices("Playback in this room crashed and was restarted; the queue is kept."),
+        canens::room::MAX_RESTARTS
+    );
+    // The room has no actor now.
+    let reply = rig
+        .ask(&mut router, ROOM_A, "a2", Command::NowPlaying)
+        .await;
+    assert!(
+        failed_with(&reply, "off until the bot restarts"),
+        "{reply:?}"
+    );
+    // The other room goes on.
+    assert_eq!(rig.queue_titles(&mut router, ROOM_B, "b2").await, ["other"]);
+    router.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parse_error_is_answered_without_an_actor() {
+    let rig = Rig::new().await;
+    let mut router = rig.router();
+    let mut msg = Rig::incoming(ROOM_A, "e1", Command::Pause);
+    msg.command = Err(canens_core::command::ParseError::Unknown("nope".to_owned()));
+    router.dispatch(msg).await;
+    let reply = rig.chat.reply_to("e1").await;
+    assert!(failed_with(&reply, "unknown command"), "{reply:?}");
+    assert!(rig.store.load_room(&key(ROOM_A)).await.unwrap().is_none());
+    router.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn prefix_follows_room_settings() {
+    let rig = Rig::new().await;
+    let mut router = rig.router();
+    let prefix = router.prefix_for();
+    assert_eq!(prefix(&key(ROOM_A)), "!");
+    let reply = rig
+        .ask(
+            &mut router,
+            ROOM_A,
+            "e1",
+            Command::Settings(Some("prefix".to_owned()), Some("?".to_owned())),
+        )
+        .await;
+    assert_eq!(reply, Reply::Done);
+    assert_eq!(prefix(&key(ROOM_A)), "?");
+    assert_eq!(prefix(&key(ROOM_B)), "!");
+    router.shutdown().await;
 }

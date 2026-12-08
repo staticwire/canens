@@ -15,9 +15,16 @@ use time::OffsetDateTime;
 use tokio::sync::{mpsc, watch};
 
 use super::RoomMsg;
-use super::ports::RoomDeps;
+use super::persist::paused_player;
+use super::ports::{GaugeShare, RoomDeps};
 use super::resolver::{Done, Placement, Resolver};
+use super::router::SAVE_EVERY;
 use super::voice::{Call, CallStep, Timer, call_event, call_timer};
+
+/// Entries in the queue, the current one included.
+fn queued_total(queue: &Queue) -> i64 {
+    i64::try_from(queue.len_upcoming() + usize::from(queue.current().is_some())).unwrap_or(i64::MAX)
+}
 
 /// What woke the actor.
 enum Step {
@@ -25,6 +32,7 @@ enum Step {
     Call(CallStep),
     Timer(Timer),
     Resolved(Option<Done>),
+    Save,
 }
 
 /// The state of one room, owned by its task.
@@ -42,6 +50,12 @@ pub(super) struct RoomActor {
     /// Bumped by `stop` and `leave`; resolve results of an older generation
     /// are dropped. Automatic exits keep the queue, so they keep results too.
     pub(super) generation: u64,
+    /// What the store holds for this room, as far as the actor knows.
+    pub(super) saved: RoomState,
+    /// Whether this start follows a restart or a crash.
+    resume: bool,
+    /// This room's share of the queued-entries gauge.
+    queued: GaugeShare,
 }
 
 impl RoomActor {
@@ -50,35 +64,54 @@ impl RoomActor {
         room: RoomKey,
         state: Option<RoomState>,
         deps: RoomDeps,
-        _resume: bool,
+        resume: bool,
     ) -> (Self, watch::Receiver<RoomSettings>) {
-        let (queue, volume, settings) = match state {
-            Some(s) => (s.queue, s.volume, s.settings),
-            None => (
-                Queue::with_history_cap(deps.limits.history),
-                deps.playback.default_volume,
-                RoomSettings::default(),
-            ),
-        };
+        let saved = state.unwrap_or_else(|| RoomState {
+            queue: Queue::with_history_cap(deps.limits.history),
+            position: Duration::ZERO,
+            volume: deps.playback.default_volume,
+            settings: RoomSettings::default(),
+            was_playing: false,
+        });
+        let mut queue = saved.queue.clone();
+        let volume = saved.volume;
+        let settings = saved.settings.clone();
+        // A track left half done waits paused where it was, as after an
+        // exit from a call.
+        let player = (!saved.position.is_zero())
+            .then(|| paused_player(&mut queue, volume, saved.position))
+            .flatten()
+            .unwrap_or_else(|| Player::new(volume));
+        let queued = GaugeShare::new(deps.metrics.queued_entries.clone(), queued_total(&queue));
         let (settings_tx, settings_rx) = watch::channel(settings.clone());
         let resolver = Resolver::spawn(Arc::clone(&deps.registry), deps.store.clone());
         let actor = Self {
             room,
             deps,
             queue,
-            player: Player::new(volume),
+            player,
             settings,
             settings_tx,
             icy: None,
             call: None,
             resolver,
             generation: 0,
+            saved,
+            resume,
+            queued,
         };
         (actor, settings_rx)
     }
 
     /// Runs until `Shutdown` or until every sender is gone.
     pub(super) async fn run(mut self, mut rx: mpsc::Receiver<RoomMsg>) {
+        if self.resume {
+            self.resume_after_restart().await;
+        }
+        self.persist().await;
+        let mut save_tick =
+            tokio::time::interval_at(tokio::time::Instant::now() + SAVE_EVERY, SAVE_EVERY);
+        save_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             // Biased: everything that happened comes before a timer, so a
             // participant who just returned beats the alone deadline. Call
@@ -90,6 +123,7 @@ impl RoomActor {
                 msg = rx.recv() => Step::Msg(msg),
                 done = self.resolver.done.recv() => Step::Resolved(done),
                 timer = call_timer(deadlines) => Step::Timer(timer),
+                _ = save_tick.tick() => Step::Save,
             };
             match step {
                 Step::Msg(Some(RoomMsg::Command {
@@ -112,9 +146,16 @@ impl RoomActor {
                     self.exit_call().await;
                 }
                 Step::Resolved(Some(done)) => self.resolved(done).await,
+                Step::Save => self.persist_position().await,
             }
             self.refresh_idle();
+            self.queued.set(queued_total(&self.queue));
+            self.persist().await;
         }
+        // Saved before leaving, so a shutdown keeps `was_playing` as it was
+        // and the bot comes back after the restart.
+        self.persist().await;
+        self.persist_position().await;
         self.leave_call().await;
     }
 
@@ -161,6 +202,7 @@ impl RoomActor {
                     .chain(self.queue.current())
                     .find(|e| e.id == entry)
                     .map_or_else(|| "a track".to_owned(), |e| TrackView::from_entry(e).title);
+                self.deps.metrics.track_failures.inc();
                 Reply::Notice(format!("Could not play {title}: {reason}"))
             }
             PlayerNotice::PausedAfterFailures => Reply::Notice(

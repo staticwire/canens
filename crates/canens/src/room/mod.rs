@@ -5,8 +5,10 @@
 
 mod actor;
 mod commands;
+mod persist;
 pub mod ports;
 mod resolver;
+pub mod router;
 mod voice;
 
 use canens_core::{Actor, Command, RoomKey, RoomRules, RoomSettings};
@@ -14,8 +16,9 @@ use canens_store::RoomState;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-pub use ports::{Chat, PlaybackSettings, RoomDeps, RulesWriteError};
+pub use ports::{Chat, PlaybackSettings, RoomDeps, RoomMetrics, RulesWriteError};
 pub use resolver::NOTHING_PLAYABLE;
+pub use router::{MAX_RESTARTS, RESTART_WINDOW, RoomDepsFactory, Router, SAVE_EVERY};
 
 /// Commands waiting for a room actor before senders wait.
 pub const ROOM_CHANNEL_CAPACITY: usize = 64;
@@ -49,8 +52,9 @@ pub struct RoomHandle {
 
 /// Starts the actor of `room`, from a saved `state` if there is one.
 ///
-/// `resume` marks a start after a bot restart; playback is not resumed
-/// automatically yet.
+/// `resume` marks a start after a bot restart or a crash: if the saved state
+/// says the bot was in a call and other members are in it, the bot joins and
+/// continues from the saved position.
 #[must_use]
 pub fn spawn_room(
     room: RoomKey,

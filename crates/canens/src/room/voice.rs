@@ -13,6 +13,7 @@ use tokio::sync::{OwnedSemaphorePermit, TryAcquireError, broadcast, mpsc};
 use tokio::time::Instant;
 
 use super::actor::RoomActor;
+use super::ports::GaugeShare;
 
 /// A joined call with its playback driver.
 pub(super) struct Call {
@@ -25,6 +26,8 @@ pub(super) struct Call {
     /// The call's permit of the global limit; dropped with the call, so it
     /// is released exactly once on every exit path, panics included.
     _permit: OwnedSemaphorePermit,
+    /// Counts the call in the active-calls gauge while it exists.
+    _active: GaugeShare,
     /// When the bot leaves for being alone, while nobody else is there.
     alone_deadline: Option<Instant>,
     /// When the bot leaves for idling, while nothing plays.
@@ -138,6 +141,7 @@ impl RoomActor {
             events,
             voice,
             _permit: permit,
+            _active: GaugeShare::new(self.deps.metrics.active_calls.clone(), 1),
             alone_deadline: (participants == 0)
                 .then(|| Instant::now() + self.deps.playback.alone_timeout),
             idle_deadline: None,

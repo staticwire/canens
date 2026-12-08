@@ -11,6 +11,8 @@ use canens_core::{Limits, Reply, RoomKey, RoomRules};
 use canens_providers::{Registry, ResolveLimits};
 use canens_store::Store;
 use canens_voice::VoiceTransport;
+use prometheus_client::metrics::counter::Counter;
+use prometheus_client::metrics::gauge::Gauge;
 
 /// Why the permission rules could not be written to the room.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -49,6 +51,66 @@ pub struct PlaybackSettings {
     pub max_active_calls: usize,
 }
 
+/// Metric handles the room actors update.
+#[derive(Debug, Clone, Default)]
+pub struct RoomMetrics {
+    /// Calls the bot is in.
+    pub active_calls: Gauge,
+    /// Entries waiting in room queues.
+    pub queued_entries: Gauge,
+    /// Tracks that could not be played.
+    pub track_failures: Counter,
+    /// Actors restarted after a crash (updated by the router).
+    pub actor_restarts: Counter,
+}
+
+impl RoomMetrics {
+    /// Handles registered in `metrics`.
+    #[must_use]
+    pub fn new(metrics: &canens_api::Metrics) -> Self {
+        Self {
+            active_calls: metrics.active_calls(),
+            queued_entries: metrics.queued_entries(),
+            track_failures: metrics.track_failures(),
+            actor_restarts: metrics.actor_restarts(),
+        }
+    }
+
+    /// Handles that are registered nowhere (for tests).
+    #[must_use]
+    pub fn detached() -> Self {
+        Self::default()
+    }
+}
+
+/// A share of a gauge that is taken back when dropped, so a crashed actor
+/// leaves no count behind.
+#[derive(Debug)]
+pub(super) struct GaugeShare {
+    gauge: Gauge,
+    n: i64,
+}
+
+impl GaugeShare {
+    /// A share of `n`, added to `gauge` now.
+    pub(super) fn new(gauge: Gauge, n: i64) -> Self {
+        gauge.inc_by(n);
+        Self { gauge, n }
+    }
+
+    /// Changes the share to `n`.
+    pub(super) fn set(&mut self, n: i64) {
+        self.gauge.inc_by(n - self.n);
+        self.n = n;
+    }
+}
+
+impl Drop for GaugeShare {
+    fn drop(&mut self) {
+        self.gauge.dec_by(self.n);
+    }
+}
+
 /// Everything a room actor works with.
 #[derive(Clone)]
 pub struct RoomDeps {
@@ -72,6 +134,8 @@ pub struct RoomDeps {
     pub playback: PlaybackSettings,
     /// Permits for active calls, shared by all rooms.
     pub calls: Arc<tokio::sync::Semaphore>,
+    /// Metric handles.
+    pub metrics: RoomMetrics,
 }
 
 impl std::fmt::Debug for RoomDeps {
