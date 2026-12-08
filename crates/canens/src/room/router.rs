@@ -208,6 +208,7 @@ impl Router {
             rules,
             command,
         } = msg;
+        tracing::debug!(room = %room.as_str(), event = %event_id, "dispatching a command");
         let command = match command {
             Ok(command) => command,
             Err(e) => {

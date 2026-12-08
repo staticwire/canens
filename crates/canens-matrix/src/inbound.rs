@@ -282,6 +282,7 @@ pub fn spawn_inbound(
     // arrives before its room key is kept here and read again when keys come.
     client.add_event_handler(
         |ev: OriginalSyncRoomEncryptedEvent, room: Room, state: Ctx<HandlerState>| async move {
+            tracing::debug!(event = %ev.event_id, "an event waits for its room key");
             state
                 .pending
                 .lock()
@@ -325,8 +326,12 @@ async fn redeliver(client: &Client, st: &HandlerState, room_id: &RoomId, event_i
     let Some(room) = client.get_room(room_id) else {
         return;
     };
-    let Ok(event) = room.event(&event_id, None).await else {
-        return;
+    let event = match room.event(&event_id, None).await {
+        Ok(event) => event,
+        Err(e) => {
+            tracing::debug!(event = %event_id, error = %e, "fetching a waiting event failed");
+            return;
+        }
     };
     let parsed = event.raw().deserialize();
     if matches!(
@@ -335,6 +340,7 @@ async fn redeliver(client: &Client, st: &HandlerState, room_id: &RoomId, event_i
             AnySyncMessageLikeEvent::RoomEncrypted(_)
         ))
     ) {
+        tracing::debug!(event = %event_id, "a waiting event is still encrypted");
         return;
     }
     // Decrypted, whatever its type: it never needs another fetch.
@@ -360,6 +366,7 @@ async fn handle(ev: OriginalSyncRoomMessageEvent, room: Room, st: &HandlerState)
     let Ok(key) = RoomKey::parse(room.room_id().as_str()) else {
         return;
     };
+    tracing::debug!(event = %ev.event_id, sender = %ev.sender, "received a text message");
     let is_edit = matches!(ev.content.relates_to, Some(Relation::Replacement(_)));
     let mentions_bot = ev.content.mentions.as_ref().is_some_and(|m| {
         m.user_ids
@@ -438,6 +445,7 @@ async fn handle(ev: OriginalSyncRoomMessageEvent, room: Room, st: &HandlerState)
     };
     // A closed channel means shutdown: drop the message. A full one makes
     // this handler, and with it the sync, wait: no command is dropped.
+    tracing::debug!(event = %incoming.event_id, "queued a command");
     let incoming = match st.tx.try_send(incoming) {
         Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => return,
         Err(mpsc::error::TrySendError::Full(incoming)) => incoming,

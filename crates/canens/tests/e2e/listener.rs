@@ -16,6 +16,7 @@ use matrix_rtc_transport::MediaStreamKind;
 use matrix_sdk::encryption::EncryptionSettings;
 use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoomRequest;
 use matrix_sdk::ruma::events::InitialStateEvent;
+use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
 use matrix_sdk::ruma::events::room::history_visibility::{
     HistoryVisibility, RoomHistoryVisibilityEventContent,
 };
@@ -176,19 +177,34 @@ impl Listener {
     pub fn watch_notices(&self, room: &Room) -> Notices {
         let (tx, rx) = unbounded_channel();
         let own = self.client.user_id().map(ToOwned::to_owned);
+        let utd_tx = tx.clone();
         room.add_event_handler(move |event: OriginalSyncRoomMessageEvent| {
             let tx = tx.clone();
             let own = own.clone();
             async move {
-                if let MessageType::Notice(notice) = event.content.msgtype
-                    && own.as_deref() != Some(event.sender.as_ref())
-                {
-                    // The test may have stopped listening.
-                    let _ = tx.send(notice.body);
+                if own.as_deref() == Some(event.sender.as_ref()) {
+                    return;
                 }
+                // The test may have stopped listening.
+                let _ = tx.send(match event.content.msgtype {
+                    MessageType::Notice(notice) => Seen::Notice(notice.body),
+                    _ => Seen::Other(format!("message {} from {}", event.event_id, event.sender)),
+                });
             }
         });
-        Notices(rx)
+        room.add_event_handler(move |event: OriginalSyncRoomEncryptedEvent| {
+            let tx = utd_tx.clone();
+            async move {
+                let _ = tx.send(Seen::Other(format!(
+                    "undecrypted {} from {}",
+                    event.event_id, event.sender
+                )));
+            }
+        });
+        Notices {
+            rx,
+            seen: Vec::new(),
+        }
     }
 
     /// Sends a plain text message.
@@ -200,19 +216,34 @@ impl Listener {
     }
 }
 
-/// Notices of a room, in the order they arrived.
-pub struct Notices(UnboundedReceiver<String>);
+/// A message of another user as the listener saw it.
+enum Seen {
+    Notice(String),
+    /// Any other message, or an event the listener could not decrypt.
+    Other(String),
+}
+
+/// Messages of a room, in the order they arrived.
+pub struct Notices {
+    rx: UnboundedReceiver<Seen>,
+    /// Everything seen so far, for the error of a failed wait.
+    seen: Vec<String>,
+}
 
 impl Notices {
     /// Waits for a notice whose text is `text`.
     pub async fn wait_for(&mut self, text: &str, within: Duration) -> Result<()> {
         let deadline = Instant::now() + within;
         loop {
-            match timeout_at(deadline, self.0.recv()).await {
-                Err(_) => bail!("no notice {text:?} within {within:?}"),
+            match timeout_at(deadline, self.rx.recv()).await {
+                Err(_) => bail!(
+                    "no notice {text:?} within {within:?}; seen: {:?}",
+                    self.seen
+                ),
                 Ok(None) => bail!("the room stopped delivering messages"),
-                Ok(Some(body)) if body == text => return Ok(()),
-                Ok(Some(_)) => {}
+                Ok(Some(Seen::Notice(body))) if body == text => return Ok(()),
+                Ok(Some(Seen::Notice(body))) => self.seen.push(format!("notice {body:?}")),
+                Ok(Some(Seen::Other(what))) => self.seen.push(what),
             }
         }
     }
