@@ -21,8 +21,8 @@ updates:
     groups:
       codeql-action:
         patterns: ["github/codeql-action*"]
-  # The base images of docker/Dockerfile and the tool images of ci-image/. The tools of
-  # docker/*.version (ffmpeg, Deno, yt-dlp) are bumped by hand and by yt-dlp-update.yml.
+  # The base images of docker/Dockerfile and the tool images of ci-image/. The yt-dlp-docker
+  # image of docker/yt-dlp.version is bumped by yt-dlp-update.yml.
   - package-ecosystem: "docker"
     directories: ["/docker", "/ci-image"]
     schedule:

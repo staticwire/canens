@@ -74,9 +74,9 @@ cosign verify "$IMAGE@$DIGEST" \
 
 Add `--source-ref refs/tags/vX.Y.Z` to `gh attestation verify` to require a
 given release, and `--predicate-type https://spdx.dev/Document/v2.3` to check
-the SBOM attestation. The bundled yt-dlp comes from the
-`ghcr.io/staticwire/yt-dlp-docker` image, whose own provenance is verified
-before its digest is pinned in `docker/yt-dlp.version`.
+the SBOM attestation. The bundled yt-dlp, FFmpeg and Deno come from the
+[yt-dlp-docker](https://github.com/staticwire/yt-dlp-docker) image, whose own
+provenance is verified before its digest is pinned in `docker/yt-dlp.version`.
 
 ## Building
 

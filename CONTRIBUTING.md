@@ -26,24 +26,6 @@ The Rust version is pinned in three places that must be bumped together:
 `Cargo.toml`, and the `rust:<version>-trixie` builder image in
 `docker/Dockerfile`.
 
-## Repository settings
-
-The scheduled yt-dlp update workflow opens pull requests with the built-in
-`GITHUB_TOKEN`. Enable **Settings > Actions > General > Workflow permissions >
-Allow GitHub Actions to create and approve pull requests**, otherwise the
-workflow fails when it tries to open the pull request.
-
-The yt-dlp binary comes from the `ghcr.io/staticwire/yt-dlp-docker` package,
-built by the separate yt-dlp-docker repository. While that package is private,
-open its **Package settings > Manage Actions access** and grant this
-repository read access; otherwise the CI docker job, the image workflow and the
-update workflow cannot pull it. The workflows log in to `ghcr.io` with the
-built-in `GITHUB_TOKEN` and request `packages: read`.
-
-The update workflow pins the yt-dlp image as `<version>@sha256:<digest>` only
-after `gh attestation verify` accepts its SLSA provenance from
-`build-image.yml` of the yt-dlp-docker repository, read from the registry.
-
 ## Workflows
 
 - Every action is pinned by full commit SHA with a version comment, and every
@@ -53,6 +35,11 @@ after `gh attestation verify` accepts its SLSA provenance from
   needs, with a comment on every permission beyond `contents: read`.
 - Checkouts use `persist-credentials: false`; the update workflow commits
   through the API, so no token reaches git.
+- yt-dlp, FFmpeg, ffprobe and Deno come from one runtime image of
+  yt-dlp-docker, pinned in `docker/yt-dlp.version` as `<tag>@sha256:<digest>`.
+  The update workflow pins a new image only after `gh attestation verify`
+  accepts its SLSA provenance from `build-image.yml` of the yt-dlp-docker
+  repository.
 - zizmor (pedantic persona) and actionlint check the workflows in CI; run
   `zizmor --persona pedantic .` locally before changing a workflow.
 - The image is built, attested and signed by the reusable workflow

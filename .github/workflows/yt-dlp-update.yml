@@ -2,7 +2,8 @@ name: Update yt-dlp
 
 on:
   schedule:
-    - cron: "17 5 * * *"
+    # After the daily publish of yt-dlp-docker, which runs at 05:37 UTC
+    - cron: "47 6 * * *"
   workflow_dispatch:
 
 # One run at a time, so two runs never open the same branch
@@ -17,15 +18,15 @@ env:
   YT_DLP_REPO: staticwire/yt-dlp-docker
 
 jobs:
-  # Finds a new yt-dlp release whose image is published, verifies the provenance of that image,
-  # and builds and runs the Canens image with it. The job only reads.
+  # Finds a newer runtime image of yt-dlp-docker (a new yt-dlp release, or a rebuild with newer
+  # FFmpeg, Deno or base image), verifies its provenance, and builds and runs the Canens image
+  # with it. The job only reads.
   check:
     name: check
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
-      packages: read # pulls the yt-dlp-docker package (private until the repositories go public)
     outputs:
       current: ${{ steps.find.outputs.current }}
       latest: ${{ steps.find.outputs.latest }}
@@ -35,76 +36,75 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
-
-      - name: Find a new release
+      # "latest" follows the newest runtime image. The pin names the tag of that image, which is
+      # "<yt-dlp version>" or "<yt-dlp version>-r<N>"; the version is in the index annotations.
+      - name: Find a newer image
         id: find
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          latest=$(gh api repos/yt-dlp/yt-dlp/releases/latest --jq .tag_name)
-          if [[ ! "$latest" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[0-9]+)?$ ]]; then
-            echo "::error::Unexpected yt-dlp release tag: '$latest'"
-            exit 1
-          fi
           pinned=$(tr -d '[:space:]' <docker/yt-dlp.version)
-          if [[ ! "$pinned" =~ ^[0-9.]+(@sha256:[0-9a-f]{64})?$ ]]; then
-            echo "::error::'docker/yt-dlp.version' must hold '<version>' or '<version>@sha256:<digest>'"
+          if [[ ! "$pinned" =~ ^[0-9.]+(-r[0-9]+)?@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::'docker/yt-dlp.version' must hold '<tag>@sha256:<digest>'"
             exit 1
           fi
-          current=${pinned%%@*}
-          if [[ "$latest" == "$current" ]]; then
-            echo "yt-dlp $current is up to date"
-            exit 0
-          fi
-          # The image is published by the yt-dlp-docker repository; wait for it
-          if ! digest=$(docker buildx imagetools inspect "$YT_DLP_IMAGE:$latest" --format '{{json .Manifest.Digest}}' 2>/dev/null); then
-            echo "$YT_DLP_IMAGE:$latest is not published yet; retrying tomorrow"
-            exit 0
-          fi
+          digest=$(docker buildx imagetools inspect "$YT_DLP_IMAGE:latest" --format '{{json .Manifest.Digest}}')
           digest=${digest//\"/}
           if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "::error::Could not read the digest of $YT_DLP_IMAGE:$latest: '$digest'"
+            echo "::error::Could not read the digest of $YT_DLP_IMAGE:latest: '$digest'"
+            exit 1
+          fi
+          if [[ "$digest" == "${pinned#*@}" ]]; then
+            echo "$pinned is the newest image"
+            exit 0
+          fi
+          version=$(docker buildx imagetools inspect "$YT_DLP_IMAGE@$digest" --raw |
+            jq -r '.annotations["org.opencontainers.image.version"] // ""')
+          if [[ ! "$version" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[0-9]+)?$ ]]; then
+            echo "::error::Unexpected version annotation on $YT_DLP_IMAGE:latest: '$version'"
+            exit 1
+          fi
+          tag=""
+          for candidate in "$version" "$version-r"{2..99}; do
+            if ! got=$(docker buildx imagetools inspect "$YT_DLP_IMAGE:$candidate" --format '{{json .Manifest.Digest}}' 2>/dev/null); then
+              break
+            fi
+            if [[ "${got//\"/}" == "$digest" ]]; then
+              tag=$candidate
+              break
+            fi
+          done
+          if [[ -z "$tag" ]]; then
+            echo "::error::No tag of yt-dlp $version points to $digest, the digest of latest"
             exit 1
           fi
           {
-            echo "current=$current"
-            echo "latest=$latest"
-            echo "pin=$latest@$digest"
+            echo "current=${pinned%%@*}"
+            echo "latest=$tag"
+            echo "pin=$tag@$digest"
           } >>"$GITHUB_OUTPUT"
 
       # The image counts only with SLSA provenance that build-image.yml of yt-dlp-docker made on
-      # its main branch, on a GitHub-hosted runner. The bundle comes from the registry, which the
-      # login above can read while the package is private.
-      - name: Verify the provenance of the yt-dlp image
+      # its main branch, on a GitHub-hosted runner
+      - name: Verify the provenance of the image
         if: steps.find.outputs.pin != ''
         env:
           GH_TOKEN: ${{ github.token }}
           PIN: ${{ steps.find.outputs.pin }}
         run: |
-          gh attestation verify "oci://$YT_DLP_IMAGE@${PIN#*@}" --bundle-from-oci \
+          gh attestation verify "oci://$YT_DLP_IMAGE@${PIN#*@}" \
             --repo "$YT_DLP_REPO" \
             --signer-workflow "$YT_DLP_REPO/.github/workflows/build-image.yml" \
             --source-ref refs/heads/main --deny-self-hosted-runners
 
       # Pull requests created with GITHUB_TOKEN do not trigger CI, so the bump is built and run
       # here before anything is proposed
-      - name: Build and run the image with the new release
+      - name: Build and run the image with the new tools
         if: steps.find.outputs.pin != ''
         env:
           PIN: ${{ steps.find.outputs.pin }}
         run: |
-          docker build -f docker/Dockerfile \
-            --build-arg FFMPEG_VERSION="$(tr -d '[:space:]' <docker/ffmpeg.version)" \
-            --build-arg DENO_VERSION="$(tr -d '[:space:]' <docker/deno.version)" \
-            --build-arg YT_DLP_VERSION="$PIN" \
-            -t canens:bump .
+          docker build -f docker/Dockerfile --build-arg YT_DLP_VERSION="$PIN" -t canens:bump .
           docker run --rm --read-only --tmpfs /tmp:exec --entrypoint sh canens:bump -c \
-            'canens --version && ffmpeg -version | head -1 && deno --version | head -1 && yt-dlp --version && deno eval "console.log(1)"'
+            'canens --version && ffmpeg -version | head -1 && ffprobe -version | head -1 && deno --version | head -1 && yt-dlp --version && deno eval "console.log(1)"'
 
   # Commits the new pin through the API, so no token reaches git, opens the pull request and
   # starts CI on its branch. The job runs no code of the repository.
@@ -128,7 +128,7 @@ jobs:
           LATEST: ${{ needs.check.outputs.latest }}
           PIN: ${{ needs.check.outputs.pin }}
         run: |
-          branch="deps/yt-dlp-$LATEST"
+          branch="deps/yt-dlp-docker-$LATEST"
           if gh api "repos/$REPO/branches/$branch" --silent 2>/dev/null; then
             echo "Branch $branch already exists"
             exit 0
@@ -141,15 +141,15 @@ jobs:
           blob_sha=$(gh api "repos/$REPO/contents/docker/yt-dlp.version?ref=$base_sha" --jq .sha)
           gh api "repos/$REPO/git/refs" -f ref="refs/heads/$branch" -f sha="$base_sha" --silent
           gh api -X PUT "repos/$REPO/contents/docker/yt-dlp.version" \
-            -f message="Bump yt-dlp to $LATEST" \
+            -f message="Bump yt-dlp-docker to $LATEST" \
             -f content="$(printf '%s\n' "$PIN" | base64 -w0)" \
             -f sha="$blob_sha" \
             -f branch="$branch" --silent
           gh api "repos/$REPO/pulls" \
-            -f title="Bump yt-dlp to $LATEST" \
+            -f title="Bump yt-dlp-docker to $LATEST" \
             -f head="$branch" \
             -f base="$BASE" \
-            -f body="Updates the pinned yt-dlp release from $CURRENT to $LATEST (\`$PIN\`). The provenance of the image was verified against build-image.yml of $YT_DLP_REPO. Only the top image layer changes." \
+            -f body="Updates the pinned yt-dlp-docker image from $CURRENT to $LATEST (\`$PIN\`). The provenance of the image was verified against build-image.yml of $YT_DLP_REPO." \
             --silent
           # Run CI on the branch explicitly. This dispatched run is not attached to the pull
           # request as a check; look for it under the Actions tab (workflow CI, branch $branch).

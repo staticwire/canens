@@ -1,25 +1,19 @@
 # syntax=docker/dockerfile:1
 
 # Build: docker build -f docker/Dockerfile \
-#   --build-arg FFMPEG_VERSION=$(cat docker/ffmpeg.version) \
-#   --build-arg DENO_VERSION=$(cat docker/deno.version) \
 #   --build-arg YT_DLP_VERSION=$(cat docker/yt-dlp.version) -t canens:dev .
 #
 # Runtime layer order is deliberate, from least to most frequently changed:
 #   1. system packages, user and directories
-#   2. FFmpeg (version pinned in docker/ffmpeg.version)
+#   2. FFmpeg and ffprobe
 #   3. the canens binary
-#   4. Deno (version pinned in docker/deno.version)
-#   5. yt-dlp (version pinned in docker/yt-dlp.version), always the top layer
-# Bumping yt-dlp therefore rebuilds and re-pushes only the last layer.
+#   4. Deno
+#   5. yt-dlp, always the top layer
+# A new yt-dlp release therefore rebuilds and re-pushes only the last layer.
 
-# References of the upstream tool images (see below); these must precede every
-# FROM. FFMPEG_VERSION and DENO_VERSION hold "<tag>@sha256:<index digest>", so
-# a bump changes one file and the image is pinned by digest. YT_DLP_VERSION
-# holds "<version>@sha256:<index digest>" once yt-dlp-update.yml writes it,
-# after it verified the SLSA provenance of that digest.
-ARG FFMPEG_VERSION
-ARG DENO_VERSION
+# The tool image (see below); this must precede every FROM. YT_DLP_VERSION holds
+# "<tag>@sha256:<index digest>" from docker/yt-dlp.version, which
+# yt-dlp-update.yml writes after it verified the SLSA provenance of that digest.
 ARG YT_DLP_VERSION
 
 # Keep the Rust version in step with rust-toolchain.toml and rust-version in
@@ -35,15 +29,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked -p canens \
     && cp target/release/canens /canens
 
-# Upstream images that supply tools to the runtime image. The references come
-# from docker/*.version. FFmpeg has no official image; mwader/static-ffmpeg is a
-# widely used static build (multi-arch). Deno publishes an official bin image.
-# yt-dlp comes from a separate image built by the yt-dlp-docker repository
-# (github.com/staticwire/yt-dlp-docker) from the official standalone binary,
-# verified against the upstream SHA2-256SUMS and their signature.
-FROM mwader/static-ffmpeg:${FFMPEG_VERSION} AS ffmpeg
-FROM denoland/deno:bin-${DENO_VERSION} AS deno
-FROM ghcr.io/staticwire/yt-dlp-docker:${YT_DLP_VERSION} AS yt-dlp
+# yt-dlp, FFmpeg, ffprobe and Deno all come from the runtime image of
+# yt-dlp-docker (github.com/staticwire/yt-dlp-docker), which builds them from
+# official upstream releases and checks each against its upstream checksums or
+# signature. Its FFmpeg is dynamically linked against glibc only, so it needs a
+# Debian-based image like this one.
+FROM ghcr.io/staticwire/yt-dlp-docker:${YT_DLP_VERSION} AS tools
 
 FROM debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 
@@ -56,17 +47,18 @@ RUN apt-get update \
     && mkdir -p /data /config /cache \
     && chown 10001:10001 /data /config /cache
 
-# Layer 2: FFmpeg and ffprobe (static binaries).
-COPY --from=ffmpeg /ffmpeg /ffprobe /usr/local/bin/
+# Layer 2: FFmpeg and ffprobe, with the licenses of the bundled tools.
+COPY --from=tools /usr/local/bin/ffmpeg /usr/local/bin/ffprobe /usr/local/bin/
+COPY --from=tools /usr/share/licenses/ /usr/share/licenses/
 
 # Layer 3: the application binary.
 COPY --from=builder /canens /usr/local/bin/canens
 
 # Layer 4: Deno.
-COPY --from=deno /deno /usr/local/bin/deno
+COPY --from=tools /usr/local/bin/deno /usr/local/bin/deno
 
 # Layer 5 (last): yt-dlp.
-COPY --from=yt-dlp /yt-dlp /usr/local/bin/yt-dlp
+COPY --from=tools /usr/local/bin/yt-dlp /usr/local/bin/yt-dlp
 
 # The root filesystem is read-only at runtime: send yt-dlp and Deno caches to
 # /tmp (mount it as tmpfs with exec, yt-dlp unpacks itself there).

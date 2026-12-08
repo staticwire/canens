@@ -154,24 +154,16 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
-      packages: read # pulls the yt-dlp-docker package, private until the repositories go public (see CONTRIBUTING.md)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ github.token }}
       - name: Build image (amd64, no push)
         run: >
           docker build -f docker/Dockerfile
-          --build-arg FFMPEG_VERSION="$(tr -d '[:space:]' < docker/ffmpeg.version)"
-          --build-arg DENO_VERSION="$(tr -d '[:space:]' < docker/deno.version)"
           --build-arg YT_DLP_VERSION="$(tr -d '[:space:]' < docker/yt-dlp.version)"
           -t canens:ci .
       - name: Check bundled tools (read-only root, tmpfs /tmp with exec)
         run: >
           docker run --rm --read-only --tmpfs /tmp:exec --entrypoint sh canens:ci -c
-          'canens --version && ffmpeg -version | head -1 && deno --version | head -1 && yt-dlp --version && deno eval "console.log(1)" && id -u'
+          'canens --version && ffmpeg -version | head -1 && ffprobe -version | head -1 && deno --version | head -1 && yt-dlp --version && deno eval "console.log(1)" && id -u'

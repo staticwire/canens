@@ -39,8 +39,6 @@ jobs:
           {
             echo "IMAGE=ghcr.io/${OWNER,,}/canens"
             echo "PAIR=${PLATFORM//\//-}"
-            echo "FFMPEG_VERSION=$(tr -d '[:space:]' <docker/ffmpeg.version)"
-            echo "DENO_VERSION=$(tr -d '[:space:]' <docker/deno.version)"
             echo "YT_DLP_VERSION=$(tr -d '[:space:]' <docker/yt-dlp.version)"
             # Every timestamp of the image is the commit time, so a rebuild of a commit differs
             # only where the apt layer does
@@ -78,8 +76,6 @@ jobs:
           file: docker/Dockerfile
           platforms: ${{ matrix.platform }}
           build-args: |
-            FFMPEG_VERSION=${{ env.FFMPEG_VERSION }}
-            DENO_VERSION=${{ env.DENO_VERSION }}
             YT_DLP_VERSION=${{ env.YT_DLP_VERSION }}
           labels: |
             org.opencontainers.image.title=canens
