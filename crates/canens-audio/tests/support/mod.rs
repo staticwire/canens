@@ -275,11 +275,10 @@ async fn silent() -> Response {
 
 /// Starts the server on an ephemeral loopback port.
 ///
-/// Routes: `/sine.wav` (3 s, 440 Hz), `/icy` (ICY stream with two titles when
-/// requested with `Icy-MetaData: 1`), `/stall` (audio for 1 s, then silence),
-/// `/icy-stall` (audio for 1 s, then only ICY titles), `/silent` (no data at
-/// all),
-/// `/page.html` (HTML).
+/// Routes: `/sine.wav` (3 s, 440 Hz), `/one.wav` (1 s, 440 Hz), `/icy` (ICY
+/// stream with two titles when requested with `Icy-MetaData: 1`), `/stall`
+/// (audio for 1 s, then silence), `/icy-stall` (audio for 1 s, then only ICY
+/// titles), `/silent` (no data at all), `/page.html` (HTML).
 pub async fn serve() -> TestServer {
     let hits = Arc::new(AtomicUsize::new(0));
     let closed = Arc::new(AtomicUsize::new(0));
@@ -287,6 +286,10 @@ pub async fn serve() -> TestServer {
         .route(
             "/sine.wav",
             get(|| async { ([(header::CONTENT_TYPE, "audio/wav")], sine_wav(3.0)) }),
+        )
+        .route(
+            "/one.wav",
+            get(|| async { ([(header::CONTENT_TYPE, "audio/wav")], sine_wav(1.0)) }),
         )
         .route("/icy", get(icy))
         .route("/stall", get(stall).with_state(Arc::clone(&closed)))

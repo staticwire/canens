@@ -22,4 +22,5 @@ url = "2.5.9"
 [dev-dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 futures-util = { version = "0.3", default-features = false }
+time.workspace = true
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
