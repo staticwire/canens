@@ -328,14 +328,24 @@ async fn redeliver(client: &Client, st: &HandlerState, room_id: &RoomId, event_i
     let Ok(event) = room.event(&event_id, None).await else {
         return;
     };
+    let parsed = event.raw().deserialize();
+    if matches!(
+        parsed,
+        Ok(AnySyncTimelineEvent::MessageLike(
+            AnySyncMessageLikeEvent::RoomEncrypted(_)
+        ))
+    ) {
+        return;
+    }
+    // Decrypted, whatever its type: it never needs another fetch.
+    st.pending
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(room_id, &event_id);
     if let Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
         SyncMessageLikeEvent::Original(message),
-    ))) = event.raw().deserialize()
+    ))) = parsed
     {
-        st.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(room_id, &event_id);
         handle(message, room, st).await;
     }
 }
