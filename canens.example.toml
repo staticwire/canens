@@ -1,0 +1,86 @@
+# Canens example configuration. Copy to /config/canens.toml and adjust.
+#
+# Secrets (matrix.password, matrix.access_token, matrix.recovery_key,
+# matrix.store_passphrase, youtube.cookies, youtube.po_token) are never set in
+# this file. Provide them through environment variables, for example
+#   CANENS_MATRIX__PASSWORD=...
+# or through a file (for Docker/Kubernetes secrets), for example
+#   CANENS_MATRIX__PASSWORD_FILE=/run/secrets/canens_password
+# A *_FILE variable overrides the plain variable; surrounding whitespace in
+# the file is trimmed.
+#
+# Any other setting can also be overridden with CANENS_<SECTION>__<KEY>
+# (double underscore between section and key), for example
+#   CANENS_PLAYBACK__PREFIX=?
+# and the list of admins with CANENS_ADMINS='["@admin:example.org"]'.
+
+# Matrix users allowed to run admin commands.
+admins = ["@admin:example.org"]
+
+[matrix]
+# Homeserver base URL.
+homeserver = "https://matrix.example.org"
+# Full Matrix ID of the bot account.
+user = "@canens:example.org"
+# Exactly one of password / access_token is required (set via env or *_FILE):
+#   password, access_token
+# Optional secrets (env or *_FILE only):
+#   recovery_key      - recovery key used to restore end-to-end encryption keys
+#   store_passphrase  - passphrase protecting the local crypto store
+# How call membership is read: "room_state" (default) or "msc".
+membership_format = "room_state"
+
+[http]
+# Address the HTTP server listens on inside the container.
+bind = "0.0.0.0:8080"
+
+[log]
+# "pretty" (default) or "json".
+format = "pretty"
+# Log level filter, for example "info", "debug" or "canens=debug,warn".
+level = "info"
+
+[limits]
+# Maximum number of entries in a room queue.
+max_queue = 1000
+# Maximum number of tracks taken from one playlist.
+max_from_playlist = 500
+# Maximum queued entries per user; omit for unlimited.
+# max_per_user = 20
+# Maximum track duration, for example "3h"; omit for unlimited.
+# max_track_duration = "3h"
+# Number of history entries kept per room.
+history = 100
+
+[playback]
+# Command prefix, 1 to 3 non-whitespace characters.
+prefix = "!"
+# Default volume in percent, 0 to 150.
+default_volume = 100
+# Leave the call after being alone for this long.
+alone_timeout = "2m"
+# Leave the call after playing nothing for this long.
+idle_timeout = "10m"
+# Maximum number of simultaneous calls.
+max_active_calls = 8
+
+[youtube]
+# Enable the YouTube source.
+enabled = true
+# Whether the bundled downloader may update itself.
+self_update = false
+# Optional secrets (env or *_FILE only):
+#   cookies   - the CONTENT of a Netscape-format cookies.txt (not a path)
+#   po_token  - proof-of-origin token
+
+[invites]
+# Users who may invite the bot to a room.
+allow_users = []
+# Homeserver names whose users may invite the bot, for example "example.org".
+allow_servers = []
+
+[paths]
+# Persistent state (database, crypto store).
+data = "/data"
+# Disposable cache. Audio is never written to disk.
+cache = "/cache"

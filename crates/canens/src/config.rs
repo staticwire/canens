@@ -1,0 +1,654 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Operator configuration: defaults, then `canens.toml`, then
+//! `CANENS_<SECTION>__<KEY>` environment variables, then `*_FILE` secrets.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use canens_core::ids::UserId;
+use canens_core::limits::Limits;
+use figment::providers::{Format, Serialized, Toml};
+use figment::value::Value;
+use figment::{Figment, error::Kind};
+use serde::Deserialize;
+use thiserror::Error;
+use url::Url;
+
+use crate::secret::Secret;
+
+/// Default location of the configuration file inside the container.
+pub const DEFAULT_CONFIG_PATH: &str = "/config/canens.toml";
+
+const ENV_PREFIX: &str = "CANENS_";
+const MAX_VOLUME: u8 = 150;
+const MAX_PREFIX_CHARS: usize = 3;
+
+/// Secret fields as `(section, key)`; each may be given as `..._FILE`.
+const SECRET_KEYS: [(&str, &str); 6] = [
+    ("matrix", "password"),
+    ("matrix", "access_token"),
+    ("matrix", "recovery_key"),
+    ("matrix", "store_passphrase"),
+    ("youtube", "cookies"),
+    ("youtube", "po_token"),
+];
+
+/// Environment keys (lowercase, dotted) whose values are parsed as
+/// TOML-like structured values. Everything else is kept as a plain string, so
+/// a numeric-looking password stays a string.
+const STRUCTURED_KEYS: [&str; 7] = [
+    "admins",
+    "invites.allow_users",
+    "invites.allow_servers",
+    "youtube.enabled",
+    "youtube.self_update",
+    "playback.default_volume",
+    "playback.max_active_calls",
+];
+
+/// Why the configuration could not be loaded.
+///
+/// Messages never contain secret values.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ConfigError {
+    /// The merged sources could not be parsed into a configuration.
+    #[error("invalid configuration: {0}")]
+    Invalid(String),
+    /// A semantic check failed.
+    #[error("invalid configuration: `{field}` {message}")]
+    Validation {
+        field: &'static str,
+        message: String,
+    },
+    /// A `*_FILE` secret could not be read.
+    #[error("cannot read secret file `{path}` named by {var}: {reason}")]
+    SecretFile {
+        var: String,
+        path: String,
+        reason: String,
+    },
+}
+
+fn validation(field: &'static str, message: impl Into<String>) -> ConfigError {
+    ConfigError::Validation {
+        field,
+        message: message.into(),
+    }
+}
+
+/// The whole configuration.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Config {
+    pub matrix: MatrixConfig,
+    #[serde(default)]
+    pub http: HttpConfig,
+    #[serde(default)]
+    pub log: LogConfig,
+    #[serde(default)]
+    pub limits: Limits,
+    #[serde(default)]
+    pub playback: PlaybackConfig,
+    #[serde(default)]
+    pub youtube: YoutubeConfig,
+    #[serde(default)]
+    pub admins: Vec<UserId>,
+    #[serde(default)]
+    pub invites: InviteConfig,
+    #[serde(default)]
+    pub paths: PathsConfig,
+}
+
+/// How the bot learns which members are in a call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MembershipFormat {
+    /// Legacy `m.call.member` room state events.
+    #[default]
+    RoomState,
+    /// MSC4143 sticky events.
+    Msc,
+}
+
+/// Matrix account and homeserver.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MatrixConfig {
+    pub homeserver: Url,
+    pub user: String,
+    #[serde(default)]
+    pub password: Option<Secret>,
+    #[serde(default)]
+    pub access_token: Option<Secret>,
+    #[serde(default)]
+    pub recovery_key: Option<Secret>,
+    #[serde(default)]
+    pub store_passphrase: Option<Secret>,
+    #[serde(default)]
+    pub membership_format: MembershipFormat,
+}
+
+/// HTTP listener.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct HttpConfig {
+    pub bind: SocketAddr,
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        Self {
+            bind: SocketAddr::from(([0, 0, 0, 0], 8080)),
+        }
+    }
+}
+
+/// Log output format.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogFormat {
+    #[default]
+    Pretty,
+    Json,
+}
+
+/// Logging.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct LogConfig {
+    pub format: LogFormat,
+    pub level: String,
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        Self {
+            format: LogFormat::Pretty,
+            level: "info".to_owned(),
+        }
+    }
+}
+
+/// Playback defaults.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct PlaybackConfig {
+    pub prefix: String,
+    pub default_volume: u8,
+    #[serde(with = "humantime_serde")]
+    pub alone_timeout: Duration,
+    #[serde(with = "humantime_serde")]
+    pub idle_timeout: Duration,
+    pub max_active_calls: usize,
+}
+
+impl Default for PlaybackConfig {
+    fn default() -> Self {
+        Self {
+            prefix: "!".to_owned(),
+            default_volume: 100,
+            alone_timeout: Duration::from_secs(120),
+            idle_timeout: Duration::from_secs(600),
+            max_active_calls: 8,
+        }
+    }
+}
+
+/// `YouTube` source settings.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct YoutubeConfig {
+    pub enabled: bool,
+    /// Content of a Netscape-format `cookies.txt`, not a path.
+    pub cookies: Option<Secret>,
+    pub po_token: Option<Secret>,
+    pub self_update: bool,
+}
+
+impl Default for YoutubeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cookies: None,
+            po_token: None,
+            self_update: false,
+        }
+    }
+}
+
+/// Who may invite the bot to rooms.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct InviteConfig {
+    pub allow_users: Vec<UserId>,
+    pub allow_servers: Vec<String>,
+}
+
+/// Persistent directories.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct PathsConfig {
+    pub data: PathBuf,
+    pub cache: PathBuf,
+}
+
+impl Default for PathsConfig {
+    fn default() -> Self {
+        Self {
+            data: PathBuf::from("/data"),
+            cache: PathBuf::from("/cache"),
+        }
+    }
+}
+
+/// Loads the configuration from `path` (default `/config/canens.toml`; a
+/// missing file is not an error) and the given environment map.
+///
+/// The process environment is never read here; see [`load_from_process`].
+#[allow(clippy::implicit_hasher)]
+pub fn load(path: Option<&Path>, env: &HashMap<String, String>) -> Result<Config, ConfigError> {
+    let path = path.unwrap_or_else(|| Path::new(DEFAULT_CONFIG_PATH));
+    let mut figment = Figment::new().merge(Toml::file(path));
+    let mut known_secrets: Vec<String> = Vec::new();
+
+    // Plain environment variables; `*_FILE` variables are handled below.
+    let mut entries: Vec<(String, String)> = env
+        .iter()
+        .filter(|(k, _)| !k.ends_with("_FILE"))
+        .filter_map(|(k, v)| {
+            let rest = k.strip_prefix(ENV_PREFIX)?;
+            let key = rest.to_ascii_lowercase().replace("__", ".");
+            (!key.is_empty() && !key.split('.').any(str::is_empty)).then(|| (key, v.clone()))
+        })
+        .collect();
+    entries.sort();
+    for (key, value) in entries {
+        if SECRET_KEYS.iter().any(|(s, k)| key == format!("{s}.{k}")) {
+            known_secrets.push(value.clone());
+        }
+        figment = figment.merge(Serialized::default(&key, env_value(&key, value)));
+    }
+
+    // File-based secrets override plain environment values.
+    for (section, key) in SECRET_KEYS {
+        let var = format!(
+            "{ENV_PREFIX}{}__{}_FILE",
+            section.to_ascii_uppercase(),
+            key.to_ascii_uppercase()
+        );
+        let Some(file) = env.get(&var) else { continue };
+        let content = std::fs::read_to_string(file).map_err(|e| ConfigError::SecretFile {
+            var: var.clone(),
+            path: file.clone(),
+            reason: e.kind().to_string(),
+        })?;
+        let content = content.trim().to_owned();
+        known_secrets.push(content.clone());
+        figment = figment.merge(Serialized::default(
+            &format!("{section}.{key}"),
+            Value::from(content),
+        ));
+    }
+
+    let config: Config = figment
+        .extract()
+        .map_err(|e| convert_figment_error(&e, &known_secrets))?;
+    validate(&config)?;
+    Ok(config)
+}
+
+/// Loads the configuration using the real process environment.
+pub fn load_from_process(path: Option<&Path>) -> Result<Config, ConfigError> {
+    let env: HashMap<String, String> = std::env::vars().collect();
+    load(path, &env)
+}
+
+fn env_value(key: &str, raw: String) -> Value {
+    if STRUCTURED_KEYS.contains(&key) || key.starts_with("limits.") {
+        // Parsing a `Value` is infallible.
+        let Ok(value) = raw.parse::<Value>();
+        value
+    } else {
+        Value::from(raw)
+    }
+}
+
+/// Builds a message from a figment error that never echoes input values:
+/// only the key path and the expectation are reported.
+fn convert_figment_error(err: &figment::Error, secrets: &[String]) -> ConfigError {
+    let mut parts = Vec::new();
+    for e in err.clone() {
+        let path = e.path.join(".");
+        let detail = match &e.kind {
+            Kind::InvalidType(_, expected) => format!("invalid type, expected {expected}"),
+            Kind::InvalidValue(_, expected) => format!("invalid value, expected {expected}"),
+            Kind::InvalidLength(_, expected) => format!("invalid length, expected {expected}"),
+            Kind::UnknownVariant(_, expected) => {
+                format!("unknown variant, expected one of {expected:?}")
+            }
+            Kind::MissingField(name) => format!("missing required field `{name}`"),
+            // A message without a path comes from parsing a source (for
+            // example TOML syntax errors), which may quote the input.
+            Kind::Message(msg) if !e.path.is_empty() => msg.clone(),
+            _ => "invalid or unparsable value (details withheld)".to_owned(),
+        };
+        parts.push(if path.is_empty() {
+            detail
+        } else {
+            format!("`{path}`: {detail}")
+        });
+    }
+    let mut message = parts.join("; ");
+    for secret in secrets.iter().filter(|s| !s.is_empty()) {
+        message = message.replace(secret.as_str(), "[redacted]");
+    }
+    ConfigError::Invalid(message)
+}
+
+fn validate(config: &Config) -> Result<(), ConfigError> {
+    match (&config.matrix.password, &config.matrix.access_token) {
+        (Some(_), Some(_)) => {
+            return Err(validation(
+                "matrix.password",
+                "and `matrix.access_token` are mutually exclusive; set exactly one",
+            ));
+        }
+        (None, None) => {
+            return Err(validation(
+                "matrix.password",
+                "or `matrix.access_token` is required; set exactly one",
+            ));
+        }
+        _ => {}
+    }
+    if config.playback.default_volume > MAX_VOLUME {
+        return Err(validation(
+            "playback.default_volume",
+            format!("must be at most {MAX_VOLUME}"),
+        ));
+    }
+    let prefix = &config.playback.prefix;
+    let chars = prefix.chars().count();
+    if chars == 0 || chars > MAX_PREFIX_CHARS || prefix.chars().any(char::is_whitespace) {
+        return Err(validation(
+            "playback.prefix",
+            format!("must be 1 to {MAX_PREFIX_CHARS} non-whitespace characters"),
+        ));
+    }
+    for id in &config.admins {
+        UserId::parse(id.as_str())
+            .map_err(|_| validation("admins", "contains an invalid user id"))?;
+    }
+    for id in &config.invites.allow_users {
+        UserId::parse(id.as_str())
+            .map_err(|_| validation("invites.allow_users", "contains an invalid user id"))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::io::Write;
+
+    use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    fn minimal() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("CANENS_MATRIX__HOMESERVER", "https://matrix.example.org"),
+            ("CANENS_MATRIX__USER", "@canens:example.org"),
+            ("CANENS_MATRIX__PASSWORD", "s3cret"),
+        ]
+    }
+
+    fn write_file(dir: &tempfile::TempDir, name: &str, content: &str) -> std::path::PathBuf {
+        let path = dir.path().join(name);
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.write_all(content.as_bytes()).unwrap();
+        path
+    }
+
+    #[test]
+    fn defaults_without_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent.toml");
+        let cfg = load(Some(&missing), &env(&minimal())).unwrap();
+        assert_eq!(cfg.http.bind, "0.0.0.0:8080".parse().unwrap());
+        assert_eq!(cfg.log.format, LogFormat::Pretty);
+        assert_eq!(cfg.log.level, "info");
+        assert_eq!(cfg.playback.prefix, "!");
+        assert_eq!(cfg.playback.default_volume, 100);
+        assert_eq!(cfg.playback.alone_timeout, Duration::from_secs(120));
+        assert_eq!(cfg.playback.idle_timeout, Duration::from_secs(600));
+        assert_eq!(cfg.playback.max_active_calls, 8);
+        assert_eq!(cfg.matrix.membership_format, MembershipFormat::RoomState);
+        assert_eq!(cfg.limits, Limits::default());
+        assert!(cfg.youtube.enabled);
+        assert!(!cfg.youtube.self_update);
+        assert!(cfg.youtube.cookies.is_none());
+        assert_eq!(cfg.admins.len(), 0);
+        assert_eq!(cfg.invites.allow_users.len(), 0);
+        assert_eq!(cfg.invites.allow_servers.len(), 0);
+        assert_eq!(cfg.paths.data, std::path::PathBuf::from("/data"));
+        assert_eq!(cfg.paths.cache, std::path::PathBuf::from("/cache"));
+    }
+
+    #[test]
+    fn file_values_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_file(
+            &dir,
+            "c.toml",
+            r#"
+admins = ["@root:example.org"]
+[matrix]
+homeserver = "https://matrix.example.org"
+user = "@canens:example.org"
+access_token = "tok"
+membership_format = "msc"
+[playback]
+alone_timeout = "2m"
+[log]
+format = "json"
+[limits]
+max_queue = 5
+max_track_duration = "10m"
+"#,
+        );
+        let cfg = load(Some(&path), &HashMap::new()).unwrap();
+        assert_eq!(cfg.admins[0].as_str(), "@root:example.org");
+        assert_eq!(cfg.matrix.membership_format, MembershipFormat::Msc);
+        assert_eq!(cfg.playback.alone_timeout, Duration::from_secs(120));
+        assert_eq!(cfg.log.format, LogFormat::Json);
+        assert_eq!(cfg.limits.max_queue, 5);
+        assert_eq!(
+            cfg.limits.max_track_duration,
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(cfg.matrix.access_token.unwrap().expose(), "tok");
+    }
+
+    #[test]
+    fn env_overrides_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_file(
+            &dir,
+            "c.toml",
+            "[matrix]\nhomeserver = \"https://matrix.example.org\"\nuser = \"@canens:example.org\"\npassword = \"p\"\n[playback]\nprefix = \".\"\n",
+        );
+        let cfg = load(Some(&path), &env(&[("CANENS_PLAYBACK__PREFIX", "?")])).unwrap();
+        assert_eq!(cfg.playback.prefix, "?");
+    }
+
+    #[test]
+    fn env_admins_array() {
+        let mut pairs = minimal();
+        pairs.push(("CANENS_ADMINS", r#"["@a:example.org", "@b:example.org"]"#));
+        pairs.push(("CANENS_INVITES__ALLOW_SERVERS", r#"["example.org"]"#));
+        pairs.push(("CANENS_YOUTUBE__ENABLED", "false"));
+        pairs.push(("CANENS_PLAYBACK__DEFAULT_VOLUME", "80"));
+        let cfg = load(None, &env(&pairs)).unwrap();
+        assert_eq!(cfg.admins.len(), 2);
+        assert_eq!(cfg.admins[1].as_str(), "@b:example.org");
+        assert_eq!(cfg.invites.allow_servers, vec!["example.org".to_owned()]);
+        assert!(!cfg.youtube.enabled);
+        assert_eq!(cfg.playback.default_volume, 80);
+    }
+
+    #[test]
+    fn numeric_looking_secret_stays_string() {
+        let mut pairs = minimal();
+        pairs.retain(|(k, _)| *k != "CANENS_MATRIX__PASSWORD");
+        pairs.push(("CANENS_MATRIX__PASSWORD", "12345"));
+        let cfg = load(None, &env(&pairs)).unwrap();
+        assert_eq!(cfg.matrix.password.unwrap().expose(), "12345");
+    }
+
+    #[test]
+    fn secret_from_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = write_file(&dir, "pw", "s3cret\n");
+        let mut pairs = minimal();
+        pairs.retain(|(k, _)| *k != "CANENS_MATRIX__PASSWORD");
+        let secret_path = secret.to_str().unwrap().to_owned();
+        pairs.push(("CANENS_MATRIX__PASSWORD_FILE", &secret_path));
+        let cfg = load(None, &env(&pairs)).unwrap();
+        assert_eq!(cfg.matrix.password.unwrap().expose(), "s3cret");
+    }
+
+    #[test]
+    fn secret_file_overrides_plain_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = write_file(&dir, "pw", "  from-file \n");
+        let secret_path = secret.to_str().unwrap().to_owned();
+        let mut pairs = minimal();
+        pairs.push(("CANENS_MATRIX__PASSWORD_FILE", &secret_path));
+        let cfg = load(None, &env(&pairs)).unwrap();
+        assert_eq!(cfg.matrix.password.unwrap().expose(), "from-file");
+    }
+
+    #[test]
+    fn youtube_cookies_from_file_keep_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let cookies = write_file(
+            &dir,
+            "cookies.txt",
+            "# Netscape HTTP Cookie File\n.example.org\tTRUE\t/\tTRUE\t0\tk\tv\n",
+        );
+        let path = cookies.to_str().unwrap().to_owned();
+        let mut pairs = minimal();
+        pairs.push(("CANENS_YOUTUBE__COOKIES_FILE", &path));
+        let cfg = load(None, &env(&pairs)).unwrap();
+        let content = cfg.youtube.cookies.unwrap();
+        assert!(content.expose().starts_with("# Netscape"));
+        assert!(content.expose().contains('\t'));
+    }
+
+    #[test]
+    fn missing_secret_file_names_variable_and_path() {
+        let mut pairs = minimal();
+        pairs.push(("CANENS_MATRIX__RECOVERY_KEY_FILE", "/nonexistent/recovery"));
+        let err = load(None, &env(&pairs)).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("CANENS_MATRIX__RECOVERY_KEY_FILE"), "{msg}");
+        assert!(msg.contains("/nonexistent/recovery"), "{msg}");
+        assert!(!msg.contains("s3cret"), "{msg}");
+    }
+
+    #[test]
+    fn both_password_and_token_rejected() {
+        let mut pairs = minimal();
+        pairs.push(("CANENS_MATRIX__ACCESS_TOKEN", "tok"));
+        let err = load(None, &env(&pairs)).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("matrix.password"), "{msg}");
+        assert!(msg.contains("matrix.access_token"), "{msg}");
+    }
+
+    #[test]
+    fn neither_password_nor_token_rejected() {
+        let pairs = [
+            ("CANENS_MATRIX__HOMESERVER", "https://matrix.example.org"),
+            ("CANENS_MATRIX__USER", "@canens:example.org"),
+        ];
+        let err = load(None, &env(&pairs)).unwrap_err();
+        assert!(err.to_string().contains("matrix.password"));
+    }
+
+    #[test]
+    fn volume_and_prefix_validated() {
+        let mut pairs = minimal();
+        pairs.push(("CANENS_PLAYBACK__DEFAULT_VOLUME", "151"));
+        let err = load(None, &env(&pairs)).unwrap_err();
+        assert!(err.to_string().contains("playback.default_volume"));
+
+        for bad in ["", "abcd", "a b"] {
+            let mut pairs = minimal();
+            pairs.push(("CANENS_PLAYBACK__PREFIX", bad));
+            let err = load(None, &env(&pairs)).unwrap_err();
+            assert!(err.to_string().contains("playback.prefix"), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn invalid_admin_rejected() {
+        let mut pairs = minimal();
+        pairs.push(("CANENS_ADMINS", r#"["not-a-user"]"#));
+        let err = load(None, &env(&pairs)).unwrap_err();
+        assert!(err.to_string().contains("admins"));
+    }
+
+    #[test]
+    fn missing_matrix_section_is_an_error() {
+        let err = load(None, &HashMap::new()).unwrap_err();
+        assert!(err.to_string().contains("matrix"), "{err}");
+    }
+
+    #[test]
+    fn debug_never_shows_secret() {
+        let cfg = load(None, &env(&minimal())).unwrap();
+        assert!(!format!("{cfg:?}").contains("s3cret"));
+        assert!(format!("{cfg:?}").contains("[redacted]"));
+
+        // A type error on a field next to a secret.
+        let mut pairs = minimal();
+        pairs.push(("CANENS_PLAYBACK__DEFAULT_VOLUME", "s3cret"));
+        let err = load(None, &env(&pairs)).unwrap_err();
+        assert!(!format!("{err:?}").contains("s3cret"));
+        assert!(!err.to_string().contains("s3cret"));
+
+        // A syntax error in a file that contains a secret.
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_file(&dir, "bad.toml", "[matrix]\npassword = \"s3cret\" oops\n");
+        let err = load(Some(&path), &HashMap::new()).unwrap_err();
+        assert!(!format!("{err:?}").contains("s3cret"));
+        assert!(!err.to_string().contains("s3cret"));
+
+        // A wrongly typed secret.
+        let path = write_file(&dir, "typed.toml", "[matrix]\npassword = 12345\n");
+        let err = load(Some(&path), &HashMap::new()).unwrap_err();
+        assert!(!err.to_string().contains("12345"));
+    }
+
+    #[test]
+    fn example_toml_parses() {
+        let text = include_str!("../../../canens.example.toml");
+        assert!(!text.contains("s3cret"));
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_file(&dir, "example.toml", text);
+        let cfg = load(Some(&path), &env(&[("CANENS_MATRIX__PASSWORD", "x")])).unwrap();
+        assert_eq!(
+            cfg.matrix.homeserver.as_str(),
+            "https://matrix.example.org/"
+        );
+        assert_eq!(cfg.matrix.user, "@canens:example.org");
+    }
+}
