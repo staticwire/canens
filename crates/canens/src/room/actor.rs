@@ -14,12 +14,12 @@ use canens_store::RoomState;
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, watch};
 
-use super::RoomMsg;
 use super::persist::paused_player;
 use super::ports::{GaugeShare, RoomDeps};
 use super::resolver::{Done, Placement, Resolver};
 use super::router::SAVE_EVERY;
 use super::voice::{Call, CallStep, Timer, call_event, call_timer};
+use super::{Resume, RoomMsg};
 
 /// Entries in the queue, the current one included.
 fn queued_total(queue: &Queue) -> i64 {
@@ -53,7 +53,7 @@ pub(super) struct RoomActor {
     /// What the store holds for this room, as far as the actor knows.
     pub(super) saved: RoomState,
     /// Whether this start follows a restart or a crash.
-    resume: bool,
+    resume: Resume,
     /// This room's share of the queued-entries gauge.
     queued: GaugeShare,
 }
@@ -64,7 +64,7 @@ impl RoomActor {
         room: RoomKey,
         state: Option<RoomState>,
         deps: RoomDeps,
-        resume: bool,
+        resume: Resume,
     ) -> (Self, watch::Receiver<RoomSettings>) {
         let saved = state.unwrap_or_else(|| RoomState {
             queue: Queue::with_history_cap(deps.limits.history),
@@ -105,8 +105,8 @@ impl RoomActor {
 
     /// Runs until `Shutdown` or until every sender is gone.
     pub(super) async fn run(mut self, mut rx: mpsc::Receiver<RoomMsg>) {
-        if self.resume {
-            self.resume_after_restart().await;
+        if self.resume != Resume::No {
+            self.resume_after_restart(self.resume).await;
         }
         self.persist().await;
         let mut save_tick =

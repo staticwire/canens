@@ -56,7 +56,7 @@ pub struct PlaybackSettings {
 pub struct RoomMetrics {
     /// Calls the bot is in.
     pub active_calls: Gauge,
-    /// Entries waiting in room queues.
+    /// Entries in room queues, including the current track.
     pub queued_entries: Gauge,
     /// Tracks that could not be played.
     pub track_failures: Counter,

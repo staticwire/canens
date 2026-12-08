@@ -7,6 +7,7 @@ use std::time::Duration;
 use canens_core::{Player, PlayerInput, Queue, Reply, SeekTo};
 use canens_store::RoomState;
 
+use super::Resume;
 use super::actor::RoomActor;
 
 /// Text posted when the bot rejoins a call after a restart.
@@ -75,8 +76,9 @@ impl RoomActor {
 
     /// After a restart: joins the call and continues if the room was in a
     /// call and other members are in it now; otherwise stays outside with
-    /// the queue.
-    pub(super) async fn resume_after_restart(&mut self) {
+    /// the queue. After a crash the router has told the room already, so the
+    /// "back" notice is left out.
+    pub(super) async fn resume_after_restart(&mut self, why: Resume) {
         let has_tracks = self.queue.current().is_some() || self.queue.len_upcoming() > 0;
         if !self.saved.was_playing || !has_tracks {
             return;
@@ -96,6 +98,7 @@ impl RoomActor {
                     )
                     .await;
             }
+            _ if why == Resume::Crash => {}
             _ => {
                 self.deps
                     .chat

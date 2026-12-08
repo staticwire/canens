@@ -18,10 +18,22 @@ use tokio::task::JoinHandle;
 
 pub use ports::{Chat, PlaybackSettings, RoomDeps, RoomMetrics, RulesWriteError};
 pub use resolver::NOTHING_PLAYABLE;
-pub use router::{MAX_RESTARTS, RESTART_WINDOW, RoomDepsFactory, Router, SAVE_EVERY};
+pub use router::{Exit, MAX_RESTARTS, RESTART_WINDOW, RoomDepsFactory, Router, SAVE_EVERY};
 
-/// Commands waiting for a room actor before senders wait.
+/// Commands waiting for a room actor; a command that finds the channel full
+/// is refused.
 pub const ROOM_CHANNEL_CAPACITY: usize = 64;
+
+/// Why a room actor starts with the wish to rejoin its call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resume {
+    /// A fresh start; nothing to rejoin.
+    No,
+    /// The bot restarted.
+    Restart,
+    /// The room's previous actor crashed.
+    Crash,
+}
 
 /// A message for a room actor.
 #[derive(Debug, Clone)]
@@ -54,13 +66,14 @@ pub struct RoomHandle {
 ///
 /// `resume` marks a start after a bot restart or a crash: if the saved state
 /// says the bot was in a call and other members are in it, the bot joins and
-/// continues from the saved position.
+/// continues from the saved position. After a restart it also says so in the
+/// room; after a crash the router has said so already.
 #[must_use]
 pub fn spawn_room(
     room: RoomKey,
     state: Option<RoomState>,
     deps: RoomDeps,
-    resume: bool,
+    resume: Resume,
 ) -> (RoomHandle, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel(ROOM_CHANNEL_CAPACITY);
     let (actor, settings) = actor::RoomActor::new(room, state, deps, resume);

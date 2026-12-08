@@ -104,6 +104,25 @@ async fn resume_list_only_playing() {
 }
 
 #[tokio::test]
+async fn room_settings_lists_every_room() {
+    let store = Store::open_in_memory().await.unwrap();
+    let mut custom = state(Queue::new(), false);
+    custom.settings.prefix = Some("?".into());
+    store.save_room(&room("a"), &custom).await.unwrap();
+    store
+        .save_room(&room("b"), &state(Queue::new(), true))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.room_settings().await.unwrap(),
+        vec![
+            (room("a"), custom.settings),
+            (room("b"), RoomSettings::default())
+        ]
+    );
+}
+
+#[tokio::test]
 async fn reopen_file_keeps_state() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("canens.db");

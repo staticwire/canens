@@ -67,7 +67,7 @@ impl Metrics {
         let queued_entries = Gauge::default();
         registry.register(
             "canens_queued_entries",
-            "Entries waiting in room queues",
+            "Entries in room queues, including the current track",
             queued_entries.clone(),
         );
         let provider_errors = Family::<Vec<(String, String)>, Counter>::default();
