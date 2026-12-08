@@ -1,0 +1,8 @@
+name: Install clang 21
+description: Installs clang 21 from apt.llvm.org and exports CC, CXX and LIBCLANG_PATH for libwebrtc.
+runs:
+  using: composite
+  steps:
+    - name: Install clang 21
+      shell: bash
+      run: scripts/install-clang.sh

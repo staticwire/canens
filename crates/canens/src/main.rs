@@ -7,8 +7,21 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
+fn main() -> ExitCode {
+    // The dependency graph holds two rustls providers (aws-lc-rs and ring), so
+    // rustls cannot pick one on its own; choose before any TLS user starts.
+    if rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .is_err()
+    {
+        eprintln!("error: a rustls crypto provider is already installed");
+        return ExitCode::FAILURE;
+    }
+    run()
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn run() -> ExitCode {
     match cli::execute(cli::Cli::parse()).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

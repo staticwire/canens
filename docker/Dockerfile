@@ -19,7 +19,10 @@ ARG YT_DLP_VERSION
 # Keep the Rust version in step with rust-toolchain.toml and rust-version in
 # Cargo.toml.
 FROM rust:1.100-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS builder
-# A later plan adds clang 21 (apt.llvm.org) here for libwebrtc.
+# libwebrtc (webrtc-sys) needs clang 21, newer than Debian 13 ships.
+COPY scripts/install-clang.sh /usr/local/bin/install-clang.sh
+RUN install-clang.sh && rm -rf /var/lib/apt/lists/*
+ENV CC=clang-21 CXX=clang++-21 LIBCLANG_PATH=/usr/lib/llvm-21/lib
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates

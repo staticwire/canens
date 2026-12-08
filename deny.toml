@@ -4,6 +4,7 @@
 allow = [
     "AGPL-3.0",
     "AGPL-3.0-or-later",
+    "AGPL-3.0-only",
     "MIT",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
@@ -25,4 +26,10 @@ wildcards = "deny"
 
 [sources]
 unknown-git = "deny"
-allow-git = []
+allow-git = [
+    "https://github.com/matrix-org/matrix-rust-sdk",
+    "https://github.com/element-hq/matrix-rust-rtc",
+    # Pulled in by matrix-rust-sdk at the pinned rev, which pins them by git.
+    "https://github.com/ruma/ruma",
+    "https://github.com/jplatte/const_panic",
+]

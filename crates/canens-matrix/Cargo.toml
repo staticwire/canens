@@ -1,0 +1,16 @@
+[package]
+name = "canens-matrix"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+matrix-sdk.workspace = true
+matrix-sdk-ui.workspace = true
+matrix-rtc-call-sdk.workspace = true
+thiserror.workspace = true

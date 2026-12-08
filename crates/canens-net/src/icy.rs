@@ -259,7 +259,7 @@ mod tests {
         ) {
             // Build a valid stream: exactly `metaint` audio bytes, then a block.
             let mut stream = Vec::new();
-            let mut expected_audio = Vec::new();
+            let mut expected_audio = Vec::<u8>::new();
             let mut expected_metas = Vec::new();
             for (raw, t) in &segments {
                 let mut a = raw.clone();
