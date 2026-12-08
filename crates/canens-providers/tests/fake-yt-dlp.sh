@@ -10,6 +10,7 @@
 #   FAKE_YTDLP_FILES    file that receives the contents of --cookies and
 #                       --config-locations files
 #   FAKE_YTDLP_ENV      file that receives the environment of every run
+#   FAKE_YTDLP_PID      file that receives the process ID in `sleep` mode
 set -eu
 
 if [ -f "$(dirname "$0")/env" ]; then
@@ -72,6 +73,9 @@ case "${FAKE_YTDLP_MODE:-print}" in
         exit 1
         ;;
     sleep)
+        if [ -n "${FAKE_YTDLP_PID:-}" ]; then
+            echo "$$" >"$FAKE_YTDLP_PID"
+        fi
         exec sleep 120
         ;;
 esac

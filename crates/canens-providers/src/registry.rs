@@ -3,9 +3,13 @@
 //! Ordered provider registry with panic isolation and health tracking.
 
 use std::collections::HashSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use canens_core::{StreamSpec, TrackRef};
+use tokio::task::{JoinError, JoinHandle};
 use url::Url;
 
 use crate::{Provider, ProviderError, ProviderHealth, ResolveLimits, Resolved};
@@ -53,7 +57,7 @@ impl Registry {
         let provider = self.find(input).ok_or(ProviderError::Unsupported)?;
         let id = provider.id();
         let (input, limits) = (input.clone(), limits.clone());
-        let result = tokio::spawn(async move { provider.resolve(&input, &limits).await }).await;
+        let result = isolated(async move { provider.resolve(&input, &limits).await }).await;
         self.settle(id, result)
     }
 
@@ -68,7 +72,7 @@ impl Registry {
             .ok_or(ProviderError::Unsupported)?;
         let id = provider.id();
         let track = track.clone();
-        let result = tokio::spawn(async move { provider.stream(&track).await }).await;
+        let result = isolated(async move { provider.stream(&track).await }).await;
         self.settle(id, result)
     }
 
@@ -81,7 +85,7 @@ impl Registry {
                 ProviderHealth::Unhealthy(CRASHED.to_owned())
             } else {
                 let p = Arc::clone(provider);
-                if let Ok(health) = tokio::spawn(async move { p.health().await }).await {
+                if let Ok(health) = isolated(async move { p.health().await }).await {
                     health
                 } else {
                     self.set_crashed(id, true);
@@ -96,7 +100,7 @@ impl Registry {
     fn settle<T>(
         &self,
         id: &'static str,
-        result: Result<Result<T, ProviderError>, tokio::task::JoinError>,
+        result: Result<Result<T, ProviderError>, JoinError>,
     ) -> Result<T, ProviderError> {
         match result {
             Ok(inner) => {
@@ -130,6 +134,32 @@ impl Registry {
         } else {
             set.remove(id);
         }
+    }
+}
+
+/// Runs `call` as its own task, so a panic in a provider surfaces as a
+/// [`JoinError`] instead of unwinding into the caller. The task is aborted
+/// when the returned future is dropped, so a cancelled caller does not leave
+/// the provider (and any process it started) running.
+fn isolated<T: Send + 'static>(call: impl Future<Output = T> + Send + 'static) -> AbortOnDrop<T> {
+    AbortOnDrop(tokio::spawn(call))
+}
+
+/// A task handle that aborts the task when dropped.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Future for AbortOnDrop<T> {
+    type Output = Result<T, JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        // Aborting a finished task does nothing.
+        self.0.abort();
     }
 }
 
@@ -268,6 +298,91 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(reg.health().await[0], ("youtube", ProviderHealth::Healthy));
+    }
+
+    /// Never finishes a call; records when one starts and when it is dropped.
+    #[derive(Default)]
+    struct Slow {
+        started: tokio::sync::Notify,
+        dropped: Arc<AtomicBool>,
+    }
+
+    /// Sets its flag when dropped.
+    struct DropFlag(Arc<AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Slow {
+        async fn hang<T>(&self) -> T {
+            let _flag = DropFlag(Arc::clone(&self.dropped));
+            self.started.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    #[async_trait]
+    impl Provider for Slow {
+        fn id(&self) -> &'static str {
+            "http"
+        }
+        fn matches(&self, _: &Url) -> bool {
+            true
+        }
+        async fn resolve(&self, _: &Url, _: &ResolveLimits) -> Result<Resolved, ProviderError> {
+            self.hang().await
+        }
+        async fn stream(&self, _: &TrackRef) -> Result<StreamSpec, ProviderError> {
+            self.hang().await
+        }
+        async fn health(&self) -> ProviderHealth {
+            self.hang().await
+        }
+    }
+
+    async fn assert_cancelled(slow: &Slow) {
+        let cancelled = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !slow.dropped.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(cancelled.is_ok(), "the provider call still runs");
+    }
+
+    #[tokio::test]
+    async fn dropping_a_call_cancels_the_provider() {
+        let slow = Arc::new(Slow::default());
+        let reg = Registry::new(vec![slow.clone()]);
+        let input = url("https://example.org/");
+
+        let limits = limits();
+        let call = reg.resolve(&input, &limits);
+        tokio::select! {
+            _ = call => panic!("the call finished"),
+            () = slow.started.notified() => {}
+        }
+        assert_cancelled(&slow).await;
+
+        slow.dropped.store(false, Ordering::SeqCst);
+        let track = track(Source::Http);
+        let call = reg.stream(&track);
+        tokio::select! {
+            _ = call => panic!("the call finished"),
+            () = slow.started.notified() => {}
+        }
+        assert_cancelled(&slow).await;
+
+        slow.dropped.store(false, Ordering::SeqCst);
+        let call = reg.health();
+        tokio::select! {
+            _ = call => panic!("the call finished"),
+            () = slow.started.notified() => {}
+        }
+        assert_cancelled(&slow).await;
     }
 
     #[tokio::test]

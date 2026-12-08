@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use canens_core::{Source, StreamInput, TrackRef};
 use canens_providers::youtube::{Youtube, YoutubeOptions};
-use canens_providers::{Item, Provider, ProviderError, ProviderHealth, ResolveLimits};
+use canens_providers::{Item, Provider, ProviderError, ProviderHealth, Registry, ResolveLimits};
 use tempfile::TempDir;
 use url::Url;
 
@@ -56,6 +56,7 @@ impl Fake {
             dir.path().join("environ").display()
         )
         .unwrap();
+        writeln!(env, "FAKE_YTDLP_PID='{}'", dir.path().join("pid").display()).unwrap();
         std::fs::write(dir.path().join("env"), env).unwrap();
         Self { dir }
     }
@@ -712,4 +713,50 @@ async fn canary_inner() {
     assert!(!environ.contains(CANARY), "{environ}");
     assert!(!environ.contains("leaked-canary"), "{environ}");
     assert!(environ.lines().any(|l| l.starts_with("PATH=")), "{environ}");
+}
+
+/// Whether the process `pid` has exited (gone, or a zombie waiting to be reaped).
+fn exited(pid: &str) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+        stat.rsplit_once(") ")
+            .is_some_and(|(_, rest)| rest.starts_with('Z'))
+    })
+}
+
+#[tokio::test]
+async fn dropped_registry_call_kills_yt_dlp() {
+    let fake = Fake::new("sleep", None);
+    let pid_file = fake.dir.path().join("pid");
+    let reg = Registry::new(vec![std::sync::Arc::new(Youtube::new(YoutubeOptions {
+        resolve_timeout: Duration::from_secs(60),
+        ..fake.options()
+    }))]);
+    let input = url("https://youtu.be/exampleId01");
+    let limits = no_limits();
+    let pid = tokio::time::timeout(Duration::from_secs(10), async {
+        let call = reg.resolve(&input, &limits);
+        tokio::pin!(call);
+        loop {
+            tokio::select! {
+                _ = &mut call => panic!("the call finished"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            if let Ok(pid) = std::fs::read_to_string(&pid_file)
+                && !pid.trim().is_empty()
+            {
+                // Dropping `call` here cancels the resolve.
+                return pid.trim().to_owned();
+            }
+        }
+    })
+    .await
+    .expect("yt-dlp did not start");
+    assert!(!exited(&pid), "yt-dlp exited on its own");
+    let gone = tokio::time::timeout(Duration::from_secs(5), async {
+        while !exited(&pid) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(gone.is_ok(), "yt-dlp {pid} still runs");
 }
