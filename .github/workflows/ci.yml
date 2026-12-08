@@ -107,7 +107,7 @@ jobs:
       - run: scripts/check-spdx.sh && scripts/check-public.sh
   docker:
     runs-on: ubuntu-24.04
-    # packages: read pulls the yt-dlp-image package (private until the
+    # packages: read pulls the yt-dlp-docker package (private until the
     # repositories go public; see CONTRIBUTING.md).
     permissions:
       contents: read

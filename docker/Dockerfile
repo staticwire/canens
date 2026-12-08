@@ -36,12 +36,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # Upstream images that supply tools to the runtime image. The references come
 # from docker/*.version. FFmpeg has no official image; mwader/static-ffmpeg is a
 # widely used static build (multi-arch). Deno publishes an official bin image.
-# yt-dlp comes from a separate image built by the yt-dlp-image repository
-# (github.com/staticwire/yt-dlp-image) from the official standalone binary,
+# yt-dlp comes from a separate image built by the yt-dlp-docker repository
+# (github.com/staticwire/yt-dlp-docker) from the official standalone binary,
 # verified against the upstream SHA2-256SUMS.
 FROM mwader/static-ffmpeg:${FFMPEG_VERSION} AS ffmpeg
 FROM denoland/deno:bin-${DENO_VERSION} AS deno
-FROM ghcr.io/staticwire/yt-dlp-image:${YT_DLP_VERSION} AS yt-dlp
+FROM ghcr.io/staticwire/yt-dlp-docker:${YT_DLP_VERSION} AS yt-dlp
 
 FROM debian:trixie-slim AS runtime
 

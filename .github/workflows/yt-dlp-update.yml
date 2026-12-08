@@ -49,9 +49,9 @@ jobs:
             echo "yt-dlp ${current} is up to date."
             exit 0
           fi
-          # The image is published by the yt-dlp-image repository; wait for it.
-          if ! docker buildx imagetools inspect "ghcr.io/staticwire/yt-dlp-image:${latest}" > /dev/null 2>&1; then
-            echo "ghcr.io/staticwire/yt-dlp-image:${latest} is not published yet; retrying tomorrow."
+          # The image is published by the yt-dlp-docker repository; wait for it.
+          if ! docker buildx imagetools inspect "ghcr.io/staticwire/yt-dlp-docker:${latest}" > /dev/null 2>&1; then
+            echo "ghcr.io/staticwire/yt-dlp-docker:${latest} is not published yet; retrying tomorrow."
             exit 0
           fi
           branch="deps/yt-dlp-${latest}"
