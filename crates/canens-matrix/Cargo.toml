@@ -12,7 +12,6 @@ workspace = true
 [dependencies]
 matrix-sdk.workspace = true
 matrix-sdk-ui.workspace = true
-matrix-rtc-call-sdk.workspace = true
 futures-util = { version = "0.3", default-features = false }
 thiserror.workspace = true
 canens-core = { path = "../canens-core", version = "0.0.0" }

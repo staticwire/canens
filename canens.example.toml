@@ -28,6 +28,8 @@ user = "@canens:example.org"
 #   recovery_key      - recovery key used to restore end-to-end encryption keys
 #   store_passphrase  - passphrase protecting the local crypto store
 # How call membership is read: "room_state" (default) or "msc".
+# With "msc" the bot cannot read who is in a call, so after a restart it does
+# not rejoin a call that is still running; the next command joins it again.
 membership_format = "room_state"
 
 [http]

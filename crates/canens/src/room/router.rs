@@ -40,7 +40,7 @@ const ROOM_OFF: &str = "playback in this room is off until the bot restarts";
 /// Reply when a room's command channel is full.
 const BUSY: &str = "this room is busy; try again in a moment";
 /// How long `shutdown` waits for the actors in all.
-const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(7);
 /// Reply when the actor stopped while a command was on its way.
 const JUST_STOPPED: &str = "playback in this room just stopped; try again in a moment";
 
@@ -211,12 +211,12 @@ impl Router {
         let command = match command {
             Ok(command) => command,
             Err(e) => {
-                self.say_failed(&room, &event_id, &e.to_string()).await;
+                self.say_failed(&room, &event_id, &e.to_string());
                 return;
             }
         };
         if self.off.contains(&room) {
-            self.say_failed(&room, &event_id, ROOM_OFF).await;
+            self.say_failed(&room, &event_id, ROOM_OFF);
             return;
         }
         if !self.slots.contains_key(&room) {
@@ -235,10 +235,10 @@ impl Router {
         });
         match sent {
             Ok(()) => {}
-            Err(TrySendError::Full(_)) => self.say_failed(&room, &event_id, BUSY).await,
+            Err(TrySendError::Full(_)) => self.say_failed(&room, &event_id, BUSY),
             // The actor ended after the lookup; its exit is handled next time.
             Err(TrySendError::Closed(_)) => {
-                self.say_failed(&room, &event_id, JUST_STOPPED).await;
+                self.say_failed(&room, &event_id, JUST_STOPPED);
             }
         }
     }
@@ -475,10 +475,12 @@ impl Router {
         };
     }
 
-    async fn say_failed(&self, room: &RoomKey, event_id: &str, text: &str) {
-        self.factory
-            .chat()
-            .reply(room, event_id, Reply::Failed(text.to_owned()))
-            .await;
+    /// Answers a command the router refuses. The reply goes out on its own
+    /// task, so a slow chat never stalls the dispatch loop.
+    fn say_failed(&self, room: &RoomKey, event_id: &str, text: &str) {
+        let chat = self.factory.chat();
+        let (room, event_id) = (room.clone(), event_id.to_owned());
+        let reply = Reply::Failed(text.to_owned());
+        tokio::spawn(async move { chat.reply(&room, &event_id, reply).await });
     }
 }

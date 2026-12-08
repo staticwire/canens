@@ -11,6 +11,8 @@ services:
     # `edge` follows the main branch; `latest` appears with the first release.
     image: staticwire/canens:edge
     restart: unless-stopped
+    # Time to leave every call before Docker kills the bot (the default is 10 s).
+    stop_grace_period: 30s
     read_only: true
     # exec is required: yt-dlp unpacks itself into /tmp and runs from there.
     tmpfs:

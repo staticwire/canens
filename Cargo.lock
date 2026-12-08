@@ -627,7 +627,6 @@ version = "0.0.0"
 dependencies = [
  "canens-core",
  "futures-util",
- "matrix-rtc-call-sdk",
  "matrix-sdk",
  "matrix-sdk-ui",
  "serde_json",
