@@ -146,7 +146,7 @@ pub async fn run(config_path: &Path, input: &str, seconds: u32) -> Result<()> {
     describe_track(&mut out, &track);
     print(&out).await?;
 
-    let expected = seconds * FRAMES_PER_SECOND;
+    let expected = expected_frames(seconds, &track);
     let levels = Arc::new(Mutex::new(Levels::default()));
     let done = Arc::new(Notify::new());
     let sink = LevelSink {
@@ -272,6 +272,18 @@ async fn play(
     Ok(outcome)
 }
 
+/// Frames the probe waits for: `seconds` of audio, or the whole track when
+/// it is known to be shorter (rounded up to whole frames).
+fn expected_frames(seconds: u32, track: &TrackRef) -> u32 {
+    let wanted = seconds * FRAMES_PER_SECOND;
+    let Some(duration) = track.duration.filter(|d| !track.is_live && !d.is_zero()) else {
+        return wanted;
+    };
+    let frame_ms = u128::from(1000 / FRAMES_PER_SECOND);
+    let frames = duration.as_millis().div_ceil(frame_ms);
+    u32::try_from(frames).map_or(wanted, |frames| frames.min(wanted))
+}
+
 /// Exit status of the probe: enough frames and audible audio.
 fn verdict(levels: &Levels, expected: u32, outcome: &Outcome) -> Result<()> {
     let got = f64::from(levels.frames) / f64::from(FRAMES_PER_SECOND);
@@ -359,6 +371,37 @@ mod tests {
         }
         done.notified().await;
         assert_eq!(levels.lock().unwrap().frames, 2);
+    }
+
+    fn track(duration: Option<Duration>, is_live: bool) -> TrackRef {
+        TrackRef {
+            source: canens_core::Source::Http,
+            locator: "https://radio.example.org/".to_owned(),
+            title: None,
+            artist: None,
+            duration,
+            is_live,
+            original_url: None,
+        }
+    }
+
+    #[test]
+    fn expected_frames_are_capped_by_a_short_track() {
+        let secs = Duration::from_secs;
+        assert_eq!(expected_frames(10, &track(None, false)), 1000);
+        assert_eq!(expected_frames(10, &track(Some(secs(212)), false)), 1000);
+        assert_eq!(expected_frames(10, &track(Some(secs(6)), false)), 600);
+        // Rounded up to whole frames, so a full play always passes.
+        assert_eq!(
+            expected_frames(10, &track(Some(Duration::from_millis(6_201)), false)),
+            621
+        );
+        // A live stream's duration says nothing about what can be played.
+        assert_eq!(expected_frames(10, &track(Some(secs(6)), true)), 1000);
+        assert_eq!(
+            expected_frames(10, &track(Some(Duration::ZERO), false)),
+            1000
+        );
     }
 
     #[test]
