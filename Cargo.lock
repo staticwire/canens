@@ -363,6 +363,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "canens-providers"
+version = "0.0.0"
+dependencies = [
+ "async-trait",
+ "canens-core",
+ "thiserror",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "canens-store"
 version = "0.0.0"
 dependencies = [
