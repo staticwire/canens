@@ -41,7 +41,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: ./.github/actions/install-clang
+      - uses: ./.github/actions/install-clang # zizmor: ignore[self-repository] actionlint 1.7.12 rejects $/
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test:
@@ -57,7 +57,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test
-      - uses: ./.github/actions/install-clang
+      - uses: ./.github/actions/install-clang # zizmor: ignore[self-repository] actionlint 1.7.12 rejects $/
       # The decoder tests run the ffmpeg of the pinned yt-dlp-docker image that production uses, not apt's
       - name: Copy ffmpeg from the pinned image
         run: |
@@ -99,7 +99,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: test
-      - uses: ./.github/actions/install-clang
+      - uses: ./.github/actions/install-clang # zizmor: ignore[self-repository] actionlint 1.7.12 rejects $/
       # The bot runs the ffmpeg of the pinned yt-dlp-docker image that production uses, not apt's;
       # canens uses no ffprobe, so only ffmpeg is copied
       - name: Copy ffmpeg from the pinned image
