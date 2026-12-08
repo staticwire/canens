@@ -54,6 +54,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The decoder tests run the ffmpeg of the pinned yt-dlp-docker image that production uses, not apt's
+      - name: Copy ffmpeg from the pinned image
+        run: |
+          ref=$(tr -d '[:space:]' <docker/yt-dlp.version)
+          id=$(docker create "ghcr.io/staticwire/yt-dlp-docker:$ref")
+          docker cp "$id:/usr/local/bin/ffmpeg" "$RUNNER_TEMP/ffmpeg"
+          docker cp "$id:/usr/local/bin/ffprobe" "$RUNNER_TEMP/ffprobe"
+          docker rm "$id"
+          echo "CANENS_TEST_FFMPEG=$RUNNER_TEMP/ffmpeg" >>"$GITHUB_ENV"
       - run: cargo test --workspace --locked
 
   deny:

@@ -324,7 +324,14 @@ name = "canens-audio"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "axum",
+ "canens-core",
+ "canens-net",
+ "futures-util",
+ "rustix",
  "thiserror",
+ "tokio",
+ "url",
 ]
 
 [[package]]
