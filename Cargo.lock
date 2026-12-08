@@ -323,6 +323,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "canens-net"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+ "url",
+]
+
+[[package]]
 name = "canens-store"
 version = "0.0.0"
 dependencies = [
