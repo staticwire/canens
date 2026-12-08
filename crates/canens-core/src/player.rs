@@ -398,8 +398,10 @@ impl Player {
         match self.state {
             PlayerState::Loading { .. } => self.state = PlayerState::Playing { entry },
             // The user paused while the track was loading: the pause holds.
-            PlayerState::Paused { .. } => {}
-            _ => return Vec::new(),
+            // Playing: paused and resumed while loading; `announced` keeps a
+            // repeated event from announcing twice.
+            PlayerState::Paused { .. } | PlayerState::Playing { .. } => {}
+            PlayerState::Idle | PlayerState::Halted => return Vec::new(),
         }
         self.failures = 0;
         if self.announced {
@@ -1138,6 +1140,32 @@ mod tests {
         assert_eq!(p.failures, 0);
         let fx = p.handle(&mut q, PlayerInput::Resume).unwrap();
         assert_eq!(fx, vec![PlayerEffect::Unsuspend]);
+        let fx = p.handle(&mut q, PlayerInput::Started { entry: B }).unwrap();
+        assert!(fx.is_empty(), "announced only once");
+    }
+
+    #[test]
+    fn started_after_resume_during_loading_announces_and_resets_failures() {
+        let mut q = abc();
+        let mut p = Player::new(100);
+        p.handle(&mut q, PlayerInput::Play).unwrap();
+        p.handle(
+            &mut q,
+            PlayerInput::Failed {
+                entry: A,
+                reason: "x".to_owned(),
+            },
+        )
+        .unwrap();
+        assert_eq!(p.failures, 1);
+        p.handle(&mut q, PlayerInput::Pause).unwrap();
+        let fx = p.handle(&mut q, PlayerInput::Resume).unwrap();
+        assert_eq!(fx, vec![PlayerEffect::Unsuspend]);
+        assert_eq!(p.state(), &PlayerState::Playing { entry: B });
+        let fx = p.handle(&mut q, PlayerInput::Started { entry: B }).unwrap();
+        assert_eq!(fx, vec![PlayerEffect::Notice(PlayerNotice::NowPlaying(B))]);
+        assert_eq!(p.state(), &PlayerState::Playing { entry: B });
+        assert_eq!(p.failures, 0);
         let fx = p.handle(&mut q, PlayerInput::Started { entry: B }).unwrap();
         assert!(fx.is_empty(), "announced only once");
     }
