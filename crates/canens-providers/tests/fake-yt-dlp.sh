@@ -1,18 +1,23 @@
 #!/bin/sh
 # SPDX-License-Identifier: AGPL-3.0-or-later
 #
-# Stand-in for yt-dlp in tests. Settings come from the environment or, when
-# unset, from an `env` file next to the path this script was started as (tests
-# start it through a per-test symlink so parallel tests do not share state):
+# Stand-in for yt-dlp in tests. Settings come from an `env` file next to the
+# path this script was started as (tests start it through a per-test symlink
+# so parallel tests do not share state; the provider clears the environment):
 #   FAKE_YTDLP_MODE     print | garbage | private | unavailable | signin | fail | sleep
 #   FAKE_YTDLP_FIXTURE  file printed in `print` mode
 #   FAKE_YTDLP_ARGS     file that receives the arguments, one per line
 #   FAKE_YTDLP_FILES    file that receives the contents of --cookies and
 #                       --config-locations files
+#   FAKE_YTDLP_ENV      file that receives the environment of every run
 set -eu
 
-if [ -z "${FAKE_YTDLP_MODE:-}" ] && [ -f "$(dirname "$0")/env" ]; then
+if [ -f "$(dirname "$0")/env" ]; then
     . "$(dirname "$0")/env"
+fi
+
+if [ -n "${FAKE_YTDLP_ENV:-}" ]; then
+    env >>"$FAKE_YTDLP_ENV"
 fi
 
 if [ -n "${FAKE_YTDLP_ARGS:-}" ]; then

@@ -17,6 +17,10 @@
 //! passed, so a paused consumer finds them when it resumes and is never told
 //! the stream stalled.
 //!
+//! Child processes start from an empty environment plus the variables
+//! [`canens_core::child_env`] allows; a `Command` input gets the temporary
+//! directory as `HOME`.
+//!
 //! Dropping a [`Decoder`] aborts its tasks and kills its processes; [`Decoder::stop`]
 //! additionally gives them a grace period and reaps them.
 
@@ -243,7 +247,7 @@ impl Decoder {
         spec: &StreamSpec,
         from: Duration,
     ) -> Result<Self, DecodeError> {
-        let mut cmd = Command::new(&cfg.program);
+        let mut cmd = child_command(&cfg.program);
         cmd.args(ffmpeg_args(&spec.input, from))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -258,8 +262,11 @@ impl Decoder {
                 cmd.stdin(Stdio::piped());
             }
             StreamInput::Command { program, args } => {
-                let mut child = Command::new(program)
+                let home = std::env::temp_dir();
+                let mut child = child_command(program)
                     .args(args)
+                    .env("XDG_CACHE_HOME", home.join(".cache"))
+                    .env("HOME", home)
                     .stdin(Stdio::null())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
@@ -493,6 +500,15 @@ impl Drop for Decoder {
     fn drop(&mut self) {
         self.abort_tasks();
     }
+}
+
+/// A command for `program` with an empty environment except the variables
+/// [`canens_core::child_env`] allows, so the bot's secrets stay out of it.
+fn child_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env_clear()
+        .envs(canens_core::child_env(std::env::vars_os()));
+    cmd
 }
 
 /// Builds ffmpeg's argument list. Never log it: it can carry secrets.

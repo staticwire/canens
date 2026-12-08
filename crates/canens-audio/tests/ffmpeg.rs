@@ -493,3 +493,93 @@ async fn icy_titles_do_not_hide_a_stall() {
         "stall reported after {waited:?}"
     );
 }
+
+const CANARY: &str = "CANENS_TEST_CANARY";
+
+/// Runs the test `name` of this binary in a child process whose environment
+/// holds the canary, since this process cannot change its own environment
+/// safely, and checks that it ran and passed.
+fn run_with_canary(name: &str) {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--test-threads=1"])
+        .env(CANARY, "leaked-canary")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("1 passed"), "{stdout}");
+}
+
+#[test]
+fn parent_environment_does_not_reach_child_processes() {
+    run_with_canary("canary_inner");
+}
+
+/// Does nothing unless started by
+/// `parent_environment_does_not_reach_child_processes`. It runs alone in its
+/// process, so the new wrapper script cannot be held open by another test.
+#[tokio::test(flavor = "multi_thread")]
+async fn canary_inner() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os(CANARY).is_none() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("canens-env-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let quote = |p: &std::path::Path| p.to_string_lossy().replace('\'', r"'\''");
+    let ffmpeg = support::ffmpeg();
+    let ffmpeg_env = dir.join("ffmpeg.env");
+    let source_env = dir.join("source.env");
+    let wrapper = dir.join("ffmpeg");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nenv > '{}'\nexec '{}' \"$@\"\n",
+            quote(&ffmpeg_env),
+            quote(&ffmpeg)
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cfg = config(support::lax_policy());
+    cfg.program.clone_from(&wrapper);
+
+    // lavfi generates the input here only; production code never uses it.
+    let script = r#"env > "$1"; exec "$0" -hide_banner -loglevel error -nostdin -f lavfi \
+        -i sine=frequency=440:sample_rate=48000:duration=1 -f wav pipe:1"#;
+    let input = StreamInput::Command {
+        program: "sh".into(),
+        args: vec![
+            "-c".into(),
+            script.into(),
+            ffmpeg.to_string_lossy().into_owned(),
+            source_env.to_string_lossy().into_owned(),
+        ],
+    };
+    let run = decode(&cfg, &spec(input), Duration::ZERO).await;
+    let ffmpeg_vars = std::fs::read_to_string(&ffmpeg_env).unwrap();
+    let source_vars = std::fs::read_to_string(&source_env).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(matches!(run.end, DecodeEvent::Ended), "{:?}", run.end);
+    for vars in [&ffmpeg_vars, &source_vars] {
+        assert!(!vars.contains(CANARY), "{vars}");
+        assert!(!vars.contains("leaked-canary"), "{vars}");
+        assert!(vars.lines().any(|l| l.starts_with("PATH=")), "{vars}");
+    }
+    let var = |name: &str| {
+        source_vars
+            .lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix('='))
+            .map_or_else(
+                || panic!("{name} is not set: {source_vars}"),
+                std::path::PathBuf::from,
+            )
+    };
+    let home = var("HOME");
+    assert_eq!(home, std::env::temp_dir());
+    assert!(var("XDG_CACHE_HOME").starts_with(&home));
+}

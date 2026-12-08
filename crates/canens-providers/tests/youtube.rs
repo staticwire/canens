@@ -50,6 +50,12 @@ impl Fake {
             dir.path().join("files").display()
         )
         .unwrap();
+        writeln!(
+            env,
+            "FAKE_YTDLP_ENV='{}'",
+            dir.path().join("environ").display()
+        )
+        .unwrap();
         std::fs::write(dir.path().join("env"), env).unwrap();
         Self { dir }
     }
@@ -98,6 +104,11 @@ impl Fake {
 
     fn files(&self) -> String {
         std::fs::read_to_string(self.dir.path().join("files")).unwrap_or_default()
+    }
+
+    /// `NAME=value` lines of the environment of every run.
+    fn environ(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("environ")).unwrap_or_default()
     }
 
     fn home(&self) -> PathBuf {
@@ -651,4 +662,54 @@ async fn health_is_cached() {
     assert_eq!(first, second);
     let calls = fake.args().lines().filter(|l| *l == "--version").count();
     assert_eq!(calls, 1);
+}
+
+const CANARY: &str = "CANENS_TEST_CANARY";
+
+/// Runs the test `name` of this binary in a child process whose environment
+/// holds the canary, since this process cannot change its own environment
+/// safely, and checks that it ran and passed.
+fn run_with_canary(name: &str) {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--test-threads=1"])
+        .env(CANARY, "leaked-canary")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(stdout.contains("1 passed"), "{stdout}");
+}
+
+#[test]
+fn parent_environment_does_not_reach_yt_dlp() {
+    run_with_canary("canary_inner");
+}
+
+/// Does nothing unless started by `parent_environment_does_not_reach_yt_dlp`.
+#[tokio::test]
+async fn canary_inner() {
+    if std::env::var_os(CANARY).is_none() {
+        return;
+    }
+    let fake = Fake::print("stream-https.json");
+    let p = with_secrets(&fake);
+    p.resolve(&url("https://youtu.be/exampleId01"), &no_limits())
+        .await
+        .unwrap();
+    p.stream(&track("exampleId01")).await.unwrap();
+    let _ = p.health().await;
+    let environ = fake.environ();
+    let runs = fake
+        .arg_lines()
+        .iter()
+        .filter(|l| l.starts_with("HOME="))
+        .count();
+    assert_eq!(runs, 3, "{environ}");
+    assert!(!environ.contains(CANARY), "{environ}");
+    assert!(!environ.contains("leaked-canary"), "{environ}");
+    assert!(environ.lines().any(|l| l.starts_with("PATH=")), "{environ}");
 }

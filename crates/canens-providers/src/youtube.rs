@@ -5,7 +5,8 @@
 //! Every call runs `yt-dlp` with a fresh temporary directory as `HOME` and
 //! cache. Cookies and the PO token are written to files inside that directory
 //! and passed by path, so they never appear in the process arguments or
-//! environment. The directory is removed when the call ends.
+//! environment. The directory is removed when the call ends. The bot's own
+//! environment is not passed on: yt-dlp gets only an allowlist of variables.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -154,7 +155,7 @@ impl Youtube {
         args.push("--".into());
         args.push(url.into());
 
-        let mut cmd = Command::new(&self.opts.program);
+        let mut cmd = child_command(&self.opts.program);
         cmd.args(args)
             .env("HOME", workspace.home())
             .env("XDG_CACHE_HOME", workspace.cache());
@@ -575,9 +576,18 @@ async fn read_capped(reader: Option<impl AsyncRead + Unpin>, cap: u64) -> Vec<u8
     buf
 }
 
+/// A command for `program` with an empty environment except the variables
+/// [`canens_core::child_env`] allows, so the bot's secrets stay out of it.
+fn child_command(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env_clear()
+        .envs(canens_core::child_env(std::env::vars_os()));
+    cmd
+}
+
 /// Runs `<program> --version`; `Err` carries a user-safe reason.
 async fn check_version(program: &Path, name: &str) -> Result<(), String> {
-    let mut cmd = Command::new(program);
+    let mut cmd = child_command(program);
     cmd.arg("--version");
     match execute(cmd, HEALTH_TIMEOUT).await {
         Ok(out) if out.status.success() => Ok(()),
