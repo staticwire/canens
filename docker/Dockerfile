@@ -15,14 +15,16 @@
 
 # References of the upstream tool images (see below); these must precede every
 # FROM. FFMPEG_VERSION and DENO_VERSION hold "<tag>@sha256:<index digest>", so
-# a bump changes one file and the image is pinned by digest.
+# a bump changes one file and the image is pinned by digest. YT_DLP_VERSION
+# holds "<version>@sha256:<index digest>" once yt-dlp-update.yml writes it,
+# after it verified the SLSA provenance of that digest.
 ARG FFMPEG_VERSION
 ARG DENO_VERSION
 ARG YT_DLP_VERSION
 
 # Keep the Rust version in step with rust-toolchain.toml and rust-version in
 # Cargo.toml.
-FROM rust:1.100-trixie AS builder
+FROM rust:1.100-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS builder
 # A later plan adds clang 21 (apt.llvm.org) here for libwebrtc.
 WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
@@ -38,12 +40,12 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # widely used static build (multi-arch). Deno publishes an official bin image.
 # yt-dlp comes from a separate image built by the yt-dlp-docker repository
 # (github.com/staticwire/yt-dlp-docker) from the official standalone binary,
-# verified against the upstream SHA2-256SUMS.
+# verified against the upstream SHA2-256SUMS and their signature.
 FROM mwader/static-ffmpeg:${FFMPEG_VERSION} AS ffmpeg
 FROM denoland/deno:bin-${DENO_VERSION} AS deno
 FROM ghcr.io/staticwire/yt-dlp-docker:${YT_DLP_VERSION} AS yt-dlp
 
-FROM debian:trixie-slim AS runtime
+FROM debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 
 # Layer 1: runtime packages, unprivileged user, directories.
 RUN apt-get update \

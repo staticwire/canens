@@ -14,3 +14,4 @@ cache
 /secrets/
 /canens.toml
 /compose.yaml
+ci-image
