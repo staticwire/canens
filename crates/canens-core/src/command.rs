@@ -155,12 +155,9 @@ fn addressed_text<'a>(body: &'a str, prefix: &str, bot_mention: Option<&str>) ->
         return None;
     }
     let rest = &body[mention.len()..];
-    match rest.chars().next() {
-        None => Some(rest),
-        Some(':' | ',') => Some(&rest[1..]),
-        Some(c) if c.is_whitespace() => Some(rest),
-        Some(_) => None,
-    }
+    // Only `<mention>:` and `<mention>,` address the bot; plain prose that
+    // happens to start with the bot's name must not trigger a command.
+    rest.strip_prefix([':', ','])
 }
 
 fn parse_command(text: &str) -> Result<Command, ParseError> {
@@ -325,6 +322,9 @@ fn parse_seek(arg: &str) -> Result<SeekTo, ParseError> {
     }
 }
 
+/// Largest accepted seek value (24 hours), so later arithmetic cannot overflow.
+const MAX_SEEK_SECS: u64 = 24 * 60 * 60;
+
 /// Parses `N`, `m:ss` or `h:mm:ss`. Only the leading field may exceed 59.
 fn parse_clock(s: &str) -> Result<Duration, ParseError> {
     const ARG: &str = "time";
@@ -342,6 +342,9 @@ fn parse_clock(s: &str) -> Result<Duration, ParseError> {
         .iter()
         .try_fold(0_u64, |acc, f| acc.checked_mul(60)?.checked_add(*f))
         .ok_or_else(|| bad(ARG, "value is too large"))?;
+    if total > MAX_SEEK_SECS {
+        return Err(bad(ARG, "value is too large"));
+    }
     Ok(Duration::from_secs(total))
 }
 
@@ -390,7 +393,10 @@ pub fn required(cmd: &Command, queue: &Queue, _actor: &UserId) -> Result<Need, Q
         }
         Command::Previous => {
             let last = queue.history().last().ok_or(QueueError::NoHistory)?;
-            playback(BTreeSet::from([last.requested_by.clone()]))
+            // Going back also displaces the current track, if any.
+            let mut owners = BTreeSet::from([last.requested_by.clone()]);
+            owners.extend(queue.current().map(|e| e.requested_by.clone()));
+            playback(owners)
         }
         Command::Volume(Some(_)) => Need::Perm(Permission::PlaybackVolume),
         Command::Repeat(_) | Command::Stop => Need::Perm(Permission::PlaybackControl),
@@ -472,9 +478,11 @@ mod tests {
             Some(Ok(Command::Play("url".into())))
         );
         assert_eq!(parse("canens, np", "!", m), Some(Ok(Command::NowPlaying)));
-        assert_eq!(parse("canens np", "!", m), Some(Ok(Command::NowPlaying)));
+        assert_eq!(parse("CANENS:np", "!", m), Some(Ok(Command::NowPlaying)));
         assert_eq!(parse("canens:", "!", m), Some(Err(ParseError::Empty)));
-        assert_eq!(parse("canens", "!", m), Some(Err(ParseError::Empty)));
+        assert_eq!(parse("canens np", "!", m), None);
+        assert_eq!(parse("canens", "!", m), None);
+        assert_eq!(parse("canens is great", "!", m), None);
         assert_eq!(parse("canensfoo np", "!", m), None);
         assert_eq!(parse("canens: play url", "!", None), None);
     }
@@ -561,6 +569,13 @@ mod tests {
         assert!(matches!(p("!seek 1::2"), Err(ParseError::BadArg { .. })));
         assert!(matches!(p("!seek 1:2:3:4"), Err(ParseError::BadArg { .. })));
         assert!(matches!(p("!seek +"), Err(ParseError::BadArg { .. })));
+        assert_eq!(
+            p("!seek 24:00:00"),
+            Ok(Command::Seek(SeekTo::Absolute(secs(86400))))
+        );
+        for s in ["!seek 24:00:01", "!seek +86401", "!seek -999999999999"] {
+            assert!(matches!(p(s), Err(ParseError::BadArg { .. })), "{s}");
+        }
         assert!(matches!(p("!seek"), Err(ParseError::MissingArg(_))));
     }
 
@@ -790,14 +805,21 @@ mod tests {
 
     #[test]
     fn previous_checks_owner_of_last_history_entry() {
-        let mut q = mixed_queue();
-        q.advance(); // A1 -> history, A2 current
-        q.advance(); // A2 -> history, B1 current
+        let mut q = mixed_queue(); // current A1, no history
+        q.advance(); // history [A1], current A2
+        // Last history entry and current track are both a's.
         assert_eq!(verdict("!previous", &q, &actor("a", 0)), Ok(()));
         assert!(verdict("!previous", &q, &actor("b", 0)).is_err());
-        q.advance(); // B1 -> history
+        q.advance(); // history [A1, A2], current B1
+        // Last history entry is a's, but B's current track would be displaced.
         assert!(verdict("!previous", &q, &actor("a", 0)).is_err());
-        assert_eq!(verdict("!previous", &q, &actor("b", 0)), Ok(()));
+        assert!(verdict("!previous", &q, &actor("b", 0)).is_err());
+        q.advance(); // history [.., B1], current A3
+        assert!(verdict("!previous", &q, &actor("a", 0)).is_err());
+        assert!(verdict("!previous", &q, &actor("b", 0)).is_err());
+        q.advance(); // history [.., A3], no current track
+        assert_eq!(verdict("!previous", &q, &actor("a", 0)), Ok(()));
+        assert!(verdict("!previous", &q, &actor("b", 0)).is_err());
     }
 
     #[test]
