@@ -67,6 +67,73 @@ jobs:
           echo "CANENS_TEST_FFMPEG=$RUNNER_TEMP/ffmpeg" >>"$GITHUB_ENV"
       - run: cargo test --workspace --locked
 
+  # A listener in a real encrypted MatrixRTC call hears the bot. The stand is the docker-compose backend
+  # of matrix-rust-rtc at the commit of the v0.6.1 tag that Cargo.toml pins; only the services of its
+  # first homeserver are started (wait-ready.sh also probes the second one, so it is not used).
+  e2e:
+    name: e2e
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      STAND: matrix-rust-rtc/demo/backend/docker-compose.yml
+      CANENS_E2E_HOMESERVER: http://localhost:8008
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: element-hq/matrix-rust-rtc
+          ref: b14ae2b8b63a4135306838bf9c8ee7da0bd642e3 # v0.6.1
+          path: matrix-rust-rtc
+          persist-credentials: false
+      # Up before the build, so the image pulls and the first boot of Synapse overlap it
+      - name: Start the stand
+        run: docker compose -f "$STAND" up -d --wait synapse auth-service livekit sfu-net
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/install-clang
+      # The decoder runs the ffmpeg of the pinned yt-dlp-docker image that production uses, not apt's
+      - name: Copy ffmpeg from the pinned image
+        run: |
+          ref=$(tr -d '[:space:]' <docker/yt-dlp.version)
+          id=$(docker create "ghcr.io/staticwire/yt-dlp-docker:$ref")
+          docker cp "$id:/usr/local/bin/ffmpeg" "$RUNNER_TEMP/ffmpeg"
+          docker rm "$id"
+          echo "CANENS_TEST_FFMPEG=$RUNNER_TEMP/ffmpeg" >>"$GITHUB_ENV"
+      - name: Build the test
+        run: cargo test -p canens --test e2e --locked --no-run
+      - name: Wait for the stand
+        run: |
+          curl -fsS --retry 30 --retry-delay 2 --retry-connrefused -o /dev/null http://localhost:8008/health
+          curl -fsS --retry 30 --retry-delay 2 --retry-connrefused -o /dev/null http://localhost:6080/healthz
+          curl -fsS --retry 30 --retry-delay 2 --retry-connrefused -o /dev/null http://localhost:7880/
+          # Synapse answers 401 once it proxies the MSC4195 routes to lk-jwt-service
+          for _ in $(seq 1 30); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+              http://localhost:8008/_matrix/client/unstable/io.element.msc4195/rtc/livekit/delegate_delayed_leave || true)
+            [ "$code" = 401 ] && exit 0
+            sleep 2
+          done
+          echo "::error::Synapse does not serve the MSC4195 routes (last status $code)"
+          exit 1
+      - name: Run the test
+        run: cargo test -p canens --test e2e --locked -- --ignored --nocapture
+      - name: Collect the logs of the stand
+        if: failure()
+        run: docker compose -f "$STAND" logs --no-color >"$RUNNER_TEMP/stand-logs.txt"
+      - name: Upload the logs of the stand
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-stand-logs
+          path: ${{ runner.temp }}/stand-logs.txt
+          if-no-files-found: ignore
+      - name: Stop the stand
+        if: always()
+        run: docker compose -f "$STAND" down -v
+
   deny:
     name: deny
     runs-on: ubuntu-24.04

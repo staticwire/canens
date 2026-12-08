@@ -44,6 +44,11 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "proc
 assert_cmd = "2"
 canens-voice = { path = "../canens-voice", version = "0.0.0", features = ["fake"] }
 futures-util = { version = "0.3", default-features = false }
+matrix-rtc-call-sdk.workspace = true
+matrix-rtc-core.workspace = true
+matrix-rtc-transport.workspace = true
+matrix-sdk.workspace = true
+matrix-sdk-ui.workspace = true
 predicates = "3"
 tempfile = "3.27.0"
 tokio = { version = "1", features = ["test-util"] }
