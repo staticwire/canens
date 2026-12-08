@@ -1,0 +1,63 @@
+name: Release
+
+# release-please keeps a release pull request open with the version and the changelog collected
+# from the Conventional Commits on main. Merging it tags vX.Y.Z and creates the GitHub release.
+on:
+  push:
+    branches: [main]
+
+# One run at a time, so two runs never edit the release pull request at once
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  release-please:
+    name: release-please
+    if: github.repository_owner == 'staticwire'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # commits to the release branch, pushes the tag and creates the release
+      pull-requests: write # opens and updates the release pull request
+      issues: write # labels the release pull request
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+      pr: ${{ steps.release.outputs.pr }}
+    steps:
+      - id: release
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  # Events caused by GITHUB_TOKEN start no workflows, so the pushes of release-please start neither
+  # CI on the release branch nor image.yml on the new tag. This job dispatches them.
+  dispatch:
+    name: dispatch
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true' || needs.release-please.outputs.pr != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write # dispatches ci.yml and image.yml
+    steps:
+      - name: Run CI on the release branch
+        if: needs.release-please.outputs.pr != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BRANCH: ${{ fromJSON(needs.release-please.outputs.pr).headBranchName }}
+        # This run is not attached to the pull request as a check; it is under the Actions tab
+        # (workflow CI, branch of the release pull request).
+        run: gh api "repos/$REPO/actions/workflows/ci.yml/dispatches" -f ref="$BRANCH"
+      - name: Publish the image of the tag
+        if: needs.release-please.outputs.release_created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.release-please.outputs.tag_name }}
+        run: gh api "repos/$REPO/actions/workflows/image.yml/dispatches" -f ref="$TAG"

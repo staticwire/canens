@@ -53,9 +53,6 @@ The Rust version is pinned in three places that must be bumped together:
 
 ## Releasing
 
-1. Bump `version` in every `crates/*/Cargo.toml` (and the matching `version`
-   of the internal path dependencies), run `cargo check --workspace` to update
-   `Cargo.lock`, and commit.
-2. Move the `Unreleased` entries in `CHANGELOG.md` under the new version.
-3. Tag the commit as `vX.Y.Z` and push the tag; the image workflow publishes
-   the release image and moves `latest`.
+Releases are made by [release-please](https://github.com/googleapis/release-please) in `release.yml`. On every push to `main` it updates one release pull request: the next version follows from the Conventional Commits since the last release (`fix` bumps the patch version, `feat` the minor one, and while the version is below 1.0.0 a breaking change bumps the minor one too), and `CHANGELOG.md` gets their subjects. The pull request sets the version in the workspace `Cargo.toml` and in `Cargo.lock`; every crate takes it through `version.workspace = true`, and the internal dependencies are listed between the `x-release-please` markers of `[workspace.dependencies]`.
+
+Squash-merging the release pull request tags the commit as `vX.Y.Z` and creates the GitHub release. `release.yml` then starts `image.yml` on the tag, which publishes the release image and moves `latest`, and it starts `ci.yml` on every update of the release branch. Neither `CHANGELOG.md` nor the version is edited by hand.

@@ -1,6 +1,6 @@
 [package]
 name = "canens"
-version = "0.0.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -12,13 +12,13 @@ workspace = true
 [dependencies]
 anyhow = "1"
 async-trait.workspace = true
-canens-audio = { path = "../canens-audio", version = "0.0.0" }
-canens-matrix = { path = "../canens-matrix", version = "0.0.0" }
-canens-net = { path = "../canens-net", version = "0.0.0" }
-canens-providers = { path = "../canens-providers", version = "0.0.0" }
-canens-api = { path = "../canens-api", version = "0.0.0" }
-canens-store = { path = "../canens-store", version = "0.0.0" }
-canens-voice = { path = "../canens-voice", version = "0.0.0" }
+canens-audio.workspace = true
+canens-matrix.workspace = true
+canens-net.workspace = true
+canens-providers.workspace = true
+canens-api.workspace = true
+canens-store.workspace = true
+canens-voice.workspace = true
 prometheus-client = "0.26"
 clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
@@ -28,7 +28,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 figment = { version = "0.10.19", features = ["toml", "env"] }
-canens-core = { path = "../canens-core", version = "0.0.0" }
+canens-core.workspace = true
 humantime-serde.workspace = true
 serde_json.workspace = true
 rand = "0.10.4"
@@ -42,7 +42,7 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "proc
 
 [dev-dependencies]
 assert_cmd = "2"
-canens-voice = { path = "../canens-voice", version = "0.0.0", features = ["fake"] }
+canens-voice = { workspace = true, features = ["fake"] }
 futures-util = { version = "0.3", default-features = false }
 matrix-rtc-call-sdk.workspace = true
 matrix-rtc-core.workspace = true
