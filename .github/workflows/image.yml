@@ -27,3 +27,5 @@ jobs:
       id-token: write # build-image.yml signs with Sigstore certificates
       attestations: write # build-image.yml stores the attestations on GitHub
       artifact-metadata: write # build-image.yml records where the image is stored
+    secrets:
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}

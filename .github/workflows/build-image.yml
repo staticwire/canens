@@ -6,6 +6,11 @@ name: Build image
 # the build from the calling workflow is what gives SLSA Build Level 3 with GitHub attestations.
 on:
   workflow_call:
+    secrets:
+      # A secret of the environment release. The job that sets that environment gets its value,
+      # but only when the caller passes the secret by name.
+      DOCKERHUB_TOKEN:
+        required: false
 
 permissions: {}
 
@@ -111,6 +116,9 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # The Docker Hub token is a secret of this environment
+    environment:
+      name: release
     permissions:
       contents: read
       packages: write # pushes the index, its attestations and its signature
@@ -209,7 +217,7 @@ jobs:
           DIGEST: ${{ steps.index.outputs.digest }}
         run: cosign sign --yes "$IMAGE@$DIGEST"
 
-      # Checks what consumers check, as the README describes it
+      # Checks what consumers check, as SECURITY.md describes it
       - name: Verify the signature and the attestations
         env:
           DIGEST: ${{ steps.index.outputs.digest }}
@@ -227,3 +235,33 @@ jobs:
             --signer-workflow "$REPO/.github/workflows/build-image.yml" \
             --source-ref "$REF" --deny-self-hosted-runners \
             --predicate-type https://spdx.dev/Document/v2.3
+
+      # The verified index goes to Docker Hub under the same tags and the same digest. The
+      # attestations and signatures stay with the GHCR image, where verifiers look for them.
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: vars.DOCKERHUB_REPOSITORY != ''
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Copy the image to Docker Hub
+        if: vars.DOCKERHUB_REPOSITORY != ''
+        env:
+          DIGEST: ${{ steps.index.outputs.digest }}
+          META_JSON: ${{ steps.meta.outputs.json }}
+          HUB_IMAGE: docker.io/${{ vars.DOCKERHUB_REPOSITORY }}
+        run: |
+          mapfile -t tag_args < <(jq -r --arg ghcr "$IMAGE:" --arg hub "$HUB_IMAGE:" \
+            '.tags[] | select(startswith($ghcr)) | "-t", ($hub + ltrimstr($ghcr))' <<<"$META_JSON")
+          if ((${#tag_args[@]} == 0)); then
+            echo "::error::No tags to copy to $HUB_IMAGE"
+            exit 1
+          fi
+          docker buildx imagetools create "${tag_args[@]}" "$IMAGE@$DIGEST"
+          for ((i = 1; i < ${#tag_args[@]}; i += 2)); do
+            got=$(docker buildx imagetools inspect "${tag_args[i]}" --format '{{json .Manifest.Digest}}' | tr -d '"')
+            if [[ "$got" != "$DIGEST" ]]; then
+              echo "::error::${tag_args[i]} points to $got, expected $DIGEST"
+              exit 1
+            fi
+          done
