@@ -1103,4 +1103,85 @@ mod tests {
             assert_eq!(perm(&c), Need::None, "{c:?}");
         }
     }
+
+    #[test]
+    fn help_access_matches_required() {
+        let mut q = Queue::new();
+        for (who, loc) in [("a", "A1"), ("a", "A2"), ("b", "B1"), ("a", "A3")] {
+            push(&mut q, who, loc);
+        }
+        q.advance();
+        q.advance();
+        let samples: &[(&str, &[&str])] = &[
+            ("play", &["x"]),
+            ("playnext", &["x"]),
+            ("playnow", &["x"]),
+            ("pause", &[""]),
+            ("resume", &[""]),
+            ("skip", &["", "2"]),
+            ("previous", &[""]),
+            ("seek", &["5"]),
+            ("stop", &[""]),
+            ("join", &[""]),
+            ("leave", &[""]),
+            ("volume", &["", "50"]),
+            ("nowplaying", &[""]),
+            ("queue", &[""]),
+            ("remove", &["1", "1-2", "@b:example.org", "dupes"]),
+            ("move", &["1 2"]),
+            ("swap", &["1 2"]),
+            ("shuffle", &[""]),
+            ("reverse", &[""]),
+            ("clear", &[""]),
+            ("repeat", &["off"]),
+            ("history", &[""]),
+            ("save", &["x"]),
+            ("load", &["x"]),
+            ("playlists", &[""]),
+            ("delplaylist", &["x"]),
+            ("settings", &["", "k v"]),
+            ("perm", &[""]),
+            ("help", &[""]),
+        ];
+        let covered: Vec<&str> = samples.iter().map(|(n, _)| *n).collect();
+        for c in COMMANDS {
+            assert!(covered.contains(&c.name), "{} has no sample", c.name);
+        }
+        for (name, args) in samples {
+            let info = COMMANDS.iter().find(|c| c.name == *name).unwrap();
+            // `all` of an own-or-all need may be left implicit in the text.
+            let mut needed = BTreeSet::new();
+            let mut optional = BTreeSet::new();
+            let mut anyone = false;
+            for arg in *args {
+                let cmd = p(format!("!{name} {arg}").trim()).unwrap();
+                match required(&cmd, &q, &uid("a")).unwrap() {
+                    Need::None => anyone = true,
+                    Need::Perm(x) => {
+                        needed.insert(x.as_str());
+                    }
+                    Need::OwnOrAll { own, all, .. } => {
+                        needed.insert(own.as_str());
+                        optional.insert(all.as_str());
+                    }
+                }
+            }
+            let words: Vec<&str> = info
+                .access
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_'))
+                .collect();
+            let listed: BTreeSet<&str> = Permission::ALL
+                .iter()
+                .map(|x| x.as_str())
+                .filter(|x| words.contains(x))
+                .collect();
+            let allowed: BTreeSet<&str> = needed.union(&optional).copied().collect();
+            assert!(
+                needed.is_subset(&listed) && listed.is_subset(&allowed),
+                "access of {name}: {}",
+                info.access
+            );
+            assert_eq!(words.contains(&"anyone"), anyone, "access of {name}");
+        }
+    }
 }

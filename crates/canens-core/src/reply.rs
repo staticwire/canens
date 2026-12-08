@@ -21,7 +21,14 @@ const UNKNOWN_TRACK: &str = "Unknown track";
 /// Characters that are invisible or reorder text; treated like controls.
 fn is_unsafe_char(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+        )
 }
 
 /// Makes an untrusted string safe for a single line of chat.
@@ -49,6 +56,34 @@ pub fn sanitize_title(s: &str) -> String {
     if let Some((cut, _)) = out.char_indices().nth(MAX_TITLE_CHARS) {
         out.truncate(cut);
         out.push('…');
+    }
+    out
+}
+
+/// Longest message text shown, in characters, before the ellipsis.
+pub const MAX_TEXT_CHARS: usize = 500;
+
+/// Makes untrusted multi-line text safe for a chat message.
+///
+/// Unsafe characters are dropped, line breaks are kept (`\r\n` becomes
+/// `\n`), and the text is cut to [`MAX_TEXT_CHARS`] characters plus `…`.
+#[must_use]
+pub fn sanitize_text(s: &str) -> String {
+    let mut out = String::new();
+    let mut count = 0;
+    for line in s.lines() {
+        if count > 0 {
+            out.push('\n');
+            count += 1;
+        }
+        for c in line.chars().filter(|c| !is_unsafe_char(*c)) {
+            if count >= MAX_TEXT_CHARS {
+                out.push('…');
+                return out;
+            }
+            out.push(c);
+            count += 1;
+        }
     }
     out
 }
@@ -99,11 +134,27 @@ impl TrackView {
     }
 }
 
-/// Accepts only `http://` and `https://` URLs without whitespace or controls.
+/// Longest link shown, in bytes.
+const MAX_LINK_BYTES: usize = 2000;
+
+/// Accepts only `http://` and `https://` URLs with a host, no whitespace or
+/// controls, and at most [`MAX_LINK_BYTES`] bytes.
 fn is_web_url(u: &str) -> bool {
+    if u.len() > MAX_LINK_BYTES || u.chars().any(|c| c.is_whitespace() || is_unsafe_char(c)) {
+        return false;
+    }
     let lower = u.to_ascii_lowercase();
-    (lower.starts_with("http://") || lower.starts_with("https://"))
-        && !u.chars().any(|c| c.is_whitespace() || is_unsafe_char(c))
+    let Some(rest) = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    !rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .is_empty()
 }
 
 /// One page of the queue listing.
@@ -277,8 +328,31 @@ mod tests {
             TrackView::from_entry(&e2).link.as_deref(),
             Some("https://example.org/v?x=1")
         );
-        e2.track.original_url = Some("javascript:alert(1)".into());
+        for bad in [
+            "javascript:alert(1)",
+            "https://",
+            "http:///path",
+            "https://?q=1",
+            "https://a\u{202e}b.example",
+        ] {
+            e2.track.original_url = Some(bad.into());
+            assert_eq!(TrackView::from_entry(&e2).link, None, "{bad}");
+        }
+        e2.track.original_url = Some(format!("https://example.org/{}", "a".repeat(2000)));
         assert_eq!(TrackView::from_entry(&e2).link, None);
+        e2.track.original_url = Some(format!("https://example.org/{}", "a".repeat(1900)));
+        assert!(TrackView::from_entry(&e2).link.is_some());
+    }
+
+    #[test]
+    fn sanitize_text_cases() {
+        assert_eq!(sanitize_text("a\u{202e}b\u{feff}c\u{61c}d"), "abcd");
+        assert_eq!(sanitize_text("a\r\nb\nc\u{7}"), "a\nb\nc");
+        let cut = sanitize_text(&"x".repeat(5000));
+        assert_eq!(cut.chars().count(), MAX_TEXT_CHARS + 1);
+        assert!(cut.ends_with('…'));
+        assert_eq!(sanitize_text(&"y".repeat(500)), "y".repeat(500));
+        assert_eq!(sanitize_title("a\u{feff}b\u{61c}c"), "a b c");
     }
 
     #[test]

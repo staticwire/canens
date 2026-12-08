@@ -31,7 +31,8 @@ pub use player::{
 };
 pub use queue::{AddOutcome, DropReason, Queue, QueueError, Repeat};
 pub use reply::{
-    MAX_TITLE_CHARS, QUEUE_PAGE_SIZE, QueuePage, Reply, TrackView, queue_page, sanitize_title,
+    MAX_TEXT_CHARS, MAX_TITLE_CHARS, QUEUE_PAGE_SIZE, QueuePage, Reply, TrackView, queue_page,
+    sanitize_text, sanitize_title,
 };
 pub use stream::{Header, StreamInput, StreamSpec};
 pub use track::{EntryId, QueueEntry, Source, TrackRef};

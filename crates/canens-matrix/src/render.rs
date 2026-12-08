@@ -6,7 +6,8 @@ use std::fmt::Write as _;
 use std::time::Duration;
 
 use canens_core::{
-    DropReason, Effect, QueuePage, Repeat, Reply, RoomRules, Subject, TrackView, sanitize_title,
+    DropReason, Effect, QueuePage, Repeat, Reply, RoomRules, Subject, TrackView, sanitize_text,
+    sanitize_title,
 };
 
 /// A rendered reply, ready to be sent.
@@ -22,7 +23,7 @@ pub struct Rendered {
 
 /// Escapes text for an HTML body.
 #[must_use]
-pub fn escape_html(s: &str) -> String {
+pub(crate) fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
@@ -39,7 +40,7 @@ pub fn escape_html(s: &str) -> String {
 
 /// Formats a duration as `m:ss`, or `h:mm:ss` from one hour on.
 #[must_use]
-pub fn fmt_duration(d: Duration) -> String {
+pub(crate) fn fmt_duration(d: Duration) -> String {
     let s = d.as_secs();
     let (h, m, s) = (s / 3600, s / 60 % 60, s % 60);
     if h > 0 {
@@ -86,11 +87,14 @@ pub fn render(reply: &Reply) -> Rendered {
             reaction: Some("✅"),
             ..Rendered::default()
         },
-        Reply::Failed(msg) => Rendered {
-            plain: Some(msg.clone()),
-            html: Some(escape_html(msg).replace('\n', "<br>")),
-            reaction: Some("❌"),
-        },
+        Reply::Failed(msg) => {
+            let msg = sanitize_text(msg);
+            Rendered {
+                html: Some(escape_html(&msg).replace('\n', "<br>")),
+                plain: Some(msg),
+                reaction: Some("❌"),
+            }
+        }
         Reply::Added {
             playlist,
             first,
@@ -125,9 +129,12 @@ pub fn render(reply: &Reply) -> Rendered {
             r
         }
         Reply::Notice(text) => {
-            let mut r = simple(text);
-            r.html = Some(escape_html(text).replace('\n', "<br>"));
-            r
+            let text = sanitize_text(text);
+            Rendered {
+                html: Some(escape_html(&text).replace('\n', "<br>")),
+                plain: Some(text),
+                reaction: None,
+            }
         }
     }
 }
@@ -243,7 +250,8 @@ fn render_now_playing(t: &TrackView, at: Duration, paused: bool, icy: Option<&st
         t.source, t.requested_by
     ));
     d.text(&format!("Progress: {}", progress(t, at)));
-    if let Some(icy) = icy {
+    // A blank title sanitizes to the placeholder; show no line then.
+    if let Some(icy) = icy.filter(|i| !sanitize_text(i).trim().is_empty()) {
         d.text(&format!("Stream title: {}", sanitize_title(icy)));
     }
     d.finish()

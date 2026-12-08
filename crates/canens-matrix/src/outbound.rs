@@ -70,16 +70,22 @@ impl Outbox {
     ) -> Result<(), MatrixError> {
         let room = self.room(room)?;
         let event_id = EventId::parse(to_event).map_err(sdk_err)?;
-        if let Some(emoji) = r.reaction {
-            let annotation = Annotation::new(event_id.clone(), emoji.to_owned());
-            room.send(ReactionEventContent::new(annotation))
-                .await
-                .map_err(sdk_err)?;
-        }
-        if let Some(content) = notice_content(r, Some(event_id)) {
-            room.send(content).await.map_err(sdk_err)?;
-        }
-        Ok(())
+        // Attempt both; a failed reaction must not suppress the text.
+        let text = match notice_content(r, Some(event_id.clone())) {
+            Some(content) => room.send(content).await.map(drop).map_err(sdk_err),
+            None => Ok(()),
+        };
+        let reaction = match r.reaction {
+            Some(emoji) => {
+                let annotation = Annotation::new(event_id, emoji.to_owned());
+                room.send(ReactionEventContent::new(annotation))
+                    .await
+                    .map(drop)
+                    .map_err(sdk_err)
+            }
+            None => Ok(()),
+        };
+        text.and(reaction)
     }
 
     /// Sends a notice that does not answer a particular event.

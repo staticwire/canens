@@ -72,3 +72,31 @@ fn render_live_and_long_durations() {
     });
     assert!(long.plain.unwrap().contains("1:00:00 / 3:00:05"));
 }
+
+#[test]
+fn render_sanitizes_failed_and_notice_text() {
+    let long = "x".repeat(5000);
+    for reply in [
+        Reply::Failed(format!("bad \u{202e}word <b>\n{long}")),
+        Reply::Notice(format!("bad \u{202e}word <b>\n{long}")),
+    ] {
+        let r = render(&reply);
+        let plain = r.plain.unwrap();
+        let html = r.html.unwrap();
+        assert!(!plain.contains('\u{202e}') && !html.contains('\u{202e}'));
+        assert!(plain.starts_with("bad word <b>\n"));
+        assert!(plain.ends_with('…') && plain.chars().count() <= 501);
+        assert!(html.contains("&lt;b&gt;<br>"));
+    }
+}
+
+#[test]
+fn render_skips_blank_icy_title() {
+    let r = render(&Reply::NowPlaying {
+        track: view("t"),
+        at: Duration::from_secs(1),
+        paused: false,
+        icy: Some(" \u{202e}\n ".into()),
+    });
+    assert!(!r.plain.unwrap().contains("Stream title"));
+}

@@ -25,7 +25,7 @@ pub use inbound::{
 pub use invites::{InvitePolicy, spawn_invite_handler};
 pub use outbound::{Outbox, notice_content};
 pub use recovery::{RecoveryOutcome, ensure_recovery};
-pub use render::{Rendered, escape_html, fmt_duration, render};
+pub use render::{Rendered, render};
 pub use session::{load_session, save_session, write_secret_file};
 
 // Linked for the later Matrix tasks; they only reach the build graph here.
