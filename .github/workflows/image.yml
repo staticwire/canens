@@ -16,6 +16,7 @@ env:
 # The checkout step is inlined in every job (see ci.yml for the reason).
 jobs:
   build:
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     strategy:
       fail-fast: false
       matrix:
@@ -83,6 +84,7 @@ jobs:
           retention-days: 1
 
   merge:
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-24.04
     steps:
@@ -118,7 +120,8 @@ jobs:
           META_JSON: ${{ steps.meta.outputs.json }}
         run: |
           mapfile -t tag_args < <(jq -r '.tags[] | "-t", .' <<< "${META_JSON}")
-          docker buildx imagetools create "${tag_args[@]}" $(printf "${IMAGE}@sha256:%s " *)
+          mapfile -t sources < <(printf '%s@sha256:%s\n' "${IMAGE}" *)
+          docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"
       - name: Inspect
         env:
           VERSION: ${{ steps.meta.outputs.version }}

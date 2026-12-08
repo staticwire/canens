@@ -8,6 +8,7 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  actions: write
 
 # The checkout step is inlined (see ci.yml for the reason).
 jobs:
@@ -57,9 +58,21 @@ jobs:
           echo "${latest}" > docker/yt-dlp.version
           git add docker/yt-dlp.version
           git commit -m "Bump yt-dlp to ${latest}"
+          # Pull requests created with GITHUB_TOKEN do not trigger CI, so the
+          # bump is validated here before anything is pushed.
+          docker build -f docker/Dockerfile \
+            --build-arg DENO_VERSION="$(tr -d '[:space:]' < docker/deno.version)" \
+            --build-arg YT_DLP_VERSION="${latest}" \
+            -t canens:bump .
+          docker run --rm --read-only --tmpfs /tmp:exec --entrypoint sh canens:bump -c \
+            'canens --version && ffmpeg -version | head -1 && deno --version | head -1 && yt-dlp --version && deno eval "console.log(1)"'
           git push "${SERVER/https:\/\//https://x-access-token:${GH_TOKEN}@}/${REPO}" "${branch}"
           gh api "repos/${REPO}/pulls" \
             -f title="Bump yt-dlp to ${latest}" \
             -f head="${branch}" \
             -f base="${BASE}" \
             -f body="Updates the pinned yt-dlp release from ${current} to ${latest}. Only the top image layer changes."
+          # Run CI on the branch explicitly. This dispatched run is not
+          # attached to the pull request as a check; look for it under the
+          # Actions tab (workflow CI, branch ${branch}).
+          gh api "repos/${REPO}/actions/workflows/ci.yml/dispatches" -f ref="${branch}"

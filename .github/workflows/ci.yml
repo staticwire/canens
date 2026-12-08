@@ -3,6 +3,9 @@ name: CI
 on:
   push:
   pull_request:
+  # Also dispatched on bump branches by yt-dlp-update.yml (events caused by
+  # GITHUB_TOKEN do not start workflows on their own).
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -121,7 +124,7 @@ jobs:
           --build-arg DENO_VERSION="$(cat docker/deno.version)"
           --build-arg YT_DLP_VERSION="$(cat docker/yt-dlp.version)"
           -t canens:ci .
-      - name: Check bundled tools
+      - name: Check bundled tools (read-only root, tmpfs /tmp with exec)
         run: >
-          docker run --rm --entrypoint sh canens:ci -c
-          'canens --version && ffmpeg -version | head -1 && deno --version | head -1 && yt-dlp --version && id -u'
+          docker run --rm --read-only --tmpfs /tmp:exec --entrypoint sh canens:ci -c
+          'canens --version && ffmpeg -version | head -1 && deno --version | head -1 && yt-dlp --version && deno eval "console.log(1)" && id -u'

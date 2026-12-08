@@ -81,6 +81,10 @@ COPY --from=deno /out/deno /usr/local/bin/deno
 # Layer 4 (last): yt-dlp.
 COPY --from=yt-dlp /out/yt-dlp /usr/local/bin/yt-dlp
 
+# The root filesystem is read-only at runtime: send yt-dlp and Deno caches to
+# /tmp (mount it as tmpfs with exec, yt-dlp unpacks itself there).
+ENV XDG_CACHE_HOME=/tmp/cache DENO_DIR=/tmp/cache/deno
+
 USER 10001:10001
 WORKDIR /data
 EXPOSE 8080

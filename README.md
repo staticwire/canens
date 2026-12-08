@@ -23,7 +23,7 @@ publishes the image. Put the bot's Matrix password in `./secrets/matrix_password
 ```sh
 mkdir -p data
 docker run -d --name canens --restart unless-stopped \
-  --read-only --tmpfs /tmp \
+  --read-only --tmpfs /tmp:exec \
   -p 127.0.0.1:8080:8080 \
   -v "$PWD/data:/data" \
   -v "$PWD/secrets/matrix_password:/run/secrets/matrix_password:ro" \
@@ -39,6 +39,11 @@ Optionally mount a config file at `/config/canens.toml` (see
 `CANENS_<SECTION>__<KEY>` environment variable, and secrets can be passed with the
 `*_FILE` variant. The image runs as uid 10001; `/data` holds the state and must be
 writable by that user. The `edge` tag follows the main branch.
+
+The root filesystem can stay read-only, but `/tmp` must be a tmpfs mounted with
+`exec` (yt-dlp unpacks itself there and Deno keeps its cache there; the image sets
+`XDG_CACHE_HOME=/tmp/cache` and `DENO_DIR=/tmp/cache/deno`). Mounting a volume at
+`/cache` is optional; later versions may use it.
 
 ## Building
 

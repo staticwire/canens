@@ -6,8 +6,9 @@ services:
     image: ghcr.io/OWNER/canens:latest
     restart: unless-stopped
     read_only: true
+    # exec is required: yt-dlp unpacks itself into /tmp and runs from there.
     tmpfs:
-      - /tmp
+      - /tmp:exec
     ports:
       # Published on the loopback interface only; put a reverse proxy in front
       # if the API must be reachable from elsewhere.
@@ -15,7 +16,7 @@ services:
     volumes:
       - ./data:/data
       - ./canens.toml:/config/canens.toml:ro
-      # Optional download/metadata cache.
+      # Optional, not needed today: yt-dlp and Deno caches live under /tmp.
       # - ./cache:/cache
     environment:
       CANENS_MATRIX__HOMESERVER: https://matrix.example.org
