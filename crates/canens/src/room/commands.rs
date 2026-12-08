@@ -5,9 +5,10 @@
 use std::time::Duration;
 
 use canens_core::{
-    Actor, Command, PERMS_EVENT_TYPE, PermOp, PlayerError, PlayerInput, PlayerState,
-    QUEUE_PAGE_SIZE, RemoveSpec, Repeat, Reply, RoomRules, SettingError, TrackRef, TrackView,
-    UserId, check, help, parse_perm_args, queue_page, required, sanitize_title, validate_setting,
+    Actor, Command, Need, PERMS_EVENT_TYPE, PermOp, Permission, PlayerError, PlayerInput,
+    PlayerState, QUEUE_PAGE_SIZE, RemoveSpec, Repeat, Reply, RoomRules, SettingError, TrackRef,
+    TrackView, UserId, check, help, parse_perm_args, queue_page, required, sanitize_title,
+    validate_setting,
 };
 use canens_providers::ResolveLimits;
 use canens_store::StoreError;
@@ -101,17 +102,17 @@ impl RoomActor {
         let reply = match command {
             Command::Play(input) => {
                 return self
-                    .enqueue(event_id, actor, Placement::Back, Request::Link(input))
+                    .play(event_id, actor, rules, Placement::Back, input)
                     .await;
             }
             Command::PlayNext(input) => {
                 return self
-                    .enqueue(event_id, actor, Placement::Next, Request::Link(input))
+                    .play(event_id, actor, rules, Placement::Next, input)
                     .await;
             }
             Command::PlayNow(input) => {
                 return self
-                    .enqueue(event_id, actor, Placement::Now, Request::Link(input))
+                    .play(event_id, actor, rules, Placement::Now, input)
                     .await;
             }
             Command::Load(name) => {
@@ -120,7 +121,7 @@ impl RoomActor {
                     name,
                 };
                 return self
-                    .enqueue(event_id, actor, Placement::Back, request)
+                    .enqueue(event_id, actor, rules, Placement::Back, request)
                     .await;
             }
             Command::Pause => done_or(self.feed(PlayerInput::Pause).await),
@@ -128,7 +129,7 @@ impl RoomActor {
                 // After leaving on its own the bot comes back to resume.
                 if !self.in_call()
                     && self.paused()
-                    && let Err(e) = self.ensure_call().await
+                    && let Err(e) = self.join_for(actor, rules).await
                 {
                     return Some(Reply::Failed(e));
                 }
@@ -253,12 +254,36 @@ impl RoomActor {
         }
     }
 
+    /// Queues one link.
+    async fn play(
+        &mut self,
+        event_id: &str,
+        actor: &Actor,
+        rules: &RoomRules,
+        placement: Placement,
+        input: String,
+    ) -> Option<Reply> {
+        self.enqueue(event_id, actor, rules, placement, Request::Link(input))
+            .await
+    }
+
+    /// Joins the call for a command that needs one. The bot is in the call
+    /// already or the actor may make it join.
+    async fn join_for(&mut self, actor: &Actor, rules: &RoomRules) -> Result<bool, String> {
+        if !self.in_call() {
+            check(actor, &Need::Perm(Permission::SessionJoin), rules)
+                .map_err(|denied| denied.to_string())?;
+        }
+        self.ensure_call().await
+    }
+
     /// Hands a link or playlist to the resolver; the reply follows when it
     /// is resolved.
     async fn enqueue(
         &mut self,
         event_id: &str,
         actor: &Actor,
+        rules: &RoomRules,
         placement: Placement,
         request: Request,
     ) -> Option<Reply> {
@@ -268,7 +293,7 @@ impl RoomActor {
         {
             return Some(Reply::Failed(NOT_A_LINK.to_owned()));
         }
-        if let Err(e) = self.ensure_call().await {
+        if let Err(e) = self.join_for(actor, rules).await {
             return Some(Reply::Failed(e));
         }
         let effective = self.deps.limits.effective(&self.settings);

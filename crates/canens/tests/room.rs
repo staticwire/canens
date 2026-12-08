@@ -730,6 +730,23 @@ async fn provider_playlist_title_is_sanitized() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn play_without_join_permission_does_not_join() {
+    let room = TestRoom::start().await;
+    let args = ["deny", "session.join", "everyone"].map(str::to_owned);
+    let reply = room
+        .ask("e1", &moderator("mod"), Command::Perm(args.to_vec()))
+        .await;
+    assert_eq!(reply, Reply::Done);
+
+    let rules = room.chat.last_rules();
+    room.send_with("e2", &member("alice"), rules, Command::Play(link("/t/one")))
+        .await;
+    let reply = room.chat.reply_to("e2").await;
+    assert!(failed_with(&reply, "session.join"), "{reply:?}");
+    assert_eq!(room.voice.joins.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn not_a_link_is_refused_before_joining() {
     let room = TestRoom::start().await;
     let reply = room
