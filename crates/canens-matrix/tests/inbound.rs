@@ -5,7 +5,9 @@
 #![allow(clippy::expect_used)]
 
 use canens_core::{Command, RoomRules, UserId};
-use canens_matrix::{InboundFilter, addressed, power_level, rules_from_json};
+use canens_matrix::{
+    InboundFilter, addressed, power_level, power_level_with_creators, rules_from_json,
+};
 use serde_json::json;
 
 fn uid(s: &str) -> UserId {
@@ -164,5 +166,32 @@ fn invalid_rules_fall_back_to_default() {
     assert_eq!(
         rules_from_json(Some(r#"{"rules": []}"#)),
         RoomRules::default()
+    );
+}
+
+#[test]
+fn creators_of_v12_rooms_have_full_power() {
+    let create = json!({"room_version": "12", "additional_creators": ["@co:x.org"]});
+    let pl = json!({"users": {"@mod:x.org": 50}});
+    let owner = uid("@owner:x.org");
+    let lvl = |u: &str| power_level_with_creators(Some(&pl), Some(&create), Some(&owner), &uid(u));
+    assert_eq!(lvl("@owner:x.org"), i64::MAX);
+    assert_eq!(lvl("@co:x.org"), i64::MAX);
+    assert_eq!(lvl("@mod:x.org"), 50);
+    assert_eq!(lvl("@other:x.org"), 0);
+}
+
+#[test]
+fn creator_of_v11_room_without_power_levels_has_100() {
+    let create = json!({"room_version": "11"});
+    let owner = uid("@owner:x.org");
+    let lvl = |u: &str| power_level_with_creators(None, Some(&create), Some(&owner), &uid(u));
+    assert_eq!(lvl("@owner:x.org"), 100);
+    assert_eq!(lvl("@other:x.org"), 0);
+    // A pre-v12 creator listed in power_levels uses that level.
+    let pl = json!({"users": {"@owner:x.org": 75}});
+    assert_eq!(
+        power_level_with_creators(Some(&pl), Some(&create), Some(&owner), &owner),
+        75
     );
 }

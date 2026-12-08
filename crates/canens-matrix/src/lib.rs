@@ -17,7 +17,8 @@ use matrix_sdk::{SessionMeta, SessionTokens};
 use url::Url;
 
 pub use inbound::{
-    InboundFilter, Incoming, addressed, power_level, rules_from_json, spawn_inbound,
+    InboundFilter, Incoming, addressed, power_level, power_level_with_creators, rules_from_json,
+    spawn_inbound,
 };
 pub use invites::{InvitePolicy, spawn_invite_handler};
 pub use recovery::{RecoveryOutcome, ensure_recovery};

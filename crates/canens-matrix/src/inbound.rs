@@ -92,6 +92,53 @@ pub fn power_level(content: &serde_json::Value, user: &UserId) -> i64 {
         .unwrap_or(0)
 }
 
+/// True for room versions whose creators have unlimited power: version 12
+/// and later, and non-numeric (experimental) versions. A missing version
+/// means room version 1.
+fn creators_have_infinite_power(create: &serde_json::Value) -> bool {
+    match create
+        .get("room_version")
+        .and_then(serde_json::Value::as_str)
+    {
+        None => false,
+        Some(v) => v.parse::<u64>().map_or(true, |n| n >= 12),
+    }
+}
+
+/// Power level of `user` with the room creator rules applied.
+///
+/// `pl` and `create` are the contents of `m.room.power_levels` and
+/// `m.room.create`; `create_sender` is the sender of the create event. In
+/// room version 12 and later the creator and `additional_creators` have
+/// unlimited power (`i64::MAX`) and are not listed in `users`. Before that,
+/// a room without `m.room.power_levels` gives its creator 100 and everyone
+/// else 0. In all other cases this is [`power_level`].
+#[must_use]
+pub fn power_level_with_creators(
+    pl: Option<&serde_json::Value>,
+    create: Option<&serde_json::Value>,
+    create_sender: Option<&UserId>,
+    user: &UserId,
+) -> i64 {
+    let is_creator = create_sender == Some(user);
+    if let Some(create) = create
+        && creators_have_infinite_power(create)
+    {
+        let additional = create
+            .get("additional_creators")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(user.as_str())));
+        if is_creator || additional {
+            return i64::MAX;
+        }
+    }
+    match pl {
+        Some(pl) => power_level(pl, user),
+        None if is_creator => 100,
+        None => 0,
+    }
+}
+
 /// Parses the content of the permissions state event. Missing or invalid
 /// JSON gives the default rules; the raw content is never logged.
 #[must_use]
@@ -105,9 +152,16 @@ pub fn rules_from_json(raw: Option<&str>) -> RoomRules {
     })
 }
 
-/// Content of a state event of the room as JSON, if present.
-async fn state_content(room: &Room, event_type: StateEventType) -> Option<serde_json::Value> {
-    let raw = room.get_state_event(event_type, "").await.ok()??;
+/// A state event of the room as JSON (with `content` and `sender`), if
+/// present. Store errors are logged without any event content.
+async fn state_event(room: &Room, event_type: StateEventType) -> Option<serde_json::Value> {
+    let raw = match room.get_state_event(event_type.clone(), "").await {
+        Ok(raw) => raw?,
+        Err(e) => {
+            tracing::warn!(error = %e, event_type = %event_type, "cannot read room state");
+            return None;
+        }
+    };
     let json = match &raw {
         matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState::Sync(r) => {
             r.json().get().to_owned()
@@ -116,7 +170,12 @@ async fn state_content(room: &Room, event_type: StateEventType) -> Option<serde_
             r.json().get().to_owned()
         }
     };
-    let mut value: serde_json::Value = serde_json::from_str(&json).ok()?;
+    serde_json::from_str(&json).ok()
+}
+
+/// Content of a state event of the room as JSON, if present.
+async fn state_content(room: &Room, event_type: StateEventType) -> Option<serde_json::Value> {
+    let mut value = state_event(room, event_type).await?;
     Some(value.get_mut("content")?.take())
 }
 
@@ -129,6 +188,9 @@ struct HandlerState {
 
 /// Registers the message handler. Commands go to `tx`; when the channel is
 /// full the handler waits, and when it is closed messages are dropped.
+///
+/// Call this once per client: the handler state is stored as event handler
+/// context keyed by its type, so a second call replaces the first one's state.
 pub fn spawn_inbound(
     client: &Client,
     f: InboundFilter,
@@ -202,12 +264,23 @@ async fn handle(ev: OriginalSyncRoomMessageEvent, room: Room, st: &HandlerState)
         Err(_) => false,
     };
     if !joined {
+        tracing::debug!("ignoring a command from a sender who is not a joined member");
         return;
     }
 
-    let power = state_content(&room, StateEventType::RoomPowerLevels)
-        .await
-        .map_or(0, |c| power_level(&c, &sender));
+    let pl = state_content(&room, StateEventType::RoomPowerLevels).await;
+    let create = state_event(&room, StateEventType::RoomCreate).await;
+    let create_sender = create
+        .as_ref()
+        .and_then(|c| c.get("sender"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(|s| UserId::parse(s).ok());
+    let power = power_level_with_creators(
+        pl.as_ref(),
+        create.as_ref().and_then(|c| c.get("content")),
+        create_sender.as_ref(),
+        &sender,
+    );
     let rules_raw = state_content(&room, StateEventType::from(PERMS_EVENT_TYPE))
         .await
         .map(|c| c.to_string());
