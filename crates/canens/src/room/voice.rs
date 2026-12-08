@@ -4,6 +4,7 @@
 
 use std::future::pending;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use canens_audio::{Driver, DriverEvent, DriverHandle};
 use canens_core::{PlayerEffect, PlayerInput, PlayerState, Reply};
@@ -54,6 +55,9 @@ const FORBIDDEN_HINT: &str = "Give the bot a power level that allows \
 /// Text of the reply when the bot may not open a call.
 const SLOT_FORBIDDEN_HINT: &str = "Give the bot a power level that allows \
     `m.rtc.slot` state events.";
+
+/// How long leaving a call may take before the bot goes on without it.
+const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Waits until `deadline`; never finishes without one.
 async fn until(deadline: Option<Instant>) {
@@ -187,8 +191,14 @@ impl RoomActor {
         drop(voice);
         driver.shutdown().await;
         let session = session.into_inner().unwrap_or_else(PoisonError::into_inner);
-        if let Err(e) = session.leave().await {
-            tracing::warn!(room = %self.room.as_str(), error = %e, "could not leave the call");
+        match tokio::time::timeout(LEAVE_TIMEOUT, session.leave()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(room = %self.room.as_str(), error = %e, "could not leave the call");
+            }
+            Err(_) => {
+                tracing::warn!(room = %self.room.as_str(), "leaving the call timed out");
+            }
         }
         drop(permit);
     }

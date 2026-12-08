@@ -12,10 +12,11 @@
 //! with `tokio::spawn`, so the compiler keeps checking it. A `LocalSet` would
 //! only be needed if a future release stopped being `Send`.
 
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use canens_audio::{AudioSink, Frame, SinkClosed};
@@ -35,6 +36,7 @@ use matrix_sdk::ruma::RoomId;
 use matrix_sdk::ruma::events::StateEventType;
 use serde_json::Value;
 use tokio::sync::{broadcast, oneshot};
+use tokio::task::JoinHandle;
 
 use crate::convert::{NUM_CHANNELS, to_audio_frame};
 use crate::{TimedSink, VoiceError, VoiceEvent, VoiceSession, VoiceTransport};
@@ -49,6 +51,10 @@ const SAMPLE_RATE: u32 = 48_000;
 const SOURCE_QUEUE_MS: u32 = 1000;
 /// Capacity of a session's event channel.
 const EVENT_CAPACITY: usize = 16;
+/// How long a whole join may take before it fails.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a join waits for the previous call of the room to finish leaving.
+const LEAVE_WAIT: Duration = Duration::from_secs(5);
 
 /// How the bot's call membership is signalled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,13 +79,20 @@ impl From<CallFormat> for MembershipFormat {
 pub struct LiveKitTransport {
     client: Client,
     format: CallFormat,
+    /// The driver task of each room's latest call; it ends once the call has
+    /// left, so a new join can wait for it.
+    drivers: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
 }
 
 impl LiveKitTransport {
     /// Uses `client`, which must be logged in and syncing.
     #[must_use]
     pub fn new(client: Client, format: CallFormat) -> Self {
-        Self { client, format }
+        Self {
+            client,
+            format,
+            drivers: Arc::default(),
+        }
     }
 
     fn joined_room(&self, room: &RoomKey) -> Result<matrix_sdk::Room, VoiceError> {
@@ -90,37 +103,24 @@ impl LiveKitTransport {
             .ok_or(VoiceError::NotInRoom)
     }
 
-    /// Opens the room's call slot; the join that found it closed is retried.
-    async fn start_call(
-        &self,
-        joined: &matrix_sdk::Room,
-        room: &RoomKey,
-    ) -> Result<(), VoiceError> {
-        let encrypted = joined
-            .latest_encryption_state()
-            .await
-            .map_err(|err| {
-                tracing::warn!(room = room.as_str(), error = %err, "reading the encryption state failed");
-                VoiceError::Failed("could not connect to the call".to_owned())
-            })?
-            .is_encrypted();
-        let encryption = encrypted.then(|| SlotEncryption {
-            encryption_type: "m.per_member".to_owned(),
-            extra: std::collections::BTreeMap::default(),
-        });
-        open_slot(&self.client, room.as_str(), SLOT_ID, "m.call", encryption)
-            .await
-            .map_err(|err| {
-                tracing::warn!(room = room.as_str(), error = %err, "opening the call failed");
-                open_slot_error(&err.to_string())
-            })
+    /// Waits, for a short time, until the room's previous call has left.
+    async fn await_previous_leave(&self, room: &RoomKey) {
+        let previous = self
+            .drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(room.as_str());
+        if let Some(previous) = previous
+            && tokio::time::timeout(LEAVE_WAIT, previous).await.is_err()
+        {
+            tracing::warn!(room = room.as_str(), "the previous call is still leaving");
+        }
     }
-}
 
-#[async_trait]
-impl VoiceTransport for LiveKitTransport {
-    async fn join(&self, room: &RoomKey) -> Result<Box<dyn VoiceSession>, VoiceError> {
+    /// The join itself, without a deadline.
+    async fn join_call(&self, room: &RoomKey) -> Result<Box<dyn VoiceSession>, VoiceError> {
         let joined = self.joined_room(room)?;
+        self.await_previous_leave(room).await;
         let own_user = self
             .client
             .user_id()
@@ -168,10 +168,32 @@ impl VoiceTransport for LiveKitTransport {
         );
         let track =
             LocalAudioTrack::create_audio_track(TRACK_NAME, RtcAudioSource::Native(source.clone()));
-        let published = call
-            .session()
-            .room()
-            .local_participant()
+        let local = call.session().room().local_participant();
+        let shared = Arc::new(Shared {
+            open: AtomicBool::new(true),
+            participants: AtomicUsize::new(count_others(&call.participants(), &own_user)),
+            events: broadcast::channel(EVENT_CAPACITY).0,
+        });
+        let (leave_tx, leave_rx) = oneshot::channel();
+        // From here on the driver owns the call, so a join that fails or is
+        // cancelled still leaves: dropping the session ends the driver.
+        let driver = tokio::spawn(drive(
+            call,
+            own_user,
+            room.clone(),
+            Arc::clone(&shared),
+            leave_rx,
+        ));
+        self.drivers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(room.as_str().to_owned(), driver);
+        let session = LiveKitSession {
+            source,
+            shared,
+            leave: Some(leave_tx),
+        };
+        let published = local
             .publish_track(
                 LocalTrack::Audio(track),
                 TrackPublishOptions {
@@ -182,32 +204,54 @@ impl VoiceTransport for LiveKitTransport {
             .await;
         if let Err(err) = published {
             tracing::warn!(room = room.as_str(), error = %err, "publishing audio failed");
-            if let Err(err) = call.leave().await {
+            if let Err(err) = Box::new(session).leave().await {
                 tracing::warn!(room = room.as_str(), error = %err, "leaving after a failed publish");
             }
             return Err(VoiceError::Failed(
                 "could not publish audio into the call".to_owned(),
             ));
         }
+        Ok(Box::new(session))
+    }
 
-        let shared = Arc::new(Shared {
-            open: AtomicBool::new(true),
-            participants: AtomicUsize::new(count_others(&call.participants(), &own_user)),
-            events: broadcast::channel(EVENT_CAPACITY).0,
+    /// Opens the room's call slot; the join that found it closed is retried.
+    async fn start_call(
+        &self,
+        joined: &matrix_sdk::Room,
+        room: &RoomKey,
+    ) -> Result<(), VoiceError> {
+        let encrypted = joined
+            .latest_encryption_state()
+            .await
+            .map_err(|err| {
+                tracing::warn!(room = room.as_str(), error = %err, "reading the encryption state failed");
+                VoiceError::Failed("could not connect to the call".to_owned())
+            })?
+            .is_encrypted();
+        let encryption = encrypted.then(|| SlotEncryption {
+            encryption_type: "m.per_member".to_owned(),
+            extra: std::collections::BTreeMap::default(),
         });
-        let (leave_tx, leave_rx) = oneshot::channel();
-        tokio::spawn(drive(
-            call,
-            own_user,
-            room.clone(),
-            Arc::clone(&shared),
-            leave_rx,
-        ));
-        Ok(Box::new(LiveKitSession {
-            source,
-            shared,
-            leave: Some(leave_tx),
-        }))
+        open_slot(&self.client, room.as_str(), SLOT_ID, "m.call", encryption)
+            .await
+            .map_err(|err| {
+                tracing::warn!(room = room.as_str(), error = %err, "opening the call failed");
+                open_slot_error(&err.to_string())
+            })
+    }
+}
+
+#[async_trait]
+impl VoiceTransport for LiveKitTransport {
+    async fn join(&self, room: &RoomKey) -> Result<Box<dyn VoiceSession>, VoiceError> {
+        tokio::time::timeout(JOIN_TIMEOUT, self.join_call(room))
+            .await
+            .unwrap_or_else(|_| {
+                tracing::warn!(room = room.as_str(), "joining the call timed out");
+                Err(VoiceError::Failed(
+                    "could not connect to the call; try again later".to_owned(),
+                ))
+            })
     }
 
     async fn members_in_call(&self, room: &RoomKey) -> Option<usize> {
