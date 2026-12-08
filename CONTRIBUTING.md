@@ -12,7 +12,12 @@ scripts/check-spdx.sh && scripts/check-public.sh
 
 Guidelines:
 
-- Commit messages are a single line in the imperative mood, with no body.
+- Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/):
+  `type(scope): subject`, one line of at most 50 characters, lowercase
+  imperative subject, no body. Types: `feat`, `fix`, `perf`, `refactor`,
+  `test`, `docs`, `build`, `ci`, `chore`; the scope is optional (for example
+  `feat(audio): add volume ramp`). Mark breaking changes with `!` after the
+  type or scope. Versions and release notes are derived from these messages.
 - Every `*.rs` file starts with `// SPDX-License-Identifier: AGPL-3.0-or-later`.
 - Code, comments and documentation are written in English.
 - Never commit secrets, personal paths or internal domains; use `example.org`
