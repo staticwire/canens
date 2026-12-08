@@ -56,6 +56,11 @@ const READ_BYTES: usize = 64 * 1024;
 const URL_PROTOCOLS: &str = "https,http,tls,tcp,crypto,httpproxy";
 /// Protocols ffmpeg may open for inputs piped into its stdin.
 const PIPE_PROTOCOLS: &str = "pipe";
+/// Bytes ffmpeg may read from a pipe before it starts decoding. With the
+/// default of 5 MB, recent ffmpeg buffers a piped WAV until that much has
+/// arrived, so a slow stream starts late or not at all; MP3, AAC and Ogg
+/// start just as fast with this limit.
+const PIPE_PROBESIZE: &str = "65536";
 
 /// Time limits of a decoder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -566,6 +571,10 @@ fn ffmpeg_args(input: &StreamInput, from: Duration) -> Vec<String> {
         }
         .into(),
     );
+    if pipe {
+        args.push("-probesize".into());
+        args.push(PIPE_PROBESIZE.into());
+    }
     args.push("-i".into());
     args.push(source);
     if let (Some(at), true) = (seek, pipe) {
@@ -807,6 +816,7 @@ mod tests {
         let joined = args.join(" ");
         assert!(joined.starts_with("-hide_banner -loglevel error -nostdin -reconnect 1"));
         assert!(!args.contains(&"-ss".to_owned()));
+        assert!(!args.contains(&"-probesize".to_owned()));
         let i = args.iter().position(|a| a == "-headers").unwrap();
         assert_eq!(args[i + 1], "Cookie: a=b\r\n");
         assert!(
@@ -815,7 +825,7 @@ mod tests {
     }
 
     #[test]
-    fn piped_inputs_read_stdin_and_seek_before_input() {
+    fn piped_inputs_read_stdin_and_seek_after_input() {
         let input = StreamInput::Fetched {
             url: "https://radio.example.org/".into(),
             icy: true,
@@ -828,6 +838,9 @@ mod tests {
         assert_eq!(args[ss + 1], "2.500");
         assert!(ss > i);
         assert_eq!(args[i + 1], "pipe:0");
+        let p = args.iter().position(|a| a == "-probesize").unwrap();
+        assert!(p < i);
+        assert_eq!(args[p + 1], "65536");
         assert!(!args.join(" ").contains("example.org"));
     }
 

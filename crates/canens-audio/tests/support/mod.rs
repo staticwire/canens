@@ -23,7 +23,7 @@ use std::time::Duration;
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -273,6 +273,48 @@ async fn silent() -> Response {
         .into_response()
 }
 
+/// `/sine.wav` with byte ranges, like the media servers a URL input points
+/// at: ffmpeg seeks a URL input with a range request, and recent ffmpeg
+/// returns no audio at all when it cannot.
+async fn ranged_sine(headers: HeaderMap) -> Response {
+    let audio = sine_wav(3.0);
+    let len = audio.len();
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("bytes="))
+        .and_then(|v| v.split_once('-'))
+        .and_then(|(start, end)| {
+            let start: usize = start.parse().ok()?;
+            let end: usize = if end.is_empty() {
+                len - 1
+            } else {
+                end.parse().ok()?
+            };
+            (start <= end && end < len).then_some((start, end))
+        });
+    match range {
+        Some((start, end)) => (
+            StatusCode::PARTIAL_CONTENT,
+            [
+                (header::CONTENT_TYPE, "audio/wav".to_owned()),
+                (header::ACCEPT_RANGES, "bytes".to_owned()),
+                (header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}")),
+            ],
+            audio[start..=end].to_vec(),
+        )
+            .into_response(),
+        None => (
+            [
+                (header::CONTENT_TYPE, "audio/wav"),
+                (header::ACCEPT_RANGES, "bytes"),
+            ],
+            audio,
+        )
+            .into_response(),
+    }
+}
+
 /// Starts the server on an ephemeral loopback port.
 ///
 /// Routes: `/sine.wav` (3 s, 440 Hz), `/one.wav` (1 s, 440 Hz), `/icy` (ICY
@@ -283,10 +325,7 @@ pub async fn serve() -> TestServer {
     let hits = Arc::new(AtomicUsize::new(0));
     let closed = Arc::new(AtomicUsize::new(0));
     let app = Router::new()
-        .route(
-            "/sine.wav",
-            get(|| async { ([(header::CONTENT_TYPE, "audio/wav")], sine_wav(3.0)) }),
-        )
+        .route("/sine.wav", get(ranged_sine))
         .route(
             "/one.wav",
             get(|| async { ([(header::CONTENT_TYPE, "audio/wav")], sine_wav(1.0)) }),
