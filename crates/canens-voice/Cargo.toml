@@ -9,7 +9,19 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# In-memory transport for tests of the room actors.
+fake = []
+
 [dependencies]
+async-trait.workspace = true
+canens-audio = { path = "../canens-audio", version = "0.0.0" }
+canens-core = { path = "../canens-core", version = "0.0.0" }
 livekit.workspace = true
 matrix-rtc-core.workspace = true
 thiserror.workspace = true
+tokio = { version = "1", features = ["rt", "sync", "time"] }
+
+[dev-dependencies]
+canens-voice = { path = ".", features = ["fake"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "test-util", "time"] }
