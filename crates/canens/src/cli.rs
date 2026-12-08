@@ -7,14 +7,25 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
+use std::sync::Arc;
+
 use canens_api::{Health, Metrics, router};
+use canens_core::UserId;
+use canens_matrix::{
+    InboundFilter, InvitePolicy, MatrixSettings, Outbox, SyncLoop, ensure_recovery,
+};
 use canens_store::Store;
+use canens_voice::{CallFormat, LiveKitTransport};
 use clap::{Parser, Subcommand};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 use tracing_subscriber::EnvFilter;
 
-use canens::config::{self, DEFAULT_CONFIG_PATH, LogFormat};
+use canens::config::{self, Config, DEFAULT_CONFIG_PATH, LogFormat, MembershipFormat};
+use canens::room::{MatrixChat, PlaybackSettings, RoomDeps, RoomDepsFactory, RoomMetrics, Router};
+use canens::secret::Secret;
+use canens::sources::{self, RegistrySource};
 
-use crate::probe;
+use crate::{doctor, probe};
 
 const DEFAULT_HEALTH_PORT: u16 = 8080;
 const BIND_ENV: &str = "CANENS_HTTP__BIND";
@@ -42,6 +53,12 @@ pub enum Command {
         /// the port taken from `CANENS_HTTP__BIND` if set, else 8080.
         #[arg(long)]
         url: Option<String>,
+    },
+    /// Check the setup and print one line for each check; exit 1 if any failed.
+    Doctor {
+        /// Path to the configuration file (a missing file is fine).
+        #[arg(long, default_value = DEFAULT_CONFIG_PATH)]
+        config: PathBuf,
     },
     /// Resolve a link and decode its first track for a few seconds without
     /// playing it anywhere; exit 0 if enough audible audio arrived, 3 if the
@@ -72,6 +89,7 @@ pub async fn execute(cli: Cli) -> Result<()> {
                 url.unwrap_or_else(|| default_health_url(std::env::var(BIND_ENV).ok().as_deref()));
             healthcheck(&url).await
         }
+        Command::Doctor { config } => doctor::run(&config).await,
         Command::Probe {
             url,
             seconds,
@@ -79,6 +97,11 @@ pub async fn execute(cli: Cli) -> Result<()> {
         } => probe::run(&config, &url, seconds).await,
     }
 }
+
+/// Longest wait for the first sync after the bot logs in.
+const FIRST_SYNC_TIMEOUT: Duration = Duration::from_secs(120);
+/// Commands waiting between the Matrix handler and the router.
+const INBOUND_CAPACITY: usize = 64;
 
 async fn run(config_path: &Path) -> Result<()> {
     let cfg = config::load_from_process(Some(config_path)).context("loading configuration")?;
@@ -91,6 +114,7 @@ async fn run(config_path: &Path) -> Result<()> {
 
     let health = Health::default();
     let metrics = Metrics::new(env!("CARGO_PKG_VERSION"));
+    let room_metrics = RoomMetrics::new(&metrics);
     let listener = tokio::net::TcpListener::bind(cfg.http.bind)
         .await
         .with_context(|| format!("binding {}", cfg.http.bind))?;
@@ -99,22 +123,170 @@ async fn run(config_path: &Path) -> Result<()> {
         version = env!("CARGO_PKG_VERSION"),
         "canens starting"
     );
-    health.set_ready(true);
+    let (stop_http, http_stopped) = oneshot::channel::<()>();
+    let http_health = health.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router(http_health, metrics))
+            .with_graceful_shutdown(async {
+                let _ = http_stopped.await;
+            })
+            .await
+    });
+    let result = run_bot(&cfg, store, &health, room_metrics).await;
+    health.set_ready(false);
+    let _ = stop_http.send(());
+    match server.await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!(error = %e, "the HTTP server failed"),
+        Err(e) => tracing::warn!(error = %e, "the HTTP server task failed"),
+    }
+    tracing::info!("canens stopped");
+    result
+}
 
-    axum::serve(listener, router(health.clone(), metrics))
-        .with_graceful_shutdown(shutdown_signal())
+/// Connects to Matrix and serves commands until a stop signal arrives.
+async fn run_bot(
+    cfg: &Config,
+    store: Store,
+    health: &Health,
+    room_metrics: RoomMetrics,
+) -> Result<()> {
+    let stop = shutdown_signal();
+    tokio::pin!(stop);
+    let started_at_ms = now_ms();
+
+    let secret = |s: &Option<Secret>| s.as_ref().map(|s| s.expose().to_owned());
+    let settings = MatrixSettings {
+        homeserver: cfg.matrix.homeserver.clone(),
+        user: cfg.matrix.user.clone(),
+        password: secret(&cfg.matrix.password),
+        access_token: secret(&cfg.matrix.access_token),
+        recovery_key: secret(&cfg.matrix.recovery_key),
+        store_passphrase: secret(&cfg.matrix.store_passphrase),
+        data_dir: cfg.paths.data.join("matrix"),
+    };
+    let client = tokio::select! {
+        client = canens_matrix::connect(&settings) => client.context("connecting to Matrix")?,
+        () = &mut stop => return Ok(()),
+    };
+    let recovery = tokio::select! {
+        outcome = ensure_recovery(&client, settings.recovery_key.as_deref(), &cfg.paths.data) => {
+            outcome.context("setting up encryption recovery")?
+        }
+        () = &mut stop => return Ok(()),
+    };
+    tracing::info!(?recovery, "encryption recovery is ready");
+
+    let deps = room_deps(cfg, &client, store, room_metrics);
+    let mut router = Router::new(RoomDepsFactory::new(deps));
+    router.preload_settings().await;
+
+    // Handlers go in before the first sync, so no invite or message is missed.
+    let bot = client
+        .user_id()
+        .and_then(|id| UserId::parse(id.as_str()).ok())
+        .ok_or_else(|| anyhow!("the bot account has no valid user ID"))?;
+    let (tx, mut inbound) = mpsc::channel(INBOUND_CAPACITY);
+    canens_matrix::spawn_inbound(
+        &client,
+        InboundFilter {
+            bot,
+            started_at_ms,
+            admins: cfg.admins.clone(),
+        },
+        router.prefix_for(),
+        tx,
+    );
+    canens_matrix::spawn_invite_handler(
+        &client,
+        InvitePolicy {
+            admins: cfg.admins.clone(),
+            allow_users: cfg.invites.allow_users.clone(),
+            allow_servers: cfg.invites.allow_servers.clone(),
+        },
+    );
+
+    let sync = SyncLoop::start(&client)
         .await
-        .context("serving HTTP")?;
+        .context("starting the sync")?;
+    let first_sync = tokio::select! {
+        done = sync.wait_running(FIRST_SYNC_TIMEOUT) => done,
+        () = &mut stop => {
+            sync.stop().await;
+            return Ok(());
+        }
+    };
+    if let Err(e) = first_sync {
+        sync.stop().await;
+        return Err(anyhow!(e).context("waiting for the first sync"));
+    }
+
+    // Messages that arrive while the rooms resume wait in `inbound`.
+    router.resume_all().await;
+    health.set_ready(true);
+    tracing::info!("canens is ready");
+
+    loop {
+        tokio::select! {
+            Some(incoming) = inbound.recv() => router.dispatch(incoming).await,
+            exit = router.next_exit() => router.handle_exit(exit).await,
+            () = &mut stop => break,
+        }
+    }
 
     health.set_ready(false);
-    drop(store);
-    tracing::info!("canens stopped");
+    tracing::info!("canens stopping");
+    router.shutdown().await;
+    sync.stop().await;
     Ok(())
+}
+
+/// The dependencies every room actor gets, wired from the configuration.
+fn room_deps(
+    cfg: &Config,
+    client: &canens_matrix::Client,
+    store: Store,
+    metrics: RoomMetrics,
+) -> RoomDeps {
+    let sources_cfg = cfg.sources();
+    let registry = Arc::new(sources::registry(&sources_cfg));
+    let format = match cfg.matrix.membership_format {
+        MembershipFormat::RoomState => CallFormat::RoomState,
+        MembershipFormat::Msc => CallFormat::Msc,
+    };
+    RoomDeps {
+        chat: Arc::new(MatrixChat(Outbox::new(client.clone()))),
+        voice: Arc::new(LiveKitTransport::new(client.clone(), format)),
+        registry: Arc::clone(&registry),
+        source: Arc::new(RegistrySource(registry)),
+        store,
+        driver: sources::driver_config(&sources_cfg),
+        limits: cfg.limits.clone(),
+        resolve: sources::resolve_limits(&sources_cfg),
+        playback: PlaybackSettings {
+            prefix: cfg.playback.prefix.clone(),
+            default_volume: cfg.playback.default_volume,
+            alone_timeout: cfg.playback.alone_timeout,
+            idle_timeout: cfg.playback.idle_timeout,
+            max_active_calls: cfg.playback.max_active_calls,
+        },
+        calls: Arc::new(Semaphore::new(cfg.playback.max_active_calls)),
+        metrics,
+    }
+}
+
+/// Milliseconds since the Unix epoch.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
 }
 
 /// Creates the data directory if needed and checks that this process can
 /// write to it, so a wrongly owned volume fails with a clear message.
-fn ensure_writable_dir(dir: &Path) -> Result<()> {
+pub(crate) fn ensure_writable_dir(dir: &Path) -> Result<()> {
     let probe = dir.join(DATA_PROBE_FILE);
     let result = std::fs::create_dir_all(dir).and_then(|()| std::fs::write(&probe, b""));
     if let Err(e) = result {

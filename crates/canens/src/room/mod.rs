@@ -5,6 +5,7 @@
 
 mod actor;
 mod commands;
+mod matrix_chat;
 mod persist;
 pub mod ports;
 mod resolver;
@@ -16,6 +17,7 @@ use canens_store::RoomState;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
+pub use matrix_chat::MatrixChat;
 pub use ports::{Chat, PlaybackSettings, RoomDeps, RoomMetrics, RulesWriteError};
 pub use resolver::NOTHING_PLAYABLE;
 pub use router::{Exit, MAX_RESTARTS, RESTART_WINDOW, RoomDepsFactory, Router, SAVE_EVERY};

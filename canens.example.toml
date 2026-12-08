@@ -89,20 +89,21 @@ program = "yt-dlp"
 resolve_timeout = "60s"
 # Time limit for getting the audio stream of a track.
 stream_timeout = "30s"
-# Whether the bundled downloader may update itself.
-self_update = false
 # Optional secrets (env or *_FILE only):
 #   cookies   - the CONTENT of a Netscape-format cookies.txt (not a path)
 #   po_token  - proof-of-origin token
 
 [invites]
+# The bot accepts an invite only from an admin or from a user or server
+# listed here. With no admins and empty lists it declines every invite.
 # Users who may invite the bot to a room.
 allow_users = []
 # Homeserver names whose users may invite the bot, for example "example.org".
 allow_servers = []
 
 [paths]
-# Persistent state (database, crypto store).
+# Persistent state: database, crypto store, saved session and, after the first
+# run, recovery-key.txt.
 data = "/data"
 # Disposable cache. Audio is never written to disk.
 cache = "/cache"
