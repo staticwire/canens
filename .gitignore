@@ -1,0 +1,6 @@
+/target
+.public-denylist
+/data
+/cache
+*.sqlite*
+.env
