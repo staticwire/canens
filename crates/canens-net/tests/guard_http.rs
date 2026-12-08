@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::Router;
 use axum::response::Redirect;
 use axum::routing::get;
-use canens_net::{NetError, NetPolicy, classify, client, get as guarded_get};
+use canens_net::{NetError, NetPolicy, classify, client};
 
 async fn serve() -> (SocketAddr, Arc<AtomicUsize>) {
     let hits = Arc::new(AtomicUsize::new(0));
@@ -40,6 +40,11 @@ async fn serve() -> (SocketAddr, Arc<AtomicUsize>) {
     (addr, hits)
 }
 
+#[allow(clippy::needless_pass_by_value)]
+fn u(s: String) -> url::Url {
+    url::Url::parse(&s).unwrap()
+}
+
 fn lax() -> NetPolicy {
     NetPolicy {
         allow_private_networks: true,
@@ -53,7 +58,7 @@ async fn ip_literal_loopback_is_denied_by_default() {
     let policy = NetPolicy::default();
     let c = client(&policy).unwrap();
     let url = url::Url::parse(&format!("http://{addr}/ok")).unwrap();
-    let err = guarded_get(&c, &url, &policy).await.unwrap_err();
+    let err = c.get(&url).unwrap_err();
     assert!(matches!(err, NetError::Forbidden));
     assert_eq!(
         hits.load(Ordering::SeqCst),
@@ -67,7 +72,8 @@ async fn hostname_resolving_to_loopback_is_denied_by_default() {
     let (addr, hits) = serve().await;
     let c = client(&NetPolicy::default()).unwrap();
     let err = c
-        .get(format!("http://localhost:{}/ok", addr.port()))
+        .get(&u(format!("http://localhost:{}/ok", addr.port())))
+        .unwrap()
         .send()
         .await
         .unwrap_err();
@@ -85,7 +91,8 @@ async fn loopback_is_reachable_when_private_networks_allowed() {
     let c = client(&lax()).unwrap();
     for host in ["127.0.0.1", "localhost"] {
         let body = c
-            .get(format!("http://{host}:{}/ok", addr.port()))
+            .get(&u(format!("http://{host}:{}/ok", addr.port())))
+            .unwrap()
             .send()
             .await
             .unwrap()
@@ -106,7 +113,8 @@ async fn redirect_loop_stops_at_max_redirects() {
     };
     let c = client(&policy).unwrap();
     let err = c
-        .get(format!("http://127.0.0.1:{}/loop", addr.port()))
+        .get(&u(format!("http://127.0.0.1:{}/loop", addr.port())))
+        .unwrap()
         .send()
         .await
         .unwrap_err();
@@ -119,7 +127,11 @@ async fn error_text_does_not_leak_url() {
     let (addr, _hits) = serve().await;
     let c = client(&NetPolicy::default()).unwrap();
     let err = c
-        .get(format!("http://localhost:{}/ok?token=SECRET", addr.port()))
+        .get(&u(format!(
+            "http://localhost:{}/ok?token=SECRET",
+            addr.port()
+        )))
+        .unwrap()
         .send()
         .await
         .unwrap_err();
@@ -134,4 +146,20 @@ async fn error_text_does_not_leak_url() {
         !text.contains("SECRET") && !text.contains("localhost"),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn get_rejects_non_http_scheme() {
+    let c = client(&NetPolicy::default()).unwrap();
+    let err = c.get(&u("ftp://example.org/a".to_string())).unwrap_err();
+    assert!(matches!(err, NetError::Scheme));
+}
+
+#[test]
+fn debug_output_is_safe_and_policy_is_exposed() {
+    let policy = NetPolicy::default();
+    let c = client(&policy).unwrap();
+    assert_eq!(c.policy(), &policy);
+    let text = format!("{c:?}");
+    assert!(text.contains("GuardedClient"), "{text}");
 }

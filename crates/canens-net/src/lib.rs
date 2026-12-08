@@ -7,7 +7,7 @@ mod icy;
 mod playlist;
 
 pub use guard::{
-    NetError, NetPolicy, check_url, classify, client, get, is_forbidden, redirect_allowed,
+    GuardedClient, NetError, NetPolicy, check_url, classify, client, is_forbidden, redirect_allowed,
 };
 pub use icy::{IcyDemux, IcyMeta, parse_icy_meta};
 pub use playlist::{parse_m3u, parse_pls};

@@ -43,7 +43,9 @@ pub enum NetError {
 
 /// Returns true for addresses a user-supplied URL must not reach by default:
 /// loopback, private, link-local, CGNAT, ULA, unspecified, multicast,
-/// broadcast, and IPv4-mapped or IPv4-compatible forms of those.
+/// broadcast, benchmarking (198.18.0.0/15), IETF protocol (192.0.0.0/24) and
+/// reserved (240.0.0.0/4) ranges, site-local `fec0::/10`, and IPv4 addresses
+/// embedded in mapped, compatible, NAT64 and 6to4 IPv6 forms.
 #[must_use]
 pub fn is_forbidden(ip: IpAddr) -> bool {
     match ip {
@@ -64,6 +66,12 @@ fn is_forbidden_v4(ip: Ipv4Addr) -> bool {
         || a == 0
         // 100.64.0.0/10 (carrier-grade NAT).
         || (a == 100 && (b & 0xc0) == 0x40)
+        // 198.18.0.0/15 (benchmarking).
+        || (a == 198 && (b & 0xfe) == 18)
+        // 192.0.0.0/24 (IETF protocol assignments).
+        || (a == 192 && b == 0 && ip.octets()[2] == 0)
+        // 240.0.0.0/4 (reserved).
+        || a >= 240
 }
 
 fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
@@ -71,16 +79,27 @@ fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
         return true;
     }
     let seg = ip.segments();
-    // fc00::/7 (unique local) and fe80::/10 (link-local).
-    if (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80 {
+    // fc00::/7 (unique local), fe80::/10 (link-local), fec0::/10 (site-local).
+    if (seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80 || (seg[0] & 0xffc0) == 0xfec0 {
         return true;
     }
+    let low32 = |s6: u16, s7: u16| {
+        let [a, b] = s6.to_be_bytes();
+        let [c, d] = s7.to_be_bytes();
+        Ipv4Addr::new(a, b, c, d)
+    };
     // ::ffff:a.b.c.d (mapped) and ::a.b.c.d (compatible) embed an IPv4 address.
     let embedded = if let Some(v4) = ip.to_ipv4_mapped() {
         Some(v4)
-    } else if seg[..6].iter().all(|s| *s == 0) {
-        let [c, d] = [seg[6].to_be_bytes(), seg[7].to_be_bytes()];
-        Some(Ipv4Addr::new(c[0], c[1], d[0], d[1]))
+    } else if seg[..6].iter().all(|s| *s == 0)
+        // 64:ff9b::/96 (NAT64) and 64:ff9b:1::/48 (local-use NAT64).
+        || (seg[0] == 0x64 && seg[1] == 0xff9b && seg[2..6].iter().all(|s| *s == 0))
+        || (seg[0] == 0x64 && seg[1] == 0xff9b && seg[2] == 1)
+    {
+        Some(low32(seg[6], seg[7]))
+    } else if seg[0] == 0x2002 {
+        // 2002::/16 (6to4): segments 1..3 hold the IPv4 address.
+        Some(low32(seg[1], seg[2]))
     } else {
         None
     };
@@ -100,6 +119,8 @@ pub fn check_url(url: &Url, policy: &NetPolicy) -> Result<(), NetError> {
         Some(Host::Ipv4(v4)) => IpAddr::V4(v4),
         Some(Host::Ipv6(v6)) => IpAddr::V6(v6),
         Some(Host::Domain(_)) => return Ok(()),
+        // http and https URLs always have a host, so this is unreachable in
+        // practice; rejecting as `Scheme` is the safe fallback.
         None => return Err(NetError::Scheme),
     };
     if is_forbidden(ip) {
@@ -149,9 +170,41 @@ impl Resolve for GuardedResolver {
     }
 }
 
+/// HTTP client whose requests are all guarded. The inner `reqwest::Client` is
+/// private: reqwest never consults the resolver for IP literals, so every
+/// first hop must pass through `get`, which runs `check_url`. Later hops are
+/// checked by the redirect policy and the resolver.
+#[derive(Clone)]
+pub struct GuardedClient {
+    inner: reqwest::Client,
+    policy: NetPolicy,
+}
+
+impl std::fmt::Debug for GuardedClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuardedClient")
+            .field("policy", &self.policy)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GuardedClient {
+    /// Starts a GET request after checking the URL. Callers may add headers,
+    /// `.send()` it, and map send errors with `classify`.
+    pub fn get(&self, url: &Url) -> Result<reqwest::RequestBuilder, NetError> {
+        check_url(url, &self.policy)?;
+        Ok(self.inner.get(url.clone()))
+    }
+
+    #[must_use]
+    pub fn policy(&self) -> &NetPolicy {
+        &self.policy
+    }
+}
+
 /// Builds the guarded client: custom resolver, per-hop redirect checks,
 /// rustls, no environment proxies.
-pub fn client(policy: &NetPolicy) -> Result<reqwest::Client, NetError> {
+pub fn client(policy: &NetPolicy) -> Result<GuardedClient, NetError> {
     let policy = *policy;
     let redirects = redirect::Policy::custom(move |attempt| {
         match redirect_allowed(attempt.url(), attempt.previous().len(), &policy) {
@@ -159,7 +212,7 @@ pub fn client(policy: &NetPolicy) -> Result<reqwest::Client, NetError> {
             Err(e) => attempt.error(e),
         }
     });
-    reqwest::Client::builder()
+    let inner = reqwest::Client::builder()
         .no_proxy()
         .dns_resolver(Arc::new(GuardedResolver {
             allow_private_networks: policy.allow_private_networks,
@@ -168,19 +221,8 @@ pub fn client(policy: &NetPolicy) -> Result<reqwest::Client, NetError> {
         .connect_timeout(policy.connect_timeout)
         .user_agent(concat!("Canens/", env!("CARGO_PKG_VERSION")))
         .build()
-        .map_err(|e| NetError::Http(e.without_url()))
-}
-
-/// Issues a GET after `check_url`. reqwest never consults the resolver for IP
-/// literals, so the first hop must be checked here; later hops are checked by
-/// the redirect policy.
-pub async fn get(
-    client: &reqwest::Client,
-    url: &Url,
-    policy: &NetPolicy,
-) -> Result<reqwest::Response, NetError> {
-    check_url(url, policy)?;
-    client.get(url.clone()).send().await.map_err(classify)
+        .map_err(|e| NetError::Http(e.without_url()))?;
+    Ok(GuardedClient { inner, policy })
 }
 
 /// Maps a request error to a `NetError`, recovering guard rejections that
@@ -247,6 +289,22 @@ mod tests {
             "::127.0.0.1",
             "::10.0.0.1",
             "::169.254.169.254",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b:1::c0a8:101",
+            "64:ff9b:1:ffff:ffff:ffff:7f00:1",
+            "2002:7f00:1::1",
+            "2002:a9fe:a9fe::",
+            "2002:c0a8:101:1:2:3:4:5",
+            "198.18.0.1",
+            "198.19.255.255",
+            "192.0.0.1",
+            "192.0.0.255",
+            "240.0.0.1",
+            "250.1.2.3",
+            "fec0::1",
+            "feff::1",
         ] {
             assert!(is_forbidden(ip(s)), "{s} must be forbidden");
         }
@@ -265,6 +323,13 @@ mod tests {
             "2606:4700::1111",
             "::ffff:8.8.8.8",
             "2001:db8::1",
+            "64:ff9b::808:808",
+            "64:ff9b:1::808:808",
+            "2002:808:808::1",
+            "198.17.255.255",
+            "198.20.0.0",
+            "192.0.1.1",
+            "223.255.255.255",
         ] {
             assert!(!is_forbidden(ip(s)), "{s} must be allowed");
         }
@@ -348,6 +413,15 @@ mod tests {
             ..p
         };
         assert!(redirect_allowed(&url("http://10.0.0.1/"), 1, &lax).is_ok());
+    }
+
+    #[test]
+    fn check_url_blocks_nat64_literal() {
+        let p = NetPolicy::default();
+        assert!(matches!(
+            check_url(&url("http://[64:ff9b::7f00:1]/"), &p),
+            Err(NetError::Forbidden)
+        ));
     }
 
     #[test]
