@@ -345,14 +345,14 @@ impl Workspace {
         let cookies = cookies
             .map(|text| {
                 let path = dir.path().join("cookies.txt");
-                std::fs::write(&path, text).map(|()| path)
+                write_private(&path, &text).map(|()| path)
             })
             .transpose()?;
         let config = po_token
             .map(|token| {
                 let path = dir.path().join("yt-dlp.conf");
                 let text = format!("--extractor-args \"youtube:po_token={token}\"\n");
-                std::fs::write(&path, text).map(|()| path)
+                write_private(&path, &text).map(|()| path)
             })
             .transpose()?;
         Ok(Self {
@@ -375,6 +375,19 @@ impl Workspace {
         // Removal failures leave only a stale temporary directory behind.
         let _ = tokio::task::spawn_blocking(move || self.dir.close()).await;
     }
+}
+
+/// Creates `path` readable and writable by the owner only (0600) and writes
+/// `text` to it. Fails if the file already exists.
+fn write_private(path: &Path, text: &str) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(text.as_bytes())
 }
 
 /// Characters of a PO token (`<client>.<context>+<base64url>`, possibly
@@ -634,6 +647,24 @@ mod tests {
         assert!(!is_valid_po_token("a\"b"));
         assert!(!is_valid_po_token("a b"));
         assert!(!is_valid_po_token("a\nb"));
+    }
+
+    #[test]
+    fn secret_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let ws = Workspace::create_blocking(
+            Some("cookies".to_owned()),
+            Some("web.gvs+token".to_owned()),
+        )
+        .unwrap();
+        for path in [ws.cookies.as_ref().unwrap(), ws.config.as_ref().unwrap()] {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", path.display());
+        }
+        assert_eq!(
+            std::fs::read_to_string(ws.cookies.as_ref().unwrap()).unwrap(),
+            "cookies"
+        );
     }
 
     #[test]
