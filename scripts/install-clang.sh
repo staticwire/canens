@@ -36,7 +36,9 @@ echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.gpg] https://apt.llvm.org/$c
     "${sudo[@]}" tee /etc/apt/sources.list.d/llvm.list >/dev/null
 
 "${sudo[@]}" apt-get update
-"${sudo[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "clang-$version" "libclang-$version-dev"
+# webrtc-sys also reads the GLib headers through pkg-config.
+"${sudo[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    "clang-$version" "libclang-$version-dev" libglib2.0-dev pkg-config
 
 # Point the build scripts of webrtc-sys and bindgen at it.
 if [ -n "${GITHUB_ENV:-}" ]; then
