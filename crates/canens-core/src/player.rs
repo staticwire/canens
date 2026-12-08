@@ -392,10 +392,15 @@ impl Player {
     }
 
     fn started(&mut self, queue: &Queue, entry: EntryId) -> Vec<PlayerEffect> {
-        if !self.is_current(queue, entry) || !matches!(self.state, PlayerState::Loading { .. }) {
+        if !self.is_current(queue, entry) {
             return Vec::new();
         }
-        self.state = PlayerState::Playing { entry };
+        match self.state {
+            PlayerState::Loading { .. } => self.state = PlayerState::Playing { entry },
+            // The user paused while the track was loading: the pause holds.
+            PlayerState::Paused { .. } => {}
+            _ => return Vec::new(),
+        }
         self.failures = 0;
         if self.announced {
             return Vec::new();
@@ -413,8 +418,13 @@ impl Player {
         if !self.is_current(queue, entry) {
             return Vec::new();
         }
+        // Only a playing pipeline reports a trustworthy position; a late
+        // report from a replaced pipeline must not overwrite a seek target.
+        if !matches!(self.state, PlayerState::Playing { .. }) {
+            return Vec::new();
+        }
         self.position = at;
-        if !matches!(self.state, PlayerState::Playing { .. }) || self.prefetched == Some(entry) {
+        if self.prefetched == Some(entry) {
             return Vec::new();
         }
         let Some(current) = queue.current() else {
@@ -1099,5 +1109,110 @@ mod tests {
     #[test]
     fn new_clamps_initial_volume() {
         assert_eq!(Player::new(250).volume(), 150);
+    }
+
+    #[test]
+    fn started_while_paused_during_loading_announces_and_resets_failures() {
+        let mut q = abc();
+        let mut p = Player::new(100);
+        p.handle(&mut q, PlayerInput::Play).unwrap();
+        p.handle(
+            &mut q,
+            PlayerInput::Failed {
+                entry: A,
+                reason: "x".to_owned(),
+            },
+        )
+        .unwrap();
+        assert_eq!(p.failures, 1);
+        p.handle(&mut q, PlayerInput::Pause).unwrap();
+        let fx = p.handle(&mut q, PlayerInput::Started { entry: B }).unwrap();
+        assert_eq!(fx, vec![PlayerEffect::Notice(PlayerNotice::NowPlaying(B))]);
+        assert_eq!(
+            p.state(),
+            &PlayerState::Paused {
+                entry: B,
+                at: Duration::ZERO
+            }
+        );
+        assert_eq!(p.failures, 0);
+        let fx = p.handle(&mut q, PlayerInput::Resume).unwrap();
+        assert_eq!(fx, vec![PlayerEffect::Unsuspend]);
+        let fx = p.handle(&mut q, PlayerInput::Started { entry: B }).unwrap();
+        assert!(fx.is_empty(), "announced only once");
+    }
+
+    #[test]
+    fn stale_position_after_seek_restart_does_not_move_position() {
+        let mut q = abc();
+        let mut p = started(&mut q);
+        p.handle(
+            &mut q,
+            PlayerInput::Position {
+                entry: A,
+                at: secs(30),
+            },
+        )
+        .unwrap();
+        let fx = p
+            .handle(&mut q, PlayerInput::Seek(SeekTo::Forward(secs(15))))
+            .unwrap();
+        assert_eq!(fx, vec![PlayerEffect::Restart { from: secs(45) }]);
+        p.handle(
+            &mut q,
+            PlayerInput::Position {
+                entry: A,
+                at: secs(31),
+            },
+        )
+        .unwrap();
+        p.handle(&mut q, PlayerInput::Started { entry: A }).unwrap();
+        p.handle(&mut q, PlayerInput::Pause).unwrap();
+        assert_eq!(
+            p.state(),
+            &PlayerState::Paused {
+                entry: A,
+                at: secs(45)
+            }
+        );
+    }
+
+    #[test]
+    fn seek_while_paused_restarts_into_loading() {
+        let mut q = abc();
+        let mut p = started(&mut q);
+        p.handle(
+            &mut q,
+            PlayerInput::Position {
+                entry: A,
+                at: secs(10),
+            },
+        )
+        .unwrap();
+        p.handle(&mut q, PlayerInput::Pause).unwrap();
+        let fx = p
+            .handle(&mut q, PlayerInput::Seek(SeekTo::Absolute(secs(60))))
+            .unwrap();
+        assert_eq!(fx, vec![PlayerEffect::Restart { from: secs(60) }]);
+        assert_eq!(
+            p.state(),
+            &PlayerState::Loading {
+                entry: A,
+                from: secs(60)
+            }
+        );
+    }
+
+    #[test]
+    fn ended_while_paused_or_loading_still_advances() {
+        let mut q = abc();
+        let mut p = started(&mut q);
+        p.handle(&mut q, PlayerInput::Pause).unwrap();
+        let fx = p.handle(&mut q, PlayerInput::Ended { entry: A }).unwrap();
+        assert_eq!(start_ids(&fx), vec![(B, Duration::ZERO)]);
+
+        // B is now loading; its end also advances.
+        let fx = p.handle(&mut q, PlayerInput::Ended { entry: B }).unwrap();
+        assert_eq!(start_ids(&fx), vec![(C, Duration::ZERO)]);
     }
 }
