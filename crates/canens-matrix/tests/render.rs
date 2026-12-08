@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+#![allow(clippy::unwrap_used)]
+
+use std::time::Duration;
+
+use canens_core::{Reply, TrackView, UserId};
+use canens_matrix::{notice_content, render};
+
+fn view(title: &str) -> TrackView {
+    TrackView {
+        title: title.to_owned(),
+        artist: Some("A & B".into()),
+        link: Some("https://example.org/a?x=1&y=\"2\"".into()),
+        source: "youtube",
+        duration: Some(Duration::from_secs(225)),
+        is_live: false,
+        requested_by: UserId::parse("@u:example.org").unwrap(),
+    }
+}
+
+#[test]
+fn render_escapes_hostile_titles() {
+    let hostile = "<a href=\"https://evil\">x</a> & @room";
+    let r = render(&Reply::NowPlaying {
+        track: view(hostile),
+        at: Duration::from_secs(83),
+        paused: false,
+        icy: Some("<b>icy</b> @room".into()),
+    });
+    let html = r.html.clone().unwrap();
+    assert!(!html.contains("<a href=\"https://evil\""), "{html}");
+    assert!(html.contains("&lt;a href=&quot;https://evil&quot;&gt;x&lt;/a&gt; &amp; @room"));
+    assert!(html.contains("&lt;b&gt;icy&lt;/b&gt;"));
+    assert!(html.contains("x=1&amp;y=&quot;2&quot;"));
+    let plain = r.plain.clone().unwrap();
+    assert!(plain.contains("1:23 / 3:45"), "{plain}");
+    assert!(plain.contains("youtube") && plain.contains("@u:example.org"));
+    // The sent content never mentions anyone, so `@room` pings nobody.
+    let json = serde_json::to_value(notice_content(&r, None).unwrap()).unwrap();
+    assert_eq!(json["m.mentions"], serde_json::json!({}));
+}
+
+#[test]
+fn render_done_is_reaction_only() {
+    let r = render(&Reply::Done);
+    assert_eq!((r.plain, r.html, r.reaction), (None, None, Some("✅")));
+    let f = render(&Reply::Failed("nope".into()));
+    assert_eq!(f.reaction, Some("❌"));
+    assert_eq!(f.plain.as_deref(), Some("nope"));
+}
+
+#[test]
+fn render_live_and_long_durations() {
+    let mut t = view("s");
+    t.is_live = true;
+    let r = render(&Reply::NowPlaying {
+        track: t,
+        at: Duration::from_secs(5),
+        paused: true,
+        icy: None,
+    });
+    assert!(r.plain.unwrap().contains("Progress: live"));
+    let long = render(&Reply::NowPlaying {
+        track: TrackView {
+            duration: Some(Duration::from_secs(3 * 3600 + 5)),
+            ..view("l")
+        },
+        at: Duration::from_secs(3600),
+        paused: false,
+        icy: None,
+    });
+    assert!(long.plain.unwrap().contains("1:00:00 / 3:00:05"));
+}

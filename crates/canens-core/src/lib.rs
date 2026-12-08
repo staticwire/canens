@@ -4,16 +4,21 @@
 
 pub mod child_env;
 pub mod command;
+pub mod help;
 pub mod ids;
 pub mod limits;
 pub mod perms;
 pub mod player;
 pub mod queue;
+pub mod reply;
 pub mod stream;
 pub mod track;
 
 pub use child_env::child_env;
-pub use command::{Command, ParseError, RemoveSpec, SeekTo, parse, required};
+pub use command::{
+    COMMANDS, Command, CommandInfo, ParseError, RemoveSpec, SeekTo, canonical_name, parse, required,
+};
+pub use help::help;
 pub use ids::{IdError, RoomKey, UserId};
 pub use limits::{Limits, RoomSettingChange, RoomSettings, SettingError, validate_setting};
 pub use perms::{
@@ -25,5 +30,8 @@ pub use player::{
     PlayerNotice, PlayerState,
 };
 pub use queue::{AddOutcome, DropReason, Queue, QueueError, Repeat};
+pub use reply::{
+    MAX_TITLE_CHARS, QUEUE_PAGE_SIZE, QueuePage, Reply, TrackView, queue_page, sanitize_title,
+};
 pub use stream::{Header, StreamInput, StreamSpec};
 pub use track::{EntryId, QueueEntry, Source, TrackRef};

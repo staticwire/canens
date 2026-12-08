@@ -4,7 +4,9 @@
 
 mod inbound;
 mod invites;
+mod outbound;
 mod recovery;
+mod render;
 mod session;
 
 use std::fmt;
@@ -21,7 +23,9 @@ pub use inbound::{
     spawn_inbound,
 };
 pub use invites::{InvitePolicy, spawn_invite_handler};
+pub use outbound::{Outbox, notice_content};
 pub use recovery::{RecoveryOutcome, ensure_recovery};
+pub use render::{Rendered, escape_html, fmt_duration, render};
 pub use session::{load_session, save_session, write_secret_file};
 
 // Linked for the later Matrix tasks; they only reach the build graph here.
@@ -49,6 +53,9 @@ pub enum MatrixError {
     /// Setting up or recovering encryption failed.
     #[error("encryption setup failed: {0}")]
     Recovery(String),
+    /// The homeserver refused the request for lack of power (`M_FORBIDDEN`).
+    #[error("the homeserver refused: not enough power in the room")]
+    Forbidden,
     /// A background file task failed.
     #[error("background task failed")]
     Task,
