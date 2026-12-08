@@ -526,9 +526,15 @@ fn ffmpeg_args(input: &StreamInput, from: Duration) -> Vec<String> {
     if matches!(input, StreamInput::Url { .. }) {
         args.push("-nostdin".into());
     }
-    if !from.is_zero() {
+    // A URL input is seekable, so `-ss` goes before `-i` and ffmpeg seeks in
+    // the source. A pipe cannot seek: there `-ss` goes after `-i`, so ffmpeg
+    // decodes from the start and discards until `from`, which works the same
+    // in every ffmpeg version.
+    let seek = (!from.is_zero()).then(|| format!("{:.3}", from.as_secs_f64()));
+    let pipe = !matches!(input, StreamInput::Url { .. });
+    if let (Some(at), false) = (&seek, pipe) {
         args.push("-ss".into());
-        args.push(format!("{:.3}", from.as_secs_f64()));
+        args.push(at.clone());
     }
     let source = match input {
         StreamInput::Url { url, headers } => {
@@ -562,6 +568,10 @@ fn ffmpeg_args(input: &StreamInput, from: Duration) -> Vec<String> {
     );
     args.push("-i".into());
     args.push(source);
+    if let (Some(at), true) = (seek, pipe) {
+        args.push("-ss".into());
+        args.push(at);
+    }
     args.extend(["-vn", "-ac", "2", "-ar", "48000", "-f", "s16le", "pipe:1"].map(String::from));
     args
 }
@@ -816,7 +826,7 @@ mod tests {
         let ss = args.iter().position(|a| a == "-ss").unwrap();
         let i = args.iter().position(|a| a == "-i").unwrap();
         assert_eq!(args[ss + 1], "2.500");
-        assert!(ss < i);
+        assert!(ss > i);
         assert_eq!(args[i + 1], "pipe:0");
         assert!(!args.join(" ").contains("example.org"));
     }
