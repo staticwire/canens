@@ -13,12 +13,20 @@
 //!   `Restart` reaches the sink. The player needs it after a seek too (a seek
 //!   puts it back into `Loading`) and does not announce a restart as a new
 //!   track. A pipeline reopened after a long pause does not report `Started`
-//!   again unless it never did.
+//!   again unless it never did. When the track is suspended before its first
+//!   frame, the decoder is still polled for that frame, which is held back
+//!   until `Unsuspend`, so `Started` is reported while paused.
 //! - `Position` after every second of audio delivered to the sink, counted
 //!   from the offset the pipeline was opened at.
 //! - `Ended` and `Failed` from the decoder; a closed sink is a `Failed` with
 //!   the reason `voice disconnected`. Reasons are short and never include a
 //!   URL.
+//!
+//! A stream reopened by `Restart` or after a long pause is resolved again
+//! when it is older than `prefetch_ttl`, since signed media URLs expire.
+//!
+//! The caller must drain the event receiver; effects are queued without
+//! limit, so applying them never waits for the driver.
 //!
 //! The gain starts at 100 % and unmuted; a caller whose player starts at
 //! another volume applies `PlayerEffect::Volume` first. `Start` unmutes, like
@@ -37,7 +45,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until};
 
-use crate::{AudioSink, DecodeError, DecodeEvent, Decoder, FRAME_DURATION, FfmpegConfig, Gain};
+use crate::{
+    AudioSink, DecodeError, DecodeEvent, Decoder, FRAME_DURATION, FfmpegConfig, Frame, Gain,
+};
 
 /// Default time a paused decoder is kept alive.
 pub const DEFAULT_PAUSE_KEEP: Duration = Duration::from_secs(60);
@@ -46,8 +56,6 @@ pub const DEFAULT_PREFETCH_TTL: Duration = Duration::from_secs(600);
 /// Capacity of the event channel returned by [`Driver::spawn`]. The driver
 /// waits when it is full, so the receiver must be drained (or dropped).
 pub const EVENT_CAPACITY: usize = 64;
-/// Capacity of the effect channel behind [`DriverHandle::apply`].
-const COMMAND_CAPACITY: usize = 16;
 /// Frames between two position reports (1 s).
 const FRAMES_PER_REPORT: u64 = 100;
 /// Volume the gain starts at.
@@ -102,49 +110,72 @@ enum Command {
 
 /// Control of a running driver. Dropping it ends the driver task, which
 /// stops its decoder.
+///
+/// The caller must keep draining the event receiver: the driver waits while
+/// it is full (see [`EVENT_CAPACITY`]). Effects are queued without limit, so
+/// [`apply`](Self::apply) never waits for the driver and a loop that applies
+/// effects and drains events cannot deadlock.
 #[derive(Debug)]
 pub struct DriverHandle {
-    commands: mpsc::Sender<Command>,
+    commands: mpsc::UnboundedSender<Command>,
     task: JoinHandle<()>,
 }
 
 impl DriverHandle {
-    /// Queues effects for the driver, in order. Waits while the driver's
-    /// effect queue is full.
-    pub async fn apply(&self, effects: Vec<PlayerEffect>) {
+    /// Queues effects for the driver, in order. Never waits: the effect
+    /// queue is unbounded, so this is a plain function that can be called
+    /// from the loop that drains the events.
+    pub fn apply(&self, effects: Vec<PlayerEffect>) {
         if !effects.is_empty() {
             // The task only ends through `shutdown`, which consumes `self`.
-            let _ = self.commands.send(Command::Apply(effects)).await;
+            let _ = self.commands.send(Command::Apply(effects));
         }
     }
 
-    /// Stops the decoder and waits for the driver task to end. The event
-    /// receiver must not be full and undrained, or this waits for it.
+    /// Stops the decoder and waits for the driver task to end. Effects
+    /// queued before are carried out first. The event receiver must be
+    /// drained (or dropped) meanwhile, or this waits for it.
     pub async fn shutdown(self) {
-        let _ = self.commands.send(Command::Shutdown).await;
+        let _ = self.commands.send(Command::Shutdown);
         let _ = self.task.await;
     }
 }
 
-type Resolve = Pin<Box<dyn Future<Output = Result<StreamSpec, String>> + Send>>;
+/// A resolution result and when the stream was resolved.
+type Resolved = (Result<StreamSpec, String>, Instant);
+type Resolve = Pin<Box<dyn Future<Output = Resolved> + Send>>;
 
 /// A stream being resolved.
 struct Loading {
     entry: EntryId,
+    track: TrackRef,
     from: Duration,
+    /// Whether `Started` was already reported for this pipeline, so that a
+    /// reopen after a long pause does not report it again.
+    reported: bool,
     resolve: Resolve,
+}
+
+/// A resolved stream of an entry.
+struct Stream {
+    entry: EntryId,
+    track: TrackRef,
+    spec: StreamSpec,
+    resolved_at: Instant,
 }
 
 /// An opened stream. `decoder` is `None` after a long pause stopped it.
 struct Active {
-    entry: EntryId,
-    spec: StreamSpec,
+    stream: Stream,
     /// Offset the current decoder was opened at.
     from: Duration,
     /// Frames delivered to the sink since `from`.
     frames: u64,
     /// Whether `Started` was reported since the last `Start` or `Restart`.
     reported_started: bool,
+    /// The first frame, decoded while suspended to report `Started`; it is
+    /// delivered first on `Unsuspend`.
+    pending: Option<Frame>,
     decoder: Option<Decoder>,
 }
 
@@ -162,12 +193,19 @@ enum Pipeline {
     Active(Box<Active>),
 }
 
-/// A prefetch in flight or done: the stream and when it was resolved.
-type PrefetchTask = JoinHandle<(Result<StreamSpec, String>, Instant)>;
+/// A prefetch in flight or done. Dropping it aborts the task, so a source
+/// call never outlives the `Start`, `Halt` or shutdown that made it moot.
+struct PrefetchTask(JoinHandle<Resolved>);
+
+impl Drop for PrefetchTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// What the pipeline produced.
 enum PipeStep {
-    Resolved(Result<StreamSpec, String>),
+    Resolved(Resolved),
     Decoded(DecodeEvent),
 }
 
@@ -208,13 +246,14 @@ impl fmt::Debug for Driver {
 
 impl Driver {
     /// Starts a driver task on the current tokio runtime. Events arrive on
-    /// the returned receiver, which holds up to [`EVENT_CAPACITY`] events.
+    /// the returned receiver, which holds up to [`EVENT_CAPACITY`] events
+    /// and must be drained.
     pub fn spawn(
         cfg: DriverConfig,
         source: Arc<dyn StreamSource>,
         sink: Box<dyn AudioSink>,
     ) -> (DriverHandle, mpsc::Receiver<DriverEvent>) {
-        let (commands, command_rx) = mpsc::channel(COMMAND_CAPACITY);
+        let (commands, command_rx) = mpsc::unbounded_channel();
         let (events, event_rx) = mpsc::channel(EVENT_CAPACITY);
         let driver = Self {
             cfg,
@@ -230,9 +269,9 @@ impl Driver {
         (DriverHandle { commands, task }, event_rx)
     }
 
-    async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
+    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
         loop {
-            let polling = self.suspended_since.is_none();
+            let polling = self.polling();
             let park_at = self.park_deadline();
             // Every branch is cancel safe: `Decoder::next` loses nothing and
             // the resolve future is polled by reference. Work that must not
@@ -252,15 +291,23 @@ impl Driver {
                         self.apply(effect).await;
                     }
                 }
-                Step::Pipe(PipeStep::Resolved(result)) => self.resolved(result).await,
+                Step::Pipe(PipeStep::Resolved(resolved)) => self.resolved(resolved).await,
                 Step::Pipe(PipeStep::Decoded(event)) => self.decoded(event).await,
                 Step::Park => self.park().await,
                 Step::Exit => break,
             }
         }
         self.stop_pipeline().await;
-        if let Some((_, task)) = self.prefetched.take() {
-            task.abort();
+        self.prefetched = None;
+    }
+
+    /// Whether the decoder is to be polled. While suspended it is polled
+    /// only until the first frame, so that `Started` is still reported
+    /// when the user paused during loading.
+    fn polling(&self) -> bool {
+        match &self.pipeline {
+            Pipeline::Active(active) => self.suspended_since.is_none() || !active.reported_started,
+            Pipeline::Idle | Pipeline::Loading(_) => true,
         }
     }
 
@@ -280,6 +327,7 @@ impl Driver {
             PlayerEffect::Halt => {
                 self.stop_pipeline().await;
                 self.suspended_since = None;
+                self.prefetched = None;
             }
             PlayerEffect::Suspend => {
                 if !matches!(self.pipeline, Pipeline::Idle) && self.suspended_since.is_none() {
@@ -302,7 +350,9 @@ impl Driver {
         let resolve = self.resolver(entry);
         self.pipeline = Pipeline::Loading(Loading {
             entry: entry.id,
+            track: entry.track.clone(),
             from,
+            reported: false,
             resolve,
         });
     }
@@ -321,60 +371,87 @@ impl Driver {
         let track = entry.track.clone();
         let ttl = self.cfg.prefetch_ttl;
         Box::pin(async move {
-            if let Some(task) = prefetched
-                && let Ok((Ok(spec), resolved_at)) = task.await
+            // The task is aborted if this future is dropped first.
+            if let Some(mut task) = prefetched
+                && let Ok((Ok(spec), resolved_at)) = (&mut task.0).await
                 && resolved_at.elapsed() < ttl
             {
-                return Ok(spec);
+                return (Ok(spec), resolved_at);
             }
-            source.stream(&track).await
+            resolve_now(source.as_ref(), &track).await
         })
     }
 
-    /// Resolves `entry` in the background. A failure is dropped silently:
-    /// `Start` tries again.
-    fn prefetch(&mut self, entry: &QueueEntry) {
-        if let Some((_, task)) = self.prefetched.take() {
-            task.abort();
-        }
+    /// Resolves `track` again through the source.
+    fn resolve_fresh(&self, track: TrackRef) -> Resolve {
         let source = Arc::clone(&self.source);
-        let track = entry.track.clone();
-        let task = tokio::spawn(async move {
-            let result = source.stream(&track).await;
-            (result, Instant::now())
-        });
-        self.prefetched = Some((entry.id, task));
+        Box::pin(async move { resolve_now(source.as_ref(), &track).await })
     }
 
-    async fn resolved(&mut self, result: Result<StreamSpec, String>) {
+    /// Resolves `entry` in the background. A failure is dropped silently:
+    /// `Start` tries again. A previous prefetch is aborted.
+    fn prefetch(&mut self, entry: &QueueEntry) {
+        self.prefetched = None;
+        let source = Arc::clone(&self.source);
+        let track = entry.track.clone();
+        let task = tokio::spawn(async move { resolve_now(source.as_ref(), &track).await });
+        self.prefetched = Some((entry.id, PrefetchTask(task)));
+    }
+
+    async fn resolved(&mut self, (result, resolved_at): Resolved) {
         let Pipeline::Loading(loading) = std::mem::replace(&mut self.pipeline, Pipeline::Idle)
         else {
             return;
         };
         match result {
-            Ok(spec) => self.open(loading.entry, spec, loading.from, false).await,
+            Ok(spec) => {
+                let stream = Stream {
+                    entry: loading.entry,
+                    track: loading.track,
+                    spec,
+                    resolved_at,
+                };
+                self.open(stream, loading.from, loading.reported).await;
+            }
             Err(reason) => self.fail(loading.entry, reason).await,
         }
     }
 
-    /// Starts a decoder for `spec` at `from` and makes it the pipeline.
-    async fn open(&mut self, entry: EntryId, spec: StreamSpec, from: Duration, reported: bool) {
-        match Decoder::start(&self.cfg.ffmpeg, &spec, from).await {
+    /// Starts a decoder for `stream` at `from` and makes it the pipeline.
+    async fn open(&mut self, stream: Stream, from: Duration, reported: bool) {
+        match Decoder::start(&self.cfg.ffmpeg, &stream.spec, from).await {
             Ok(decoder) => {
                 self.pipeline = Pipeline::Active(Box::new(Active {
-                    entry,
-                    spec,
+                    stream,
                     from,
                     frames: 0,
                     reported_started: reported,
+                    pending: None,
                     decoder: Some(decoder),
                 }));
             }
             Err(err) => {
                 self.pipeline = Pipeline::Idle;
-                self.fail(entry, reason(&err)).await;
+                self.fail(stream.entry, reason(&err)).await;
             }
         }
+    }
+
+    /// Opens `stream` again at `from`, resolving it anew first when it is
+    /// older than the prefetch lifetime (signed URLs expire).
+    async fn reopen(&mut self, stream: Stream, from: Duration, reported: bool) {
+        if stream.resolved_at.elapsed() < self.cfg.prefetch_ttl {
+            self.open(stream, from, reported).await;
+            return;
+        }
+        let resolve = self.resolve_fresh(stream.track.clone());
+        self.pipeline = Pipeline::Loading(Loading {
+            entry: stream.entry,
+            track: stream.track,
+            from,
+            reported,
+            resolve,
+        });
     }
 
     async fn restart(&mut self, from: Duration) {
@@ -384,13 +461,17 @@ impl Driver {
             Pipeline::Idle => {}
             Pipeline::Loading(mut loading) => {
                 loading.from = from;
+                loading.reported = false;
                 self.pipeline = Pipeline::Loading(loading);
             }
-            Pipeline::Active(mut active) => {
-                if let Some(decoder) = active.decoder.take() {
+            Pipeline::Active(active) => {
+                let Active {
+                    stream, decoder, ..
+                } = *active;
+                if let Some(decoder) = decoder {
                     decoder.stop().await;
                 }
-                self.open(active.entry, active.spec, from, false).await;
+                self.reopen(stream, from, false).await;
             }
         }
     }
@@ -401,17 +482,24 @@ impl Driver {
             return;
         };
         if active.decoder.is_some() {
+            if let Some(frame) = active.pending.take() {
+                self.deliver(frame).await;
+            }
             return;
         }
         // Stopped by a long pause: reopen where it stopped. A live stream
         // has no position to return to.
-        let from = if active.spec.seekable && !active.spec.live {
+        let spec = &active.stream.spec;
+        let from = if spec.seekable && !spec.live {
             active.position()
         } else {
             Duration::ZERO
         };
-        let (entry, spec, reported) = (active.entry, active.spec.clone(), active.reported_started);
-        self.open(entry, spec, from, reported).await;
+        let Pipeline::Active(active) = std::mem::replace(&mut self.pipeline, Pipeline::Idle) else {
+            return;
+        };
+        let reported = active.reported_started;
+        self.reopen(active.stream, from, reported).await;
     }
 
     /// Stops a decoder that stayed suspended for `pause_keep`.
@@ -420,6 +508,9 @@ impl Driver {
             return;
         };
         if let Some(decoder) = active.decoder.take() {
+            // A frame held back for `Unsuspend` was never delivered; the
+            // reopened decoder produces it again.
+            active.pending = None;
             active.from = active.position();
             active.frames = 0;
             decoder.stop().await;
@@ -430,25 +521,19 @@ impl Driver {
         let Pipeline::Active(active) = &mut self.pipeline else {
             return;
         };
-        let entry = active.entry;
+        let entry = active.stream.entry;
         match event {
-            DecodeEvent::Frame(mut frame) => {
-                self.gain.apply(&mut frame);
-                if self.sink.send(frame).await.is_err() {
-                    self.stop_pipeline().await;
-                    self.fail(entry, VOICE_DISCONNECTED.to_owned()).await;
+            DecodeEvent::Frame(frame) => {
+                if self.suspended_since.is_none() {
+                    self.deliver(frame).await;
                     return;
                 }
-                active.frames += 1;
-                let first = !active.reported_started;
-                active.reported_started = true;
-                let report = active.frames % FRAMES_PER_REPORT == 0;
-                let at = active.position();
-                if first {
+                // Polled while suspended only to report `Started`: hold the
+                // frame back until `Unsuspend`.
+                active.pending = Some(frame);
+                if !active.reported_started {
+                    active.reported_started = true;
                     self.emit_input(PlayerInput::Started { entry }).await;
-                }
-                if report {
-                    self.emit_input(PlayerInput::Position { entry, at }).await;
                 }
             }
             DecodeEvent::IcyTitle(title) => {
@@ -462,6 +547,31 @@ impl Driver {
                 self.stop_pipeline().await;
                 self.fail(entry, reason(&err)).await;
             }
+        }
+    }
+
+    /// Hands a frame to the sink and reports what follows from it.
+    async fn deliver(&mut self, mut frame: Frame) {
+        let Pipeline::Active(active) = &mut self.pipeline else {
+            return;
+        };
+        let entry = active.stream.entry;
+        self.gain.apply(&mut frame);
+        if self.sink.send(frame).await.is_err() {
+            self.stop_pipeline().await;
+            self.fail(entry, VOICE_DISCONNECTED.to_owned()).await;
+            return;
+        }
+        active.frames += 1;
+        let first = !active.reported_started;
+        active.reported_started = true;
+        let report = active.frames % FRAMES_PER_REPORT == 0;
+        let at = active.position();
+        if first {
+            self.emit_input(PlayerInput::Started { entry }).await;
+        }
+        if report {
+            self.emit_input(PlayerInput::Position { entry, at }).await;
         }
     }
 
@@ -486,6 +596,12 @@ impl Driver {
         // Nobody listens any more: the handle ends the task soon.
         let _ = self.events.send(event).await;
     }
+}
+
+/// Calls the source and notes when it answered.
+async fn resolve_now(source: &dyn StreamSource, track: &TrackRef) -> Resolved {
+    let result = source.stream(track).await;
+    (result, Instant::now())
 }
 
 /// The next result of the pipeline, or never when there is nothing to poll.
