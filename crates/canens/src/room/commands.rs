@@ -124,7 +124,16 @@ impl RoomActor {
                     .await;
             }
             Command::Pause => done_or(self.feed(PlayerInput::Pause).await),
-            Command::Resume => done_or(self.feed(PlayerInput::Resume).await),
+            Command::Resume => {
+                // After leaving on its own the bot comes back to resume.
+                if !self.in_call()
+                    && self.paused()
+                    && let Err(e) = self.ensure_call().await
+                {
+                    return Some(Reply::Failed(e));
+                }
+                done_or(self.feed(PlayerInput::Resume).await)
+            }
             Command::Seek(to) => done_or(self.feed(PlayerInput::Seek(to)).await),
             Command::Skip(pos) => self.queue_command(QueueOp::Skip(pos)).await,
             Command::Previous => self.queue_command(QueueOp::Previous).await,
@@ -142,15 +151,16 @@ impl RoomActor {
                 let _ = self.feed(PlayerInput::Stop).await;
                 self.queue.stop();
                 self.icy = None;
+                // Links still being resolved belong to the cleared queue.
+                self.generation = self.generation.wrapping_add(1);
                 self.leave_call().await;
                 Reply::Done
             }
             Command::Join => self.join().await,
             Command::Leave => {
                 if self.in_call() {
-                    self.leave_call().await;
-                    // Without a driver there is nothing to carry out.
-                    let _ = self.player.handle(&mut self.queue, PlayerInput::Stop);
+                    self.generation = self.generation.wrapping_add(1);
+                    self.exit_call().await;
                     Reply::Done
                 } else {
                     Reply::Failed("the bot is not in a call".to_owned())
@@ -309,8 +319,13 @@ impl RoomActor {
     }
 
     async fn join(&mut self) -> Reply {
-        if let Err(e) = self.ensure_call().await {
-            return Reply::Failed(e);
+        let joined = match self.ensure_call().await {
+            Ok(joined) => joined,
+            Err(e) => return Reply::Failed(e),
+        };
+        if joined && self.paused() {
+            // Joining again continues what the last exit paused.
+            let _ = self.feed(PlayerInput::Resume).await;
         }
         let has_tracks = self.queue.current().is_some() || self.queue.len_upcoming() > 0;
         if has_tracks && matches!(self.player.state(), PlayerState::Idle | PlayerState::Halted) {

@@ -7,6 +7,7 @@ mod actor;
 mod commands;
 pub mod ports;
 mod resolver;
+mod voice;
 
 use canens_core::{Actor, Command, RoomKey, RoomRules, RoomSettings};
 use canens_store::RoomState;

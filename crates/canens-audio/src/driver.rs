@@ -60,8 +60,8 @@ pub const EVENT_CAPACITY: usize = 64;
 const FRAMES_PER_REPORT: u64 = 100;
 /// Volume the gain starts at.
 const INITIAL_VOLUME: u8 = 100;
-/// Failure reason when the sink is closed.
-const VOICE_DISCONNECTED: &str = "voice disconnected";
+/// Failure reason the driver reports when the sink is closed.
+pub const VOICE_DISCONNECTED: &str = "voice disconnected";
 
 /// Resolves a track into a playable stream. The `canens` binary adapts the
 /// provider registry to it.

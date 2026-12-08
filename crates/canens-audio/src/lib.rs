@@ -10,7 +10,7 @@ mod sink;
 
 pub use driver::{
     DEFAULT_PAUSE_KEEP, DEFAULT_PREFETCH_TTL, Driver, DriverConfig, DriverEvent, DriverHandle,
-    EVENT_CAPACITY, StreamSource,
+    EVENT_CAPACITY, StreamSource, VOICE_DISCONNECTED,
 };
 pub use ffmpeg::{DecodeError, DecodeEvent, Decoder, FfmpegConfig, Timeouts};
 pub use frame::{CHANNELS, FRAME_BYTES, FRAME_DURATION, FRAME_SAMPLES, Frame, Framer, SAMPLE_RATE};

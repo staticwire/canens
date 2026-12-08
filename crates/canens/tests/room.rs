@@ -131,6 +131,17 @@ impl StreamSource for TestSource {
     }
 }
 
+/// Never answers, so a track stays loading and no audio pipeline runs.
+#[derive(Debug)]
+struct HangSource;
+
+#[async_trait]
+impl StreamSource for HangSource {
+    async fn stream(&self, _track: &TrackRef) -> Result<StreamSpec, String> {
+        std::future::pending().await
+    }
+}
+
 /// Something the actor said.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Said {
@@ -324,10 +335,56 @@ impl TestRoom {
     }
 
     async fn with_limits(limits: Limits) -> Self {
+        let calls = Arc::new(tokio::sync::Semaphore::new(8));
+        let key = RoomKey::parse("!room:example.org").unwrap();
+        Self::build(
+            limits,
+            key,
+            calls,
+            Arc::new(CountingTransport::default()),
+            false,
+        )
+        .await
+    }
+
+    /// A room whose tracks never finish loading (for timer tests that must
+    /// not depend on real audio).
+    async fn hanging() -> Self {
+        let calls = Arc::new(tokio::sync::Semaphore::new(8));
+        let key = RoomKey::parse("!room:example.org").unwrap();
+        Self::build(
+            Limits::default(),
+            key,
+            calls,
+            Arc::new(CountingTransport::default()),
+            true,
+        )
+        .await
+    }
+
+    /// Another room that shares this one's call limit and transport.
+    async fn neighbour(&self, calls: &Arc<tokio::sync::Semaphore>) -> Self {
+        let key = RoomKey::parse("!other:example.org").unwrap();
+        Self::build(
+            Limits::default(),
+            key,
+            Arc::clone(calls),
+            Arc::clone(&self.voice),
+            true,
+        )
+        .await
+    }
+
+    async fn build(
+        limits: Limits,
+        key: RoomKey,
+        calls: Arc<tokio::sync::Semaphore>,
+        voice: Arc<CountingTransport>,
+        hang: bool,
+    ) -> Self {
         let server = support::serve().await;
         let (gate, gate_rx) = watch::channel(false);
         let chat = Arc::new(RecordingChat::default());
-        let voice = Arc::new(CountingTransport::default());
         let store = Store::open_in_memory().await.unwrap();
         let deps = RoomDeps {
             chat: Arc::clone(&chat) as Arc<dyn Chat>,
@@ -335,7 +392,11 @@ impl TestRoom {
             registry: Arc::new(Registry::new(vec![Arc::new(TestProvider {
                 gate: gate_rx,
             })])),
-            source: Arc::new(TestSource(server)),
+            source: if hang {
+                Arc::new(HangSource)
+            } else {
+                Arc::new(TestSource(server))
+            },
             store: store.clone(),
             driver: driver_config(),
             resolve: ResolveLimits {
@@ -350,9 +411,8 @@ impl TestRoom {
                 idle_timeout: Duration::from_secs(600),
                 max_active_calls: 8,
             },
-            calls: Arc::new(tokio::sync::Semaphore::new(8)),
+            calls,
         };
-        let key = RoomKey::parse("!room:example.org").unwrap();
         let (handle, _task) = spawn_room(key.clone(), None, deps, false);
         Self {
             key,
@@ -744,4 +804,216 @@ async fn skip_under_repeat_queue_keeps_the_track_in_the_loop() {
         }
         other => panic!("unexpected reply {other:?}"),
     }
+}
+
+/// Waits (in virtual time too) until `cond` holds.
+async fn eventually(what: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..2000 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+fn leaves(room: &TestRoom) -> usize {
+    room.voice.leaves.load(Ordering::SeqCst)
+}
+
+fn joins(room: &TestRoom) -> usize {
+    room.voice.joins.load(Ordering::SeqCst)
+}
+
+/// Returns once the actor has handled everything sent before.
+async fn barrier(room: &TestRoom, event: &str) {
+    room.ask(event, &member("observer"), Command::NowPlaying)
+        .await;
+}
+
+async fn queue_total(room: &TestRoom, event: &str) -> usize {
+    match room
+        .ask(event, &member("observer"), Command::Queue(None))
+        .await
+    {
+        Reply::Queue(page) => page.total,
+        other => panic!("unexpected reply {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn alone_timeout_leaves_and_keeps_queue() {
+    let room = TestRoom::hanging().await;
+    room.play("e1", &member("alice"), "a").await;
+    assert!(room.chat.log().iter().any(|s| matches!(
+        s,
+        Said::Notice(Reply::Notice(text)) if text == "Join the call to listen."
+    )));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(119)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(leaves(&room), 0);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    eventually("the leave", || leaves(&room) == 1).await;
+    assert_eq!(room.current_title("e2").await.as_deref(), Some("a"));
+}
+
+#[tokio::test]
+async fn participant_return_cancels_alone_timer() {
+    let room = TestRoom::hanging().await;
+    room.play("e1", &member("alice"), "a").await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(100)).await;
+    room.session().set_participants(1);
+    barrier(&room, "b1").await;
+    tokio::time::advance(Duration::from_secs(200)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(leaves(&room), 0);
+    // Alone again: a fresh two minutes start.
+    room.session().set_participants(0);
+    barrier(&room, "b2").await;
+    tokio::time::advance(Duration::from_secs(119)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(leaves(&room), 0);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    eventually("the leave", || leaves(&room) == 1).await;
+}
+
+#[tokio::test]
+async fn idle_timeout_leaves() {
+    let room = TestRoom::hanging().await;
+    assert_eq!(
+        room.ask("e1", &member("alice"), Command::Join).await,
+        Reply::Done
+    );
+    room.session().set_participants(1);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(599)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(leaves(&room), 0);
+    tokio::time::advance(Duration::from_secs(2)).await;
+    eventually("the leave", || leaves(&room) == 1).await;
+}
+
+#[tokio::test]
+async fn max_active_calls_refuses_ninth() {
+    let calls = Arc::new(tokio::sync::Semaphore::new(1));
+    let key = RoomKey::parse("!room:example.org").unwrap();
+    let voice = Arc::new(CountingTransport::default());
+    let first = TestRoom::build(Limits::default(), key, Arc::clone(&calls), voice, true).await;
+    let second = first.neighbour(&calls).await;
+    let alice = member("alice");
+    assert_eq!(first.ask("e1", &alice, Command::Join).await, Reply::Done);
+    let refused = second.ask("e1", &alice, Command::Join).await;
+    assert!(
+        failed_with(&refused, "already playing in 8 calls; try again later"),
+        "{refused:?}"
+    );
+    assert_eq!(calls.available_permits(), 0);
+    assert_eq!(
+        first.ask("e2", &moderator("mod"), Command::Leave).await,
+        Reply::Done
+    );
+    assert_eq!(calls.available_permits(), 1);
+    assert_eq!(second.ask("e2", &alice, Command::Join).await, Reply::Done);
+    assert_eq!(calls.available_permits(), 0);
+}
+
+#[tokio::test]
+async fn join_forbidden_keeps_queue() {
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    room.play("e1", &alice, "a").await;
+    assert_eq!(
+        room.ask("e2", &moderator("mod"), Command::Leave).await,
+        Reply::Done
+    );
+    room.voice.inner.fail_next_join(VoiceError::Forbidden);
+    let reply = room.ask("e3", &alice, Command::Join).await;
+    assert_eq!(
+        reply,
+        Reply::Failed(
+            "Give the bot a power level that allows `org.matrix.msc3401.call.member` \
+             state events."
+                .to_owned()
+        )
+    );
+    assert_eq!(room.current_title("e4").await.as_deref(), Some("a"));
+    assert_eq!(room.ask("e5", &alice, Command::Join).await, Reply::Done);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn call_ended_pauses_at_position() {
+    let room = TestRoom::start().await;
+    let alice = member("alice");
+    room.play("e1", &alice, "a").await;
+    room.chat.now_playing("a").await;
+    room.session().set_participants(1);
+    // The driver reports the position every two seconds of audio; the test
+    // stream has two.
+    let mut at = Duration::ZERO;
+    for n in 0..1000 {
+        if let Reply::NowPlaying { at: now, .. } = room
+            .ask(&format!("np{n}"), &alice, Command::NowPlaying)
+            .await
+        {
+            at = now;
+        }
+        if at > Duration::ZERO {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(at > Duration::ZERO, "no position was reported");
+    room.session().end("test");
+    eventually("the leave", || leaves(&room) == 1).await;
+    assert_eq!(room.current_title("e2").await.as_deref(), Some("a"));
+    match room.ask("e3", &alice, Command::NowPlaying).await {
+        Reply::NowPlaying { paused, .. } => assert!(paused),
+        other => panic!("unexpected reply {other:?}"),
+    }
+    assert_eq!(room.ask("e4", &alice, Command::Resume).await, Reply::Done);
+    assert_eq!(joins(&room), 2);
+    match room.ask("e5", &alice, Command::NowPlaying).await {
+        Reply::NowPlaying {
+            at: now, paused, ..
+        } => {
+            assert!(!paused);
+            assert!(
+                now.abs_diff(at) <= Duration::from_secs(1),
+                "{now:?} vs {at:?}"
+            );
+        }
+        other => panic!("unexpected reply {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_sink_leaves_call() {
+    let room = TestRoom::start().await;
+    let alice = member("alice");
+    room.play("e1", &alice, "a").await;
+    room.play("e2", &alice, "b").await;
+    room.chat.now_playing("a").await;
+    room.session().set_participants(1);
+    room.session().stall(true);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while leaves(&room) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the bot did not leave"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    room.chat
+        .wait_for(|log| {
+            log.iter().find_map(|s| match s {
+                Said::Notice(Reply::Notice(t)) if t.contains("Lost the connection") => Some(()),
+                _ => None,
+            })
+        })
+        .await;
+    // No jump to the next track: the queue is as it was.
+    assert_eq!(room.current_title("e3").await.as_deref(), Some("a"));
+    assert_eq!(queue_total(&room, "e4").await, 1);
 }

@@ -2,57 +2,28 @@
 
 //! The room actor: its state and its event loop.
 
-use std::future::pending;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
-use canens_audio::{Driver, DriverEvent, DriverHandle};
+use canens_audio::{DriverEvent, VOICE_DISCONNECTED};
 use canens_core::{
     EntryId, Player, PlayerEffect, PlayerError, PlayerInput, PlayerNotice, PlayerState, Queue,
     Reply, RoomKey, RoomSettings, TrackView, sanitize_title,
 };
 use canens_store::RoomState;
-use canens_voice::{VoiceError, VoiceEvent, VoiceSession};
 use time::OffsetDateTime;
-use tokio::sync::broadcast::error::RecvError;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{mpsc, watch};
 
 use super::RoomMsg;
 use super::ports::RoomDeps;
 use super::resolver::{Done, Placement, Resolver};
-
-/// A joined call with its playback driver.
-pub(super) struct Call {
-    /// Only touched when leaving; the mutex makes the actor `Sync`, which a
-    /// session need not be.
-    session: Mutex<Box<dyn VoiceSession>>,
-    driver: DriverHandle,
-    events: mpsc::Receiver<DriverEvent>,
-    voice: broadcast::Receiver<VoiceEvent>,
-}
-
-/// What happened in the call.
-enum CallStep {
-    Driver(Option<DriverEvent>),
-    Voice(Result<VoiceEvent, RecvError>),
-}
+use super::voice::{Call, CallStep, call_event};
 
 /// What woke the actor.
 enum Step {
     Msg(Option<RoomMsg>),
     Call(CallStep),
     Resolved(Option<Done>),
-}
-
-/// Waits for the next event of the call; never finishes without one.
-async fn call_event(call: Option<&mut Call>) -> CallStep {
-    let Some(call) = call else {
-        return pending().await;
-    };
-    tokio::select! {
-        event = call.events.recv() => CallStep::Driver(event),
-        event = call.voice.recv() => CallStep::Voice(event),
-    }
 }
 
 /// The state of one room, owned by its task.
@@ -67,8 +38,8 @@ pub(super) struct RoomActor {
     pub(super) icy: Option<(EntryId, String)>,
     pub(super) call: Option<Call>,
     pub(super) resolver: Resolver,
-    /// Bumped whenever the bot leaves the call; resolve results of an older
-    /// generation are dropped.
+    /// Bumped by `stop` and `leave`; resolve results of an older generation
+    /// are dropped. Automatic exits keep the queue, so they keep results too.
     pub(super) generation: u64,
 }
 
@@ -126,89 +97,18 @@ impl RoomActor {
                 Step::Call(CallStep::Driver(Some(event))) => self.driver_event(event).await,
                 Step::Call(CallStep::Driver(None)) => {
                     tracing::warn!(room = %self.room.as_str(), "playback driver stopped");
-                    self.call_lost().await;
+                    self.exit_call().await;
                 }
                 Step::Call(CallStep::Voice(event)) => self.voice_event(event).await,
+                Step::Call(CallStep::Timer(timer)) => {
+                    tracing::info!(room = %self.room.as_str(), ?timer, "leaving the call");
+                    self.exit_call().await;
+                }
                 Step::Resolved(Some(done)) => self.resolved(done).await,
             }
+            self.refresh_idle();
         }
         self.leave_call().await;
-    }
-
-    /// Joins the room's call unless the bot is in it already.
-    pub(super) async fn ensure_call(&mut self) -> Result<(), String> {
-        if self.call.is_some() {
-            return Ok(());
-        }
-        let session = self.deps.voice.join(&self.room).await.map_err(|e| {
-            if let VoiceError::Failed(_) = e {
-                tracing::warn!(room = %self.room.as_str(), error = %e, "could not join the call");
-                "could not join the call; try again later".to_owned()
-            } else {
-                e.to_string()
-            }
-        })?;
-        let (driver, events) = Driver::spawn(
-            self.deps.driver.clone(),
-            Arc::clone(&self.deps.source),
-            session.audio_sink(),
-        );
-        // The driver's gain starts at 100 %.
-        driver.apply(vec![PlayerEffect::Volume(self.player.volume())]);
-        let voice = session.events();
-        self.call = Some(Call {
-            session: Mutex::new(session),
-            driver,
-            events,
-            voice,
-        });
-        Ok(())
-    }
-
-    /// Whether the bot is in the call.
-    pub(super) fn in_call(&self) -> bool {
-        self.call.is_some()
-    }
-
-    /// Stops the driver and leaves the call, if the bot is in one.
-    pub(super) async fn leave_call(&mut self) {
-        // Links still being resolved belong to the call that is ending.
-        self.generation = self.generation.wrapping_add(1);
-        let Some(call) = self.call.take() else {
-            return;
-        };
-        let Call {
-            session,
-            driver,
-            events,
-            voice,
-        } = call;
-        // The driver must not wait on a full event channel while it stops.
-        drop(events);
-        drop(voice);
-        driver.shutdown().await;
-        let session = session.into_inner().unwrap_or_else(PoisonError::into_inner);
-        if let Err(e) = session.leave().await {
-            tracing::warn!(room = %self.room.as_str(), error = %e, "could not leave the call");
-        }
-    }
-
-    /// The call is gone: stop playback but keep the queue.
-    async fn call_lost(&mut self) {
-        self.leave_call().await;
-        // Nothing to carry out without a driver.
-        let _ = self.player.handle(&mut self.queue, PlayerInput::Stop);
-    }
-
-    async fn voice_event(&mut self, event: Result<VoiceEvent, RecvError>) {
-        match event {
-            Ok(VoiceEvent::Participants(_)) | Err(RecvError::Lagged(_)) => {}
-            Ok(VoiceEvent::Ended { reason }) => {
-                tracing::info!(room = %self.room.as_str(), %reason, "call ended");
-                self.call_lost().await;
-            }
-            Err(RecvError::Closed) => self.call_lost().await,
-        }
     }
 
     /// Feeds one input to the player and carries out the effects.
@@ -268,6 +168,18 @@ impl RoomActor {
 
     async fn driver_event(&mut self, event: DriverEvent) {
         match event {
+            DriverEvent::Input(PlayerInput::Failed { reason, .. })
+                if reason == VOICE_DISCONNECTED =>
+            {
+                // The sink is closed: the call is lost, not the track.
+                tracing::warn!(room = %self.room.as_str(), "the call's audio sink closed");
+                self.exit_call().await;
+                let text = "Lost the connection to the call; playback is paused.";
+                self.deps
+                    .chat
+                    .notice(&self.room, Reply::Notice(text.to_owned()))
+                    .await;
+            }
             DriverEvent::Input(input) => {
                 // A refused input from the driver is a stale fact; nothing to do.
                 let _ = self.feed(input).await;
