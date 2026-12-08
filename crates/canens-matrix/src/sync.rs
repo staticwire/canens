@@ -144,7 +144,9 @@ impl SyncLoop {
     pub async fn wait_running(&self, limit: Duration) -> Result<(), MatrixError> {
         let mut states = self.service.state();
         let wait = async {
-            while let Some(state) = states.next().await {
+            // The stream yields changes only, and `start` sets `Running` at once.
+            let mut state = states.next_now();
+            loop {
                 match state {
                     State::Running => return Ok(()),
                     State::Error(e) => return Err(sdk_err(e)),
@@ -153,8 +155,11 @@ impl SyncLoop {
                     }
                     State::Idle | State::Offline => {}
                 }
+                state = states
+                    .next()
+                    .await
+                    .ok_or_else(|| sdk_err("the sync service ended before it ran"))?;
             }
-            Err(sdk_err("the sync service ended before it ran"))
         };
         tokio::time::timeout(limit, wait)
             .await
