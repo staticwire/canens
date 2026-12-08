@@ -17,6 +17,7 @@ canens-net = { path = "../canens-net", version = "0.0.0" }
 canens-providers = { path = "../canens-providers", version = "0.0.0" }
 canens-api = { path = "../canens-api", version = "0.0.0" }
 canens-store = { path = "../canens-store", version = "0.0.0" }
+canens-voice = { path = "../canens-voice", version = "0.0.0" }
 clap = { version = "4", features = ["derive"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
@@ -27,6 +28,8 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 figment = { version = "0.10.19", features = ["toml", "env"] }
 canens-core = { path = "../canens-core", version = "0.0.0" }
 humantime-serde.workspace = true
+serde_json.workspace = true
+rand = "0.10.4"
 time.workspace = true
 serde.workspace = true
 thiserror.workspace = true
@@ -37,5 +40,7 @@ rustix = { version = "1.1.6", default-features = false, features = ["std", "proc
 
 [dev-dependencies]
 assert_cmd = "2"
+canens-voice = { path = "../canens-voice", version = "0.0.0", features = ["fake"] }
+futures-util = { version = "0.3", default-features = false }
 predicates = "3"
 tempfile = "3.27.0"

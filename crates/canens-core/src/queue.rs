@@ -330,6 +330,17 @@ impl Queue {
         Ok(())
     }
 
+    /// Skips the current entry: it goes to history and the first upcoming
+    /// entry becomes current, whatever the repeat mode. Returns the new
+    /// current entry.
+    pub fn skip_current(&mut self) -> Option<&QueueEntry> {
+        if let Some(cur) = self.current.take() {
+            self.archive(cur);
+        }
+        self.current = self.upcoming.pop_front();
+        self.current.as_ref()
+    }
+
     /// Goes back to the last played entry; the current entry becomes the
     /// first upcoming one.
     pub fn previous(&mut self) -> Result<(), QueueError> {
@@ -887,5 +898,26 @@ mod tests {
         let back: Queue = serde_json::from_str(&json).unwrap();
         assert_eq!(back, q);
         assert_eq!(back.history_cap(), 7);
+    }
+
+    #[test]
+    fn skip_current_ignores_repeat_track() {
+        let mut q = Queue::new();
+        push(&mut q, "a", tracks("A", 2));
+        q.advance();
+        q.set_repeat(Repeat::Track);
+        assert_eq!(
+            q.skip_current().map(|e| e.track.locator.clone()),
+            Some("A2".to_owned())
+        );
+        assert_eq!(
+            q.history()
+                .map(|e| e.track.locator.clone())
+                .collect::<Vec<_>>(),
+            ["A1"]
+        );
+        assert!(q.skip_current().is_none());
+        assert_eq!(current_locator(&q), None);
+        assert_eq!(q.history().count(), 2);
     }
 }
