@@ -2,12 +2,14 @@
 
 //! Pure domain types for Canens. No I/O.
 
+pub mod command;
 pub mod ids;
 pub mod limits;
 pub mod perms;
 pub mod queue;
 pub mod track;
 
+pub use command::{Command, ParseError, RemoveSpec, SeekTo, parse, required};
 pub use ids::{IdError, RoomKey, UserId};
 pub use limits::{Limits, RoomSettingChange, RoomSettings, SettingError, validate_setting};
 pub use perms::{
