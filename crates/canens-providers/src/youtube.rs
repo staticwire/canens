@@ -425,13 +425,14 @@ fn watch_url(id: &str) -> String {
     format!("https://www.youtube.com/watch?v={id}")
 }
 
+/// The error text when `YouTube` answers with a bot check and asks to sign in.
+pub const SIGN_IN_REQUIRED: &str = "YouTube asks to sign in; configure cookies for yt-dlp";
+
 /// Maps a failed run's diagnostics to a user-safe error.
 fn classify(stderr: &[u8]) -> ProviderError {
     let text = String::from_utf8_lossy(stderr);
     if text.contains("Sign in to confirm") {
-        ProviderError::Unavailable(
-            "YouTube asks to sign in; configure cookies for yt-dlp".to_owned(),
-        )
+        ProviderError::Unavailable(SIGN_IN_REQUIRED.to_owned())
     } else if text.contains("Private video") {
         ProviderError::Unavailable("this video is private".to_owned())
     } else if text.contains("Video unavailable") {

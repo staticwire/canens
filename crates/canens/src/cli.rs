@@ -44,7 +44,8 @@ pub enum Command {
         url: Option<String>,
     },
     /// Resolve a link and decode its first track for a few seconds without
-    /// playing it anywhere; exit 0 if enough audible audio arrived.
+    /// playing it anywhere; exit 0 if enough audible audio arrived, 3 if the
+    /// source refused with a bot check.
     Probe {
         /// Link to check.
         url: String,

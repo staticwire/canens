@@ -13,7 +13,11 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err:#}");
-            ExitCode::FAILURE
+            if err.downcast_ref::<probe::BotCheck>().is_some() {
+                ExitCode::from(probe::EXIT_BOT_CHECK)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
