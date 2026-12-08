@@ -10,9 +10,12 @@ workspace = true
 
 [dependencies]
 humantime-serde.workspace = true
+rand = { version = "0.10.4", default-features = false }
 serde.workspace = true
 thiserror.workspace = true
 time.workspace = true
 
 [dev-dependencies]
+proptest = "1.12.0"
+rand_chacha = "0.10.0"
 serde_json.workspace = true
