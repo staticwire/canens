@@ -5,9 +5,8 @@
 #   docker compose up -d
 services:
   canens:
-    # Replace OWNER with the lowercase GitHub owner that publishes the image.
     # `edge` follows the main branch; `latest` appears with the first release.
-    image: ghcr.io/OWNER/canens:edge
+    image: staticwire/canens:edge
     restart: unless-stopped
     read_only: true
     # exec is required: yt-dlp unpacks itself into /tmp and runs from there.
