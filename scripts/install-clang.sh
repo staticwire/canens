@@ -26,7 +26,9 @@ if ! gpg --batch --no-default-keyring --keyring "$work/llvm.gpg" --list-keys --w
     echo "error: apt.llvm.org key does not carry fingerprint $fingerprint" >&2
     exit 1
 fi
-gpg --batch --no-default-keyring --keyring "$work/llvm.gpg" --export --output "$work/llvm.keyring"
+# Export only the pinned key, so another key appended to the download never
+# becomes an apt signer.
+gpg --batch --no-default-keyring --keyring "$work/llvm.gpg" --export --output "$work/llvm.keyring" "$fingerprint"
 "${sudo[@]}" install -D -m 0644 "$work/llvm.keyring" /etc/apt/keyrings/apt.llvm.org.gpg
 
 codename=$(. /etc/os-release && echo "$VERSION_CODENAME")

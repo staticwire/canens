@@ -1,4 +1,11 @@
 [advisories]
+ignore = [
+    # Bundled SQLite before 3.54 can leak memory when it opens a database with
+    # a crafted -wal file. matrix-sdk-sqlite pins rusqlite 0.40, which needs
+    # libsqlite3-sys 0.38; the bot opens only its own files in /data. Drop this
+    # once matrix-sdk moves to rusqlite 0.41.
+    { id = "RUSTSEC-2026-0459", reason = "forced by matrix-sdk-sqlite; the bot opens only its own files" },
+]
 
 [licenses]
 allow = [
