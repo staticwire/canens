@@ -27,6 +27,9 @@ pub enum VoiceError {
     /// The room's power levels forbid the bot from calling.
     #[error("the bot is not allowed to join calls in this room")]
     Forbidden,
+    /// The room's power levels forbid the bot from opening a call.
+    #[error("the bot is not allowed to open a call in this room")]
+    SlotForbidden,
     /// The homeserver advertises no `LiveKit` focus.
     #[error("this homeserver offers no call service (LiveKit)")]
     NoFocus,

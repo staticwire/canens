@@ -25,7 +25,8 @@ use livekit::prelude::{LocalAudioTrack, LocalTrack, RtcAudioSource, TrackSource}
 use livekit::webrtc::audio_source::AudioSourceOptions;
 use livekit::webrtc::audio_source::native::NativeAudioSource;
 use matrix_rtc_call::{CallEnd, CallStatus};
-use matrix_rtc_call_sdk::{LiveKitCall, LiveKitCallOptions, Participant};
+use matrix_rtc_call_sdk::{LiveKitCall, LiveKitCallOptions, Participant, open_slot};
+use matrix_rtc_core::SlotEncryption;
 use matrix_rtc_core::compat::room_state::translate_state_memberships;
 use matrix_rtc_core::compat::{MembershipFormat, STATE_MEMBER_EVENT_TYPE, StateMemberEvent};
 use matrix_sdk::Client;
@@ -88,6 +89,32 @@ impl LiveKitTransport {
             .filter(|room| room.state() == matrix_sdk::RoomState::Joined)
             .ok_or(VoiceError::NotInRoom)
     }
+
+    /// Opens the room's call slot; the join that found it closed is retried.
+    async fn start_call(
+        &self,
+        joined: &matrix_sdk::Room,
+        room: &RoomKey,
+    ) -> Result<(), VoiceError> {
+        let encrypted = joined
+            .latest_encryption_state()
+            .await
+            .map_err(|err| {
+                tracing::warn!(room = room.as_str(), error = %err, "reading the encryption state failed");
+                VoiceError::Failed("could not connect to the call".to_owned())
+            })?
+            .is_encrypted();
+        let encryption = encrypted.then(|| SlotEncryption {
+            encryption_type: "m.per_member".to_owned(),
+            extra: std::collections::BTreeMap::default(),
+        });
+        open_slot(&self.client, room.as_str(), SLOT_ID, "m.call", encryption)
+            .await
+            .map_err(|err| {
+                tracing::warn!(room = room.as_str(), error = %err, "opening the call failed");
+                open_slot_error(&err.to_string())
+            })
+    }
 }
 
 #[async_trait]
@@ -105,10 +132,20 @@ impl VoiceTransport for LiveKitTransport {
             format: self.format.into(),
             ..LiveKitCallOptions::default()
         };
-        let call = LiveKitCall::join(&joined, options).await.map_err(|err| {
-            tracing::warn!(room = room.as_str(), error = %err, "joining the call failed");
-            join_error(&err.to_string())
-        })?;
+        let call = match LiveKitCall::join(&joined, options.clone()).await {
+            Ok(call) => call,
+            Err(err) if self.format == CallFormat::Msc && slot_is_closed(&err.to_string()) => {
+                self.start_call(&joined, room).await?;
+                LiveKitCall::join(&joined, options).await.map_err(|err| {
+                    tracing::warn!(room = room.as_str(), error = %err, "joining the call failed");
+                    join_error(&err.to_string())
+                })?
+            }
+            Err(err) => {
+                tracing::warn!(room = room.as_str(), error = %err, "joining the call failed");
+                return Err(join_error(&err.to_string()));
+            }
+        };
 
         let source = NativeAudioSource::new(
             AudioSourceOptions::default(),
@@ -376,6 +413,20 @@ fn join_error(text: &str) -> VoiceError {
     }
 }
 
+/// Whether the text of a failed join says the room's slot is closed.
+fn slot_is_closed(text: &str) -> bool {
+    text.contains("is not open in this room")
+}
+
+/// Maps the text of a failed `open_slot` to a user-safe error.
+fn open_slot_error(text: &str) -> VoiceError {
+    if text.contains("M_FORBIDDEN") {
+        VoiceError::SlotForbidden
+    } else {
+        VoiceError::Failed("could not open a call in this room".to_owned())
+    }
+}
+
 /// Counts live room-state call memberships of users other than `own_user` in
 /// the room's main call; `events` are whole `org.matrix.msc3401.call.member`
 /// state events.
@@ -511,6 +562,25 @@ mod tests {
         let delayed = "delayed events not supported by the homeserver: \
                        [403 / M_FORBIDDEN] Sending delayed events has been disallowed";
         assert!(matches!(join_error(delayed), VoiceError::Failed(_)));
+    }
+
+    #[test]
+    fn open_slot_errors_map_to_voice_errors() {
+        let forbidden = "MatrixRTC signalling failed: the server returned an error: \
+                         [403 / M_FORBIDDEN] You don't have permission to post that to the room.";
+        assert!(matches!(
+            open_slot_error(forbidden),
+            VoiceError::SlotForbidden
+        ));
+        let other = "MatrixRTC signalling failed: timed out https://hs.example.org token=secret";
+        let VoiceError::Failed(message) = open_slot_error(other) else {
+            panic!("expected Failed");
+        };
+        assert!(!message.contains("secret"));
+        assert!(slot_is_closed(
+            "slot 'm.call#room' is not open in this room"
+        ));
+        assert!(!slot_is_closed("M_FORBIDDEN"));
     }
 
     #[test]

@@ -51,6 +51,10 @@ pub(super) enum CallStep {
 const FORBIDDEN_HINT: &str = "Give the bot a power level that allows \
     `org.matrix.msc3401.call.member` state events.";
 
+/// Text of the reply when the bot may not open a call.
+const SLOT_FORBIDDEN_HINT: &str = "Give the bot a power level that allows \
+    `m.rtc.slot` state events.";
+
 /// Waits until `deadline`; never finishes without one.
 async fn until(deadline: Option<Instant>) {
     match deadline {
@@ -108,6 +112,7 @@ impl RoomActor {
         // An early return below drops the permit.
         let session = self.deps.voice.join(&self.room).await.map_err(|e| match e {
             VoiceError::Forbidden => FORBIDDEN_HINT.to_owned(),
+            VoiceError::SlotForbidden => SLOT_FORBIDDEN_HINT.to_owned(),
             VoiceError::Failed(_) => {
                 tracing::warn!(room = %self.room.as_str(), error = %e, "could not join the call");
                 "could not join the call; try again later".to_owned()
