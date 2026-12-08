@@ -4,6 +4,7 @@
 //! `CANENS_<SECTION>__<KEY>` environment variables, then `*_FILE` secrets.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -63,6 +64,15 @@ pub enum ConfigError {
         field: &'static str,
         message: String,
     },
+    /// The configuration file exists but cannot be used.
+    #[error("cannot read configuration file `{path}`: {reason}")]
+    ConfigFile { path: String, reason: String },
+    /// A `CANENS_*` environment variable is not valid UTF-8.
+    #[error("environment variable {var} is not valid UTF-8")]
+    NonUtf8Env { var: String },
+    /// A secret is empty or contains only whitespace.
+    #[error("secret given by {var} is empty")]
+    EmptySecret { var: String },
     /// A `*_FILE` secret could not be read.
     #[error("cannot read secret file `{path}` named by {var}: {reason}")]
     SecretFile {
@@ -249,22 +259,29 @@ impl Default for PathsConfig {
 #[allow(clippy::implicit_hasher)]
 pub fn load(path: Option<&Path>, env: &HashMap<String, String>) -> Result<Config, ConfigError> {
     let path = path.unwrap_or_else(|| Path::new(DEFAULT_CONFIG_PATH));
-    let mut figment = Figment::new().merge(Toml::file(path));
+    let mut figment = Figment::new();
+    if let Some(text) = read_config_file(path)? {
+        figment = figment.merge(Toml::string(&text));
+    }
     let mut known_secrets: Vec<String> = Vec::new();
 
     // Plain environment variables; `*_FILE` variables are handled below.
-    let mut entries: Vec<(String, String)> = env
+    let mut entries: Vec<(String, &String, &String)> = env
         .iter()
         .filter(|(k, _)| !k.ends_with("_FILE"))
         .filter_map(|(k, v)| {
             let rest = k.strip_prefix(ENV_PREFIX)?;
             let key = rest.to_ascii_lowercase().replace("__", ".");
-            (!key.is_empty() && !key.split('.').any(str::is_empty)).then(|| (key, v.clone()))
+            (!key.is_empty() && !key.split('.').any(str::is_empty)).then_some((key, k, v))
         })
         .collect();
     entries.sort();
-    for (key, value) in entries {
+    for (key, var, value) in entries {
+        let value = value.clone();
         if SECRET_KEYS.iter().any(|(s, k)| key == format!("{s}.{k}")) {
+            if value.trim().is_empty() {
+                return Err(ConfigError::EmptySecret { var: var.clone() });
+            }
             known_secrets.push(value.clone());
         }
         figment = figment.merge(Serialized::default(&key, env_value(&key, value)));
@@ -284,6 +301,9 @@ pub fn load(path: Option<&Path>, env: &HashMap<String, String>) -> Result<Config
             reason: e.kind().to_string(),
         })?;
         let content = content.trim().to_owned();
+        if content.is_empty() {
+            return Err(ConfigError::EmptySecret { var });
+        }
         known_secrets.push(content.clone());
         figment = figment.merge(Serialized::default(
             &format!("{section}.{key}"),
@@ -299,9 +319,52 @@ pub fn load(path: Option<&Path>, env: &HashMap<String, String>) -> Result<Config
 }
 
 /// Loads the configuration using the real process environment.
+///
+/// Only `CANENS_*` variables are read; one that is not valid UTF-8 is an
+/// error, while other variables are ignored whatever they contain.
 pub fn load_from_process(path: Option<&Path>) -> Result<Config, ConfigError> {
-    let env: HashMap<String, String> = std::env::vars().collect();
+    let env = env_from_os(std::env::vars_os())?;
     load(path, &env)
+}
+
+/// Keeps the `CANENS_*` variables of an OS environment as UTF-8 strings.
+fn env_from_os(
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+) -> Result<HashMap<String, String>, ConfigError> {
+    let mut env = HashMap::new();
+    for (name, value) in vars {
+        let lossy = name.to_string_lossy();
+        if !lossy.starts_with(ENV_PREFIX) {
+            continue;
+        }
+        let var = lossy.into_owned();
+        let (Ok(name), Ok(value)) = (name.into_string(), value.into_string()) else {
+            return Err(ConfigError::NonUtf8Env { var });
+        };
+        env.insert(name, value);
+    }
+    Ok(env)
+}
+
+/// Reads the configuration file. A missing file yields `None`; anything else
+/// that prevents reading it (a directory in its place, missing permissions)
+/// is an error naming the path.
+fn read_config_file(path: &Path) -> Result<Option<String>, ConfigError> {
+    let file_error = |reason: String| ConfigError::ConfigFile {
+        path: path.display().to_string(),
+        reason,
+    };
+    let metadata = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(file_error(e.kind().to_string())),
+    };
+    if !metadata.is_file() {
+        return Err(file_error("not a regular file".to_owned()));
+    }
+    std::fs::read_to_string(path)
+        .map(Some)
+        .map_err(|e| file_error(e.kind().to_string()))
 }
 
 fn env_value(key: &str, raw: String) -> Value {
@@ -376,20 +439,15 @@ fn validate(config: &Config) -> Result<(), ConfigError> {
             format!("must be 1 to {MAX_PREFIX_CHARS} non-whitespace characters"),
         ));
     }
-    for id in &config.admins {
-        UserId::parse(id.as_str())
-            .map_err(|_| validation("admins", "contains an invalid user id"))?;
-    }
-    for id in &config.invites.allow_users {
-        UserId::parse(id.as_str())
-            .map_err(|_| validation("invites.allow_users", "contains an invalid user id"))?;
-    }
+    // User ids in `admins` and `invites.allow_users` are validated while
+    // deserializing (`UserId` parses itself).
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::ffi::OsString;
     use std::io::Write;
 
     use super::*;
@@ -604,6 +662,103 @@ max_track_duration = "10m"
         pairs.push(("CANENS_ADMINS", r#"["not-a-user"]"#));
         let err = load(None, &env(&pairs)).unwrap_err();
         assert!(err.to_string().contains("admins"));
+    }
+
+    #[test]
+    fn invalid_invite_user_rejected() {
+        let mut pairs = minimal();
+        pairs.push(("CANENS_INVITES__ALLOW_USERS", r#"["garbage"]"#));
+        let err = load(None, &env(&pairs)).unwrap_err();
+        assert!(err.to_string().contains("invites.allow_users"), "{err}");
+    }
+
+    #[test]
+    fn empty_secret_from_env_rejected() {
+        let mut pairs = minimal();
+        pairs.retain(|(k, _)| *k != "CANENS_MATRIX__PASSWORD");
+        pairs.push(("CANENS_MATRIX__PASSWORD", "  "));
+        let err = load(None, &env(&pairs)).unwrap_err();
+        assert!(err.to_string().contains("CANENS_MATRIX__PASSWORD"), "{err}");
+    }
+
+    #[test]
+    fn empty_secret_file_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = write_file(&dir, "token", " \n");
+        let secret_path = secret.to_str().unwrap().to_owned();
+        let mut pairs = minimal();
+        pairs.retain(|(k, _)| *k != "CANENS_MATRIX__PASSWORD");
+        pairs.push(("CANENS_MATRIX__ACCESS_TOKEN_FILE", &secret_path));
+        let err = load(None, &env(&pairs)).unwrap_err();
+        assert!(
+            err.to_string().contains("CANENS_MATRIX__ACCESS_TOKEN_FILE"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn config_path_that_is_a_directory_rejected() {
+        // Docker creates a directory when the bind-mounted file is missing.
+        let dir = tempfile::tempdir().unwrap();
+        let err = load(Some(dir.path()), &env(&minimal())).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains(dir.path().to_str().unwrap()), "{msg}");
+        assert!(msg.contains("not a regular file"), "{msg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_config_file_rejected() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_file(&dir, "c.toml", "");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            // Running with privileges that ignore file modes.
+            return;
+        }
+        let err = load(Some(&path), &env(&minimal())).unwrap_err();
+        assert!(err.to_string().contains(path.to_str().unwrap()), "{err}");
+    }
+
+    #[test]
+    fn env_from_os_keeps_only_canens_variables() {
+        let vars = vec![
+            (OsString::from("PATH"), OsString::from("/usr/bin")),
+            (
+                OsString::from("CANENS_MATRIX__USER"),
+                OsString::from("@canens:example.org"),
+            ),
+        ];
+        let env = env_from_os(vars).unwrap();
+        assert_eq!(env.len(), 1);
+        assert_eq!(env["CANENS_MATRIX__USER"], "@canens:example.org");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_from_os_rejects_non_utf8_canens_value() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let vars = vec![
+            (
+                OsString::from("OTHER"),
+                OsString::from_vec(vec![0xff, 0xfe]),
+            ),
+            (
+                OsString::from("CANENS_MATRIX__PASSWORD"),
+                OsString::from_vec(vec![b's', 0xff]),
+            ),
+        ];
+        let err = env_from_os(vars).unwrap_err();
+        assert_eq!(
+            err,
+            ConfigError::NonUtf8Env {
+                var: "CANENS_MATRIX__PASSWORD".to_owned()
+            }
+        );
+        assert!(err.to_string().contains("CANENS_MATRIX__PASSWORD"));
     }
 
     #[test]
