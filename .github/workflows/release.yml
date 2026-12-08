@@ -1,7 +1,7 @@
 name: Release
 
-# release-please keeps a release pull request open with the version and the changelog collected
-# from the Conventional Commits on main. Merging it tags vX.Y.Z and creates the GitHub release.
+# release-please keeps a release pull request open with the version and the release notes of the
+# pull requests merged into main. Merging it tags vX.Y.Z and creates the GitHub release.
 on:
   push:
     branches: [main]
@@ -31,8 +31,8 @@ jobs:
       - id: release
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
-          config-file: release-please-config.json
-          manifest-file: .release-please-manifest.json
+          config-file: .github/release-please-config.json
+          manifest-file: .github/.release-please-manifest.json
 
   # Events caused by GITHUB_TOKEN start no workflows, so the pushes of release-please start neither
   # CI on the release branch nor image.yml on the new tag. This job dispatches them.

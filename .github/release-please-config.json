@@ -1,0 +1,22 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "packages": {
+    ".": {
+      "release-type": "simple",
+      "initial-version": "0.1.0",
+      "extra-files": [
+        "Cargo.toml",
+        {
+          "type": "toml",
+          "path": "Cargo.lock",
+          "jsonpath": "$.package[?(!@.source)].version"
+        }
+      ],
+      "changelog-type": "github",
+      "skip-changelog": true,
+      "bump-minor-pre-major": true,
+      "include-component-in-tag": false
+    }
+  },
+  "pull-request-header": ":robot: New release"
+}
