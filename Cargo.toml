@@ -35,6 +35,7 @@ matrix-sdk = { git = "https://github.com/matrix-org/matrix-rust-sdk", version = 
 matrix-sdk-ui = { git = "https://github.com/matrix-org/matrix-rust-sdk", version = "0.19.1", rev = "56bc59112822e7eb25943a95e02502855cdeef2d", default-features = false }
 matrix-rtc-call-sdk = { git = "https://github.com/element-hq/matrix-rust-rtc", version = "0.6.1", tag = "v0.6.1", features = ["livekit", "matrix-sdk"] }
 matrix-rtc-core = { git = "https://github.com/element-hq/matrix-rust-rtc", version = "0.6.1", tag = "v0.6.1" }
+matrix-rtc-call = { git = "https://github.com/element-hq/matrix-rust-rtc", version = "0.6.1", tag = "v0.6.1" }
 livekit = { version = "0.9.7", default-features = false, features = ["rustls-tls-native-roots", "rustls-tls-webpki-roots"] }
 
 # matrix-rust-sdk keeps these git pins in its own [patch] tables, which cargo does

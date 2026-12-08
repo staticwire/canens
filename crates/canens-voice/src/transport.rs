@@ -56,7 +56,7 @@ pub trait VoiceSession: Send {
     fn participants(&self) -> usize;
     /// Subscribes to call events.
     fn events(&self) -> broadcast::Receiver<VoiceEvent>;
-    /// Leaves the call.
+    /// Leaves the call. Emits no [`VoiceEvent`].
     async fn leave(self: Box<Self>) -> Result<(), VoiceError>;
 }
 

@@ -673,9 +673,14 @@ dependencies = [
  "canens-core",
  "canens-voice",
  "livekit",
+ "matrix-rtc-call",
+ "matrix-rtc-call-sdk",
  "matrix-rtc-core",
+ "matrix-sdk",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
