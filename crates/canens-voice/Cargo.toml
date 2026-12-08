@@ -1,6 +1,6 @@
 [package]
 name = "canens-voice"
-version = "0.0.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -15,8 +15,8 @@ fake = []
 
 [dependencies]
 async-trait.workspace = true
-canens-audio = { path = "../canens-audio", version = "0.0.0" }
-canens-core = { path = "../canens-core", version = "0.0.0" }
+canens-audio.workspace = true
+canens-core.workspace = true
 livekit.workspace = true
 matrix-rtc-call.workspace = true
 matrix-rtc-call-sdk.workspace = true

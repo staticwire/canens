@@ -1,6 +1,6 @@
 [package]
 name = "canens-providers"
-version = "0.0.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -11,8 +11,8 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
-canens-core = { path = "../canens-core", version = "0.0.0" }
-canens-net = { path = "../canens-net", version = "0.0.0" }
+canens-core.workspace = true
+canens-net.workspace = true
 percent-encoding = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 serde.workspace = true
