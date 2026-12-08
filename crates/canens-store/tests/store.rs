@@ -222,3 +222,77 @@ async fn playlist_name_validated() {
         assert!(matches!(err, StoreError::InvalidName), "{bad:?}");
     }
 }
+
+async fn file_store() -> (tempfile::TempDir, std::path::PathBuf, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("canens.db");
+    let store = Store::open(&path).await.unwrap();
+    (dir, path, store)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_saves_same_owner_all_succeed() {
+    let (_dir, _path, store) = file_store().await;
+    let owner = user("a");
+    let handles: Vec<_> = (0..20)
+        .map(|i| {
+            let (store, owner) = (store.clone(), owner.clone());
+            tokio::spawn(async move {
+                store
+                    .save_playlist(&owner, &format!("list{i}"), &tracks(3))
+                    .await
+            })
+        })
+        .collect();
+    for h in handles {
+        h.await.unwrap().unwrap();
+    }
+    assert_eq!(store.list_playlists(&owner).await.unwrap().len(), 20);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_saves_respect_playlist_cap() {
+    let (_dir, _path, store) = file_store().await;
+    let owner = user("a");
+    let handles: Vec<_> = (0..60)
+        .map(|i| {
+            let (store, owner) = (store.clone(), owner.clone());
+            tokio::spawn(async move {
+                store
+                    .save_playlist(&owner, &format!("list{i}"), &tracks(1))
+                    .await
+            })
+        })
+        .collect();
+    let (mut ok, mut limit) = (0, 0);
+    for h in handles {
+        match h.await.unwrap() {
+            Ok(()) => ok += 1,
+            Err(StoreError::Limit { .. }) => limit += 1,
+            Err(e) => panic!("unexpected error: {e:?}"),
+        }
+    }
+    assert_eq!((ok, limit), (50, 10));
+    assert_eq!(store.list_playlists(&owner).await.unwrap().len(), 50);
+}
+
+#[tokio::test]
+async fn corrupt_queue_json_is_a_json_error() {
+    let (_dir, path, store) = file_store().await;
+    let key = room("a");
+    store
+        .save_room(&key, &state(Queue::new(), false))
+        .await
+        .unwrap();
+    let raw =
+        sqlx::SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path))
+            .await
+            .unwrap();
+    sqlx::query("UPDATE rooms SET queue_json = 'not json' WHERE room_id = ?")
+        .bind(key.as_str())
+        .execute(&raw)
+        .await
+        .unwrap();
+    let err = store.load_room(&key).await.unwrap_err();
+    assert!(matches!(err, StoreError::Json(_)), "{err:?}");
+}

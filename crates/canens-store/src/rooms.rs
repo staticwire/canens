@@ -58,7 +58,7 @@ impl Store {
         let position_ms = i64::try_from(state.position.as_millis())
             .map_err(|_| StoreError::Corrupt("position_ms"))?;
         let updated_at = now_rfc3339()?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "INSERT INTO rooms \
              (room_id, queue_json, position_ms, volume, settings_json, was_playing, updated_at) \

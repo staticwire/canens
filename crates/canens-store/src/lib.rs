@@ -65,6 +65,8 @@ impl Store {
         // One connection only: every in-memory connection is its own database.
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
             .connect_with(options)
             .await?;
         Self::from_pool(pool).await
@@ -80,4 +82,26 @@ fn now_rfc3339() -> Result<String, StoreError> {
     OffsetDateTime::now_utc()
         .format(&Rfc3339)
         .map_err(|_| StoreError::Corrupt("timestamp"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::Store;
+
+    #[tokio::test]
+    async fn file_store_uses_wal_and_foreign_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("canens.db")).await.unwrap();
+        let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        let fk: i64 = sqlx::query_scalar("PRAGMA foreign_keys")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(mode, "wal");
+        assert_eq!(fk, 1);
+    }
 }

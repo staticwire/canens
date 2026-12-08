@@ -39,7 +39,7 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()?;
         let created_at = now_rfc3339()?;
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let existing: Option<i64> =
             sqlx::query_scalar("SELECT id FROM playlists WHERE owner = ? AND name = ?")
                 .bind(owner.as_str())
