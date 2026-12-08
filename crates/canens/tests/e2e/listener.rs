@@ -23,6 +23,7 @@ use matrix_sdk::ruma::events::room::history_visibility::{
 use matrix_sdk::ruma::events::room::message::{
     MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContent,
 };
+use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedUserId, UserId};
 use matrix_sdk::{Client, Room, RoomMemberships};
 use matrix_sdk_ui::sync_service::SyncService;
@@ -136,6 +137,15 @@ impl Listener {
     pub async fn create_room(&self, bot: &UserId) -> Result<Room> {
         let mut request = CreateRoomRequest::new();
         request.invite = vec![bot.to_owned()];
+        // As in rooms that Element Call sets up: every member may join a call.
+        request.power_level_content_override = Some(Raw::from_json_string(
+            serde_json::json!({
+                "events": {
+                    "org.matrix.msc3401.call.member": 0,
+                },
+            })
+            .to_string(),
+        )?);
         request.initial_state = vec![
             InitialStateEvent::with_empty_state_key(RoomHistoryVisibilityEventContent::new(
                 HistoryVisibility::Shared,
