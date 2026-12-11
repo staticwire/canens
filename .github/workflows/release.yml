@@ -19,45 +19,27 @@ jobs:
     if: github.repository_owner == 'staticwire'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    permissions:
-      contents: write # commits to the release branch, pushes the tag and creates the release
-      pull-requests: write # opens and updates the release pull request
-      issues: write # labels the release pull request
-    outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
-      pr: ${{ steps.release.outputs.pr }}
+    # The App key is a secret of environment release, whose branch rule admits runs on main and on
+    # v* tags, and deployment: false records no deployment for the job
+    environment:
+      name: release
+      deployment: false
+    # Every write to the repository goes through the token of the App
+    permissions: {}
     steps:
-      - id: release
-        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+      # Pull requests and tags of the App start workflows, those of the workflow token do not: CI runs
+      # on the release pull request without an approval, and the tag starts image.yml
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app-token
         with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-issues: write
+          permission-pull-requests: write
+
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          token: ${{ steps.app-token.outputs.token }}
           config-file: .github/release-please-config.json
           manifest-file: .github/.release-please-manifest.json
-
-  # Events caused by GITHUB_TOKEN start no workflows, so the pushes of release-please start neither
-  # CI on the release branch nor image.yml on the new tag. This job dispatches them.
-  dispatch:
-    name: dispatch
-    needs: release-please
-    if: needs.release-please.outputs.release_created == 'true' || needs.release-please.outputs.pr != ''
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      actions: write # dispatches ci.yml and image.yml
-    steps:
-      - name: Run CI on the release branch
-        if: needs.release-please.outputs.pr != ''
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          BRANCH: ${{ fromJSON(needs.release-please.outputs.pr).headBranchName }}
-        # This run is not attached to the pull request as a check; it is under the Actions tab
-        # (workflow CI, branch of the release pull request).
-        run: gh api "repos/$REPO/actions/workflows/ci.yml/dispatches" -f ref="$BRANCH"
-      - name: Publish the image of the tag
-        if: needs.release-please.outputs.release_created == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          TAG: ${{ needs.release-please.outputs.tag_name }}
-        run: gh api "repos/$REPO/actions/workflows/image.yml/dispatches" -f ref="$TAG"
