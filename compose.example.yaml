@@ -8,8 +8,8 @@
 #   docker compose exec canens canens doctor
 services:
   canens:
-    # `edge` follows the main branch; `latest` appears with the first release.
-    image: staticwire/canens:edge
+    # `latest` is the last release; `edge` follows the main branch.
+    image: staticwire/canens:latest
     restart: unless-stopped
     # Time to leave every call before Docker kills the bot (the default is 10 s).
     stop_grace_period: 30s
