@@ -28,14 +28,10 @@ docker run -d --name canens --restart unless-stopped \
   -e CANENS_MATRIX__HOMESERVER=https://matrix.example.org \
   -e CANENS_MATRIX__USER=@canens:example.org \
   -e CANENS_MATRIX__PASSWORD_FILE=/run/secrets/matrix_password \
-  staticwire/canens:edge
+  staticwire/canens:latest
 ```
 
-The `edge` tag follows the main branch; `latest` appears with the first
-release (v0.1.0). The named volume `canens-data` is initialised from the image,
-so it is writable by the container user. To keep the state in a host directory
-instead, create it and hand it to uid 10001 first
-(`mkdir data && sudo chown 10001:10001 data`), then use `-v "$PWD/data:/data"`.
+The `latest` tag is the last release, and `edge` follows the main branch. The named volume `canens-data` is initialized from the image, so it is writable by the container user. To keep the state in a host directory instead, create it and hand it to uid 10001 first (`mkdir data && sudo chown 10001:10001 data`), then use `-v "$PWD/data:/data"`.
 
 The same setup as Docker Compose is in [compose.example.yaml](compose.example.yaml).
 Optionally mount a config file at `/config/canens.toml` (see
@@ -72,7 +68,7 @@ it found and the audio levels, and exits non-zero if the link does not play:
 
 ```sh
 docker run --rm --read-only --tmpfs /tmp:exec \
-  staticwire/canens:edge probe https://radio.example.org/stream
+  staticwire/canens:latest probe https://radio.example.org/stream
 ```
 
 `--seconds` sets how much audio to decode. It needs no Matrix account; pass the
