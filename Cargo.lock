@@ -539,7 +539,7 @@ checksum = "7354288c522e7e980fafd2075d63d1285794c3a6a16cdd492f189ea406e5f18b"
 
 [[package]]
 name = "canens"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -581,7 +581,7 @@ dependencies = [
 
 [[package]]
 name = "canens-api"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "axum",
  "http-body-util",
@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "canens-audio"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -609,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "canens-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "humantime-serde",
  "proptest",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "canens-matrix"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "canens-core",
  "futures-util",
@@ -639,7 +639,7 @@ dependencies = [
 
 [[package]]
 name = "canens-net"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "axum",
  "proptest",
@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "canens-providers"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "canens-store"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "canens-core",
  "serde_json",
@@ -683,7 +683,7 @@ dependencies = [
 
 [[package]]
 name = "canens-voice"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "canens-audio",
