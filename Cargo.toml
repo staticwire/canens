@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0" # x-release-please-version
+version = "0.1.1" # x-release-please-version
 edition = "2024"
 license = "AGPL-3.0-or-later"
 # Keep in step with rust-toolchain.toml and the builder image in docker/Dockerfile.
@@ -42,14 +42,14 @@ livekit = { version = "0.9.7", default-features = false, features = ["rustls-tls
 
 # Workspace crates; release-please sets their version on every release.
 # x-release-please-start-version
-canens-api = { path = "crates/canens-api", version = "0.1.0" }
-canens-audio = { path = "crates/canens-audio", version = "0.1.0" }
-canens-core = { path = "crates/canens-core", version = "0.1.0" }
-canens-matrix = { path = "crates/canens-matrix", version = "0.1.0" }
-canens-net = { path = "crates/canens-net", version = "0.1.0" }
-canens-providers = { path = "crates/canens-providers", version = "0.1.0" }
-canens-store = { path = "crates/canens-store", version = "0.1.0" }
-canens-voice = { path = "crates/canens-voice", version = "0.1.0" }
+canens-api = { path = "crates/canens-api", version = "0.1.1" }
+canens-audio = { path = "crates/canens-audio", version = "0.1.1" }
+canens-core = { path = "crates/canens-core", version = "0.1.1" }
+canens-matrix = { path = "crates/canens-matrix", version = "0.1.1" }
+canens-net = { path = "crates/canens-net", version = "0.1.1" }
+canens-providers = { path = "crates/canens-providers", version = "0.1.1" }
+canens-store = { path = "crates/canens-store", version = "0.1.1" }
+canens-voice = { path = "crates/canens-voice", version = "0.1.1" }
 # x-release-please-end
 
 # matrix-rust-sdk keeps these git pins in its own [patch] tables, which cargo does
