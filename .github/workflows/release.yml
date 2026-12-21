@@ -1,7 +1,8 @@
 name: Release
 
 # release-please keeps a release pull request open with the version and the release notes of the
-# pull requests merged into main. Merging it tags vX.Y.Z and creates the GitHub release.
+# pull requests merged into main. Merging it tags vX.Y.Z and creates a draft GitHub release, which
+# the notes job edits and publishes.
 on:
   push:
     branches: [main]
@@ -38,8 +39,193 @@ jobs:
           permission-issues: write
           permission-pull-requests: write
 
-      - uses: googleapis/release-please-action@21a2b05a5faf3c5fea4996318c611f7d506ce848 # v5.0.1
+      - uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5.0.2
         with:
           token: ${{ steps.app-token.outputs.token }}
           config-file: .github/release-please-config.json
           manifest-file: .github/.release-please-manifest.json
+
+  # release-please creates the release as a draft; this job edits its notes and publishes it
+  notes:
+    name: notes
+    needs: release-please
+    if: github.repository_owner == 'staticwire'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # edits and publishes the draft release
+      actions: read # finds the run of a draft that no run published
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Only the run of the release commit publishes its release; a rerun of that run finds the
+      # draft again
+      - name: Find the draft release
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          version=$(jq -r '.["."]' .github/.release-please-manifest.json)
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::The manifest holds no version: $version"
+            exit 1
+          fi
+          # commits/<ref> would also take a branch of that name; annotated tags point at a tag object
+          if ! ref=$(gh api "repos/$REPO/git/ref/tags/v$version" --jq '.object.type + " " + .object.sha'); then
+            echo "v$version has no tag yet"
+            exit 0
+          fi
+          read -r type tag_sha <<<"$ref"
+          if [[ "$type" == tag ]]; then
+            tag_sha=$(gh api "repos/$REPO/git/tags/$tag_sha" --jq .object.sha)
+          fi
+          if [[ "$tag_sha" != "$SHA" ]]; then
+            draft=$(gh release view "v$version" -R "$REPO" --json isDraft --jq .isDraft)
+            if [[ "$draft" == true ]]; then
+              run=$(gh run list -R "$REPO" --workflow release.yml --commit "$tag_sha" --json url --jq '.[0].url // ""')
+              echo "::error::v$version is a draft of the commit $tag_sha; rerun all jobs of ${run:-the run of 'release.yml' on that commit} to publish it"
+              exit 1
+            fi
+            echo "v$version is no release of this commit"
+            exit 0
+          fi
+          # gh edits the first draft of a tag, and release-please creates the release again when a
+          # run stops between the release and the label of the release PR
+          ids=$(gh api "repos/$REPO/releases?per_page=100" --paginate --jq ".[] | select(.draft and .tag_name == \"v$version\") | .id")
+          if [[ "$ids" == *$'\n'* ]]; then
+            echo "::error::More than one draft release carries the tag v$version; delete all drafts of v$version but one, then rerun the job"
+            exit 1
+          fi
+          draft=$(gh release view "v$version" -R "$REPO" --json isDraft --jq .isDraft)
+          if [[ "$draft" != true ]]; then
+            echo "v$version is published"
+            exit 0
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+
+      # release-please heads breaking changes with a line of text, and GitHub frames an alert block in
+      # the color of its type
+      - name: Mark the breaking changes in the notes
+        if: steps.find.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ steps.find.outputs.version }}
+        run: |
+          notes=$(gh release view "v$VERSION" -R "$REPO" --json body --jq .body)
+          file=$(mktemp)
+          printf '%s\n' "$notes" | awk '
+            # Quotes the lines of the section, and the blank lines after it end the alert
+            function flush(   last, i) {
+              for (last = count; last > 0 && lines[last] == ""; last--) {}
+              for (i = 1; i <= last; i++) {
+                print (lines[i] == "" ? ">" : "> " lines[i])
+              }
+              for (i = last + 1; i <= count; i++) {
+                print ""
+              }
+              inside = count = 0
+            }
+            $0 == "### ⚠ BREAKING CHANGES" {
+              print "> [!WARNING]"
+              print "> **Breaking changes**"
+              inside = 1
+              next
+            }
+            inside && /^#/ { flush() }
+            inside { lines[++count] = $0; next }
+            { print }
+            END { if (inside) flush() }
+          ' >"$file"
+          edited=$(<"$file")
+          if [[ "$edited" != "$notes" ]]; then
+            gh release edit "v$VERSION" -R "$REPO" --notes-file "$file"
+          fi
+
+      # GitHub shows the users that the notes mention under Contributors, and release-please names no
+      # author, so each pull request and the New Contributors section come from the notes GitHub generates
+      - name: Name the authors in the notes
+        if: steps.find.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ steps.find.outputs.version }}
+        run: |
+          notes=$(gh release view "v$VERSION" -R "$REPO" --json body --jq .body)
+          if ! previous=$(gh api "repos/$REPO/releases/latest" --jq .tag_name) ||
+            ! generated=$(gh api -X POST "repos/$REPO/releases/generate-notes" -f tag_name="v$VERSION" -f previous_tag_name="$previous" --jq .body); then
+            echo "::warning::GitHub generated no notes for v$VERSION, so its notes name no authors"
+            exit 0
+          fi
+          file=$(mktemp)
+          generated_file=$(mktemp)
+          notes_file=$(mktemp)
+          printf '%s\n' "$generated" >"$generated_file"
+          printf '%s\n' "$notes" >"$notes_file"
+          awk -v repo="$REPO" '
+            FNR == NR {
+              if (match($0, / by @[A-Za-z0-9-]+(\[bot\])? in [^ ]+\/pull\/[0-9]+$/)) {
+                entry = substr($0, RSTART + 5)
+                number = entry
+                sub(/.*\/pull\//, "", number)
+                author[number] = substr(entry, 1, index(entry, " in ") - 1)
+                link[number] = substr(entry, index(entry, " in ") + 4)
+              }
+              if ($0 == "## New Contributors") {
+                section = 1
+              } else if ($0 == "") {
+                section = 0
+              }
+              if (section) {
+                first = first $0 "\n"
+              }
+              next
+            }
+            $0 == "## New Contributors" { first = "" }
+            # The pull request of a squash commit is the last reference that the commit link or the line end
+            # follows, since its title comes first and can hold text of that form
+            {
+              at = 0
+              rest = $0
+              while (match(rest, / \(\[#[0-9]+\]\([^)]*\)\)( \(\[[0-9a-f]+\]\([^)]*\)\)|$)/)) {
+                at += RSTART
+                rest = substr(rest, RSTART + 1)
+              }
+            }
+            at {
+              head = substr($0, 1, at - 1)
+              tail = substr($0, at)
+              number = tail
+              sub(/^ \(\[#/, "", number)
+              sub(/\].*/, "", number)
+              target = tail
+              sub(/^ \(\[#[0-9]+\]\(/, "", target)
+              sub(/\).*/, "", target)
+              sub(/^ \(\[#[0-9]+\]\([^)]*\)\)/, "", tail)
+              if (number in author && target == "https://github.com/" repo "/issues/" number) {
+                $0 = head " by @" author[number] " in " link[number] tail
+              }
+            }
+            { print }
+            END {
+              if (first != "") {
+                printf "\n%s", first
+              }
+            }
+          ' "$generated_file" "$notes_file" >"$file"
+          edited=$(<"$file")
+          if [[ "$edited" != "$notes" ]]; then
+            gh release edit "v$VERSION" -R "$REPO" --notes-file "$file"
+          fi
+
+      - name: Publish the release
+        if: steps.find.outputs.version != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ steps.find.outputs.version }}
+        run: gh release edit "v$VERSION" -R "$REPO" --draft=false
