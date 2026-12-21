@@ -19,8 +19,8 @@ use canens::room::{
 use canens_audio::{AudioSink, DriverConfig, FfmpegConfig, StreamSource, Timeouts};
 use canens_core::stream::{StreamInput, StreamSpec};
 use canens_core::{
-    Actor, Command, DropReason, Limits, PERMS_EVENT_TYPE, Repeat, Reply, RoomKey, RoomRules,
-    Source, TrackRef, UserId,
+    Actor, Command, DropReason, Limits, LoginService, PERMS_EVENT_TYPE, Repeat, Reply, RoomKey,
+    RoomRules, Source, TrackRef, UserId,
 };
 use canens_providers::{
     Item, Provider, ProviderError, ProviderHealth, Registry, ResolveLimits, Resolved,
@@ -237,11 +237,6 @@ impl Chat for RecordingChat {
         self.log.lock().unwrap().push(Said::Notice(reply));
     }
 
-    async fn direct(&self, _user: &UserId, reply: Reply) -> bool {
-        self.log.lock().unwrap().push(Said::Notice(reply));
-        true
-    }
-
     async fn set_rules(&self, _room: &RoomKey, rules: &RoomRules) -> Result<(), RulesWriteError> {
         if self.forbid_rules.load(Ordering::SeqCst) {
             return Err(RulesWriteError::Forbidden);
@@ -447,6 +442,7 @@ impl TestRoom {
                 actor: actor.clone(),
                 rules,
                 command,
+                private: false,
             })
             .await
             .unwrap();
@@ -559,6 +555,31 @@ async fn moderator_can() {
     let reply = room.ask("e2", &moderator("mod"), Command::Skip(None)).await;
     assert_eq!(reply, Reply::Done);
     assert_eq!(room.current_title("e3").await, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn login_answers_nobody_who_may_not_run_it() {
+    let room = TestRoom::start().await;
+    let youtube = Command::Login(Some(LoginService::Youtube));
+    room.send("e1", &moderator("mod"), youtube).await;
+    room.ask("e2", &moderator("mod"), Command::Help(None)).await;
+    assert!(!room.chat.has_reply("e1"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn login_in_a_shared_room_points_to_a_direct_chat() {
+    let room = TestRoom::start().await;
+    let admin = Actor {
+        is_bot_admin: true,
+        ..member("admin")
+    };
+    let reply = room
+        .ask("e1", &admin, Command::Login(Some(LoginService::Youtube)))
+        .await;
+    assert_eq!(
+        reply,
+        Reply::Notice("Send this command to me in a direct chat.".to_owned())
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1122,6 +1143,7 @@ impl Rig {
             event_id: event.to_owned(),
             actor: moderator("alice"),
             rules: RoomRules::default(),
+            private: false,
             command: Ok(command),
         }
     }

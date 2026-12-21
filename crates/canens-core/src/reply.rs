@@ -266,6 +266,13 @@ pub enum Reply {
     Help(String),
     /// A plain informational message.
     Notice(String),
+    /// Address of a sign-in page.
+    SignIn {
+        /// Name of the service, such as `YouTube`.
+        service: String,
+        /// Address of the page.
+        url: String,
+    },
 }
 
 #[cfg(test)]

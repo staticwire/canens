@@ -136,7 +136,23 @@ pub fn render(reply: &Reply) -> Rendered {
                 reaction: None,
             }
         }
+        Reply::SignIn { service, url } => render_sign_in(service, url),
     }
+}
+
+fn render_sign_in(service: &str, url: &str) -> Rendered {
+    let title = format!("Sign in to {service} within 15 minutes.");
+    let mut d = Doc::default();
+    d.line(title.clone(), format!("<b>{}</b>", escape_html(&title)));
+    d.text("");
+    let url_html = escape_html(url);
+    d.line(
+        url.to_owned(),
+        format!("<a href=\"{url_html}\">{url_html}</a>"),
+    );
+    d.text("");
+    d.text("The address is on the bot host.");
+    d.finish()
 }
 
 fn simple(text: &str) -> Rendered {

@@ -131,7 +131,11 @@ impl RoomActor {
                     actor,
                     rules,
                     command,
-                })) => self.command(&event_id, &actor, &rules, command).await,
+                    private,
+                })) => {
+                    self.command(&event_id, &actor, &rules, command, private)
+                        .await;
+                }
                 // The resolver task lives as long as the actor, so its end
                 // means the actor is going away too.
                 Step::Msg(Some(RoomMsg::Shutdown) | None) | Step::Resolved(None) => break,

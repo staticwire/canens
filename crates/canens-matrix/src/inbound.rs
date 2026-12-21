@@ -34,6 +34,8 @@ pub struct Incoming {
     pub actor: Actor,
     /// Room rules from the state event; default when missing or invalid.
     pub rules: RoomRules,
+    /// Nobody but the bot and the sender has joined or been invited to the room.
+    pub private: bool,
     /// The parsed command or the reason it could not be parsed.
     pub command: Result<Command, ParseError>,
 }
@@ -441,6 +443,7 @@ async fn handle(ev: OriginalSyncRoomMessageEvent, room: Room, st: &HandlerState)
             power_level: power,
         },
         rules: rules_from_json(rules_raw.as_deref()),
+        private: room.active_members_count() <= 2,
         command,
     };
     // A closed channel means shutdown: drop the message. A full one makes

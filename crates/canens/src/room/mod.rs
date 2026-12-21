@@ -50,6 +50,8 @@ pub enum RoomMsg {
         rules: RoomRules,
         /// The command.
         command: Command,
+        /// Nobody but the bot and the sender is in the room.
+        private: bool,
     },
     /// Leave the call and stop the actor.
     Shutdown,

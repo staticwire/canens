@@ -69,8 +69,8 @@ pub enum Command {
     Settings(Option<String>, Option<String>),
     /// Inspect or change room permission rules.
     Perm(Vec<String>),
-    /// Sign the bot in to a service on a web page.
-    Login(LoginService),
+    /// Sign the bot in to a service on a web page; `None` when the service is missing or unknown.
+    Login(Option<LoginService>),
     /// Show help, optionally for one topic.
     Help(Option<String>),
 }
@@ -234,11 +234,10 @@ fn parse_command(text: &str) -> Result<Command, ParseError> {
             arg.split_whitespace().map(str::to_owned).collect(),
         )),
         "help" => Ok(Command::Help(opt(arg))),
-        "login" => match arg.to_lowercase().as_str() {
-            "" => Err(ParseError::MissingArg("service")),
-            "youtube" => Ok(Command::Login(LoginService::Youtube)),
-            _ => Err(bad("service", "the services are: youtube")),
-        },
+        "login" => Ok(Command::Login(match arg.to_lowercase().as_str() {
+            "youtube" => Some(LoginService::Youtube),
+            _ => None,
+        })),
         _ => Err(ParseError::Unknown(word.to_owned())),
     }
 }
@@ -424,7 +423,7 @@ pub const COMMANDS: &[CommandInfo] = &[
         "login",
         &[],
         "<youtube>",
-        "sign the bot in to a service",
+        "sign the bot in to a service, in a direct chat",
         "bot admins",
     ),
 ];
@@ -659,10 +658,10 @@ mod tests {
     fn parses_login() {
         assert_eq!(
             p("!login YouTube"),
-            Ok(Command::Login(LoginService::Youtube))
+            Ok(Command::Login(Some(LoginService::Youtube)))
         );
-        assert_eq!(p("!login"), Err(ParseError::MissingArg("service")));
-        assert!(p("!login spotify").is_err());
+        assert_eq!(p("!login"), Ok(Command::Login(None)));
+        assert_eq!(p("!login spotify"), Ok(Command::Login(None)));
     }
 
     #[test]

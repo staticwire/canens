@@ -207,6 +207,7 @@ impl Router {
             actor,
             rules,
             command,
+            private,
         } = msg;
         tracing::debug!(room = %room.as_str(), event = %event_id, "dispatching a command");
         let command = match command {
@@ -233,6 +234,7 @@ impl Router {
             actor,
             rules,
             command,
+            private,
         });
         match sent {
             Ok(()) => {}
