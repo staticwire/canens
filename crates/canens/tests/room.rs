@@ -578,7 +578,7 @@ async fn login_in_a_shared_room_points_to_a_direct_chat() {
         .await;
     assert_eq!(
         reply,
-        Reply::Notice("Send this command to me in a direct chat.".to_owned())
+        Reply::Notice("Send this command to me in an encrypted direct chat.".to_owned())
     );
 }
 

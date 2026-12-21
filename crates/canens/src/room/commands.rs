@@ -206,7 +206,9 @@ impl RoomActor {
     /// goes only to a room where nobody but the bot and the sender can read it.
     async fn login(&self, service: Option<LoginService>, private: bool) -> Reply {
         if !private {
-            return Reply::Notice("Send this command to me in a direct chat.".to_owned());
+            return Reply::Notice(
+                "Send this command to me in an encrypted direct chat.".to_owned(),
+            );
         }
         let Some(LoginService::Youtube) = service else {
             return Reply::Failed("name the service: youtube".to_owned());

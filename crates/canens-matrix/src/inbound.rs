@@ -12,6 +12,8 @@ use canens_core::{
 use futures_util::StreamExt;
 use matrix_sdk::event_handler::Ctx;
 use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
+use matrix_sdk::ruma::events::room::history_visibility::HistoryVisibility;
+use matrix_sdk::ruma::events::room::join_rules::JoinRule;
 use matrix_sdk::ruma::events::room::member::MembershipState;
 use matrix_sdk::ruma::events::room::message::{
     MessageType, OriginalSyncRoomMessageEvent, Relation,
@@ -34,7 +36,7 @@ pub struct Incoming {
     pub actor: Actor,
     /// Room rules from the state event; default when missing or invalid.
     pub rules: RoomRules,
-    /// Nobody but the bot and the sender has joined or been invited to the room.
+    /// Nobody but the bot and the sender can read the room, now or later.
     pub private: bool,
     /// The parsed command or the reason it could not be parsed.
     pub command: Result<Command, ParseError>,
@@ -443,7 +445,7 @@ async fn handle(ev: OriginalSyncRoomMessageEvent, room: Room, st: &HandlerState)
             power_level: power,
         },
         rules: rules_from_json(rules_raw.as_deref()),
-        private: room.active_members_count() <= 2,
+        private: is_private(&room),
         command,
     };
     // A closed channel means shutdown: drop the message. A full one makes
@@ -455,6 +457,18 @@ async fn handle(ev: OriginalSyncRoomMessageEvent, room: Room, st: &HandlerState)
     };
     tracing::warn!("the command queue is full; the sync waits for the router");
     let _ = st.tx.send(incoming).await;
+}
+
+/// Nobody but the bot and the sender can read the room, now or later: no other member,
+/// entry by invitation only, end-to-end encryption, and history hidden from later members.
+fn is_private(room: &Room) -> bool {
+    room.active_members_count() <= 2
+        && matches!(room.join_rule(), Some(JoinRule::Invite))
+        && room.encryption_state().is_encrypted()
+        && matches!(
+            room.history_visibility(),
+            Some(HistoryVisibility::Joined | HistoryVisibility::Invited)
+        )
 }
 
 #[cfg(test)]
