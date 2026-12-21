@@ -25,6 +25,7 @@ use canens::config::{self, Config, DEFAULT_CONFIG_PATH, LogFormat, MembershipFor
 use canens::room::{MatrixChat, PlaybackSettings, RoomDeps, RoomDepsFactory, RoomMetrics, Router};
 use canens::secret::Secret;
 use canens::sources::{self, RegistrySource};
+use canens::youtube::YoutubeSignIn;
 
 use crate::{doctor, probe};
 
@@ -116,6 +117,12 @@ async fn run(config_path: &Path) -> Result<()> {
     let health = Health::default();
     let metrics = Metrics::new(env!("CARGO_PKG_VERSION"));
     let room_metrics = RoomMetrics::new(&metrics);
+    let youtube = YoutubeSignIn::new(
+        &cfg.youtube,
+        sources::youtube_cookie_file(&cfg.sources()),
+        cfg.http.bind.port(),
+    );
+    let youtube_routes = youtube.router();
     let listener = tokio::net::TcpListener::bind(cfg.http.bind)
         .await
         .with_context(|| format!("binding {}", cfg.http.bind))?;
@@ -128,7 +135,7 @@ async fn run(config_path: &Path) -> Result<()> {
     let http_health = health.clone();
     let (server_done, mut server_ended) = oneshot::channel::<()>();
     let server = tokio::spawn(async move {
-        let served = axum::serve(listener, router(http_health, metrics))
+        let served = axum::serve(listener, router(http_health, metrics).merge(youtube_routes))
             .with_graceful_shutdown(async {
                 let _ = http_stopped.await;
             })
@@ -136,7 +143,15 @@ async fn run(config_path: &Path) -> Result<()> {
         let _ = server_done.send(());
         served
     });
-    let result = run_bot(&cfg, store, &health, room_metrics, &mut server_ended).await;
+    let result = run_bot(
+        &cfg,
+        store,
+        &health,
+        room_metrics,
+        youtube,
+        &mut server_ended,
+    )
+    .await;
     health.set_ready(false);
     let _ = stop_http.send(());
     match server.await {
@@ -154,6 +169,7 @@ async fn run_bot(
     store: Store,
     health: &Health,
     room_metrics: RoomMetrics,
+    youtube: YoutubeSignIn,
     server_ended: &mut oneshot::Receiver<()>,
 ) -> Result<()> {
     let stop = shutdown_signal();
@@ -182,7 +198,7 @@ async fn run_bot(
     };
     tracing::info!(?recovery, "encryption recovery is ready");
 
-    let deps = room_deps(cfg, &client, store, room_metrics);
+    let deps = room_deps(cfg, &client, store, room_metrics, youtube);
     let mut router = Router::new(RoomDepsFactory::new(deps));
     tokio::select! {
         _ = router.preload_settings() => {}
@@ -319,6 +335,7 @@ fn room_deps(
     client: &canens_matrix::Client,
     store: Store,
     metrics: RoomMetrics,
+    youtube: YoutubeSignIn,
 ) -> RoomDeps {
     let sources_cfg = cfg.sources();
     let registry = Arc::new(sources::registry(&sources_cfg));
@@ -344,6 +361,7 @@ fn room_deps(
         },
         calls: Arc::new(Semaphore::new(cfg.playback.max_active_calls)),
         metrics,
+        youtube: Some(youtube),
     }
 }
 

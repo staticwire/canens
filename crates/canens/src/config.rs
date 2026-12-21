@@ -40,11 +40,12 @@ const SECRET_KEYS: [(&str, &str); 6] = [
 /// Environment keys (lowercase, dotted) whose values are parsed as
 /// TOML-like structured values. Everything else is kept as a plain string, so
 /// a numeric-looking password stays a string.
-const STRUCTURED_KEYS: [&str; 8] = [
+const STRUCTURED_KEYS: [&str; 9] = [
     "admins",
     "invites.allow_users",
     "invites.allow_servers",
     "youtube.enabled",
+    "youtube.chromium_sandbox",
     "http_source.enabled",
     "http_source.allow_private_networks",
     "playback.default_volume",
@@ -227,6 +228,10 @@ pub struct YoutubeConfig {
     /// Time limit for obtaining the stream of a track.
     #[serde(with = "humantime_serde")]
     pub stream_timeout: Duration,
+    /// Chromium program of the sign-in page.
+    pub chromium: PathBuf,
+    /// Chromium's sandbox; containers without user namespaces need it off.
+    pub chromium_sandbox: bool,
 }
 
 impl Default for YoutubeConfig {
@@ -238,6 +243,8 @@ impl Default for YoutubeConfig {
             po_token: None,
             resolve_timeout: Duration::from_secs(60),
             stream_timeout: Duration::from_secs(30),
+            chromium: PathBuf::from("chromium"),
+            chromium_sandbox: true,
         }
     }
 }

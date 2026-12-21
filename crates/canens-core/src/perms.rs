@@ -153,6 +153,8 @@ pub enum Need {
     None,
     /// A single permission.
     Perm(Permission),
+    /// A bot admin from configuration; room rules do not grant it.
+    BotAdmin,
     /// `own` suffices when the actor owns every affected track, otherwise `all`.
     OwnOrAll {
         /// Permission sufficient when only the actor's own tracks are affected.
@@ -165,12 +167,15 @@ pub enum Need {
     },
 }
 
-/// The actor lacks a permission.
+/// The actor lacks what an operation requires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("permission denied: missing `{}`", .missing.as_str())]
-pub struct Denied {
-    /// The permission that was missing.
-    pub missing: Permission,
+pub enum Denied {
+    /// A permission is missing.
+    #[error("permission denied: missing `{}`", .0.as_str())]
+    Missing(Permission),
+    /// Only bot admins may do this.
+    #[error("permission denied: only bot admins can do this")]
+    NotBotAdmin,
 }
 
 /// Returns whether `actor` holds `perm` under `rules`.
@@ -213,12 +218,14 @@ pub fn check(actor: &Actor, need: &Need, rules: &RoomRules) -> Result<(), Denied
         if allowed(actor, perm, rules) {
             Ok(())
         } else {
-            Err(Denied { missing: perm })
+            Err(Denied::Missing(perm))
         }
     };
     match need {
         Need::None => Ok(()),
         Need::Perm(perm) => require(*perm),
+        Need::BotAdmin if actor.is_bot_admin => Ok(()),
+        Need::BotAdmin => Err(Denied::NotBotAdmin),
         Need::OwnOrAll { own, all, owners } => {
             if owners.iter().all(|o| o == &actor.user) && allowed(actor, *own, rules) {
                 Ok(())
@@ -489,7 +496,7 @@ mod tests {
             &RoomRules::default(),
         )
         .unwrap_err();
-        assert_eq!(err.missing, Permission::Settings);
+        assert_eq!(err, Denied::Missing(Permission::Settings));
         assert!(err.to_string().contains("settings"));
     }
 
@@ -515,9 +522,7 @@ mod tests {
         let need = own_or_all(&[&a.user, &b]);
         assert_eq!(
             check(&a, &need, &RoomRules::default()),
-            Err(Denied {
-                missing: Permission::QueueManageAll
-            })
+            Err(Denied::Missing(Permission::QueueManageAll))
         );
     }
 
@@ -540,9 +545,7 @@ mod tests {
         )]);
         assert_eq!(
             check(&a, &need, &r),
-            Err(Denied {
-                missing: Permission::QueueManageAll
-            })
+            Err(Denied::Missing(Permission::QueueManageAll))
         );
     }
 

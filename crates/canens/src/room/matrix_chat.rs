@@ -3,7 +3,7 @@
 //! The room chat on top of the Matrix outbox.
 
 use async_trait::async_trait;
-use canens_core::{Reply, RoomKey, RoomRules};
+use canens_core::{Reply, RoomKey, RoomRules, UserId};
 use canens_matrix::{MatrixError, Outbox, render};
 
 use super::ports::{Chat, RulesWriteError};
@@ -24,6 +24,16 @@ impl Chat for MatrixChat {
     async fn notice(&self, room: &RoomKey, reply: Reply) {
         if let Err(e) = self.0.notice(room, &render(&reply)).await {
             tracing::warn!(room = %room.as_str(), error = %e, "sending a notice failed");
+        }
+    }
+
+    async fn direct(&self, user: &UserId, reply: Reply) -> bool {
+        match self.0.direct(user.as_str(), &render(&reply)).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(error = %e, "sending a direct message failed");
+                false
+            }
         }
     }
 

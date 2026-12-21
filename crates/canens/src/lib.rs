@@ -6,3 +6,4 @@ pub mod config;
 pub mod room;
 pub mod secret;
 pub mod sources;
+pub mod youtube;

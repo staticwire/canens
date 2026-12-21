@@ -44,11 +44,15 @@ FROM debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672
 # Layer 1: runtime packages, unprivileged user, directories.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates sqlite3 tini \
+       chromium xvfb fonts-liberation \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 canens \
     && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /data --shell /usr/sbin/nologin canens \
     && mkdir -p /data /config /cache \
     && chown 10001:10001 /data /config /cache
+
+# Chromium of the YouTube sign-in opens Google and YouTube addresses only.
+COPY docker/chromium-policy.json /etc/chromium/policies/managed/canens.json
 
 # Layer 2: FFmpeg and ffprobe, with the licenses of the bundled tools.
 COPY --from=tools /usr/local/bin/ffmpeg /usr/local/bin/ffprobe /usr/local/bin/
@@ -66,6 +70,8 @@ COPY --from=tools /usr/local/bin/yt-dlp /usr/local/bin/yt-dlp
 # The root filesystem is read-only at runtime: send yt-dlp and Deno caches to
 # /tmp (mount it as tmpfs with exec, yt-dlp unpacks itself there).
 ENV XDG_CACHE_HOME=/tmp/cache DENO_DIR=/tmp/cache/deno
+# Containers lack the user namespaces that the Chromium sandbox needs.
+ENV CANENS_YOUTUBE__CHROMIUM_SANDBOX=false
 
 USER 10001:10001
 WORKDIR /data

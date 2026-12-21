@@ -237,6 +237,11 @@ impl Chat for RecordingChat {
         self.log.lock().unwrap().push(Said::Notice(reply));
     }
 
+    async fn direct(&self, _user: &UserId, reply: Reply) -> bool {
+        self.log.lock().unwrap().push(Said::Notice(reply));
+        true
+    }
+
     async fn set_rules(&self, _room: &RoomKey, rules: &RoomRules) -> Result<(), RulesWriteError> {
         if self.forbid_rules.load(Ordering::SeqCst) {
             return Err(RulesWriteError::Forbidden);
@@ -421,6 +426,7 @@ impl TestRoom {
             },
             calls,
             metrics: RoomMetrics::detached(),
+            youtube: None,
         };
         let (handle, _task) = spawn_room(key.clone(), None, deps, Resume::No);
         Self {
@@ -1095,6 +1101,7 @@ impl Rig {
             },
             calls: Arc::new(tokio::sync::Semaphore::new(8)),
             metrics: metrics.clone(),
+            youtube: None,
         };
         Self {
             chat,

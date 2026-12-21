@@ -192,8 +192,29 @@ impl RoomActor {
             Command::Settings(key, value) => self.settings(key, value),
             Command::Perm(args) => self.perm(rules, &args).await,
             Command::Help(topic) => Reply::Help(help(topic.as_deref(), &self.prefix())),
+            Command::YoutubeLogin => self.youtube_login(&actor.user).await,
         };
         Some(reply)
+    }
+
+    /// Starts the `YouTube` sign-in and sends the address of its page to `user` in a direct
+    /// chat, so the room never sees it.
+    async fn youtube_login(&self, user: &UserId) -> Reply {
+        let Some(youtube) = &self.deps.youtube else {
+            return Reply::Failed("the YouTube sign-in is off".to_owned());
+        };
+        let url = match youtube.start().await {
+            Ok(url) => url,
+            Err(e) => return Reply::Failed(format!("cannot start the YouTube sign-in: {e:#}")),
+        };
+        let link = Reply::Notice(format!(
+            "Sign in to YouTube at {url} within 15 minutes. The address is on the bot host; other computers reach it through an SSH tunnel."
+        ));
+        if self.deps.chat.direct(user, link).await {
+            Reply::Notice("The sign-in link is in a direct message.".to_owned())
+        } else {
+            Reply::Failed("cannot send the sign-in link in a direct message".to_owned())
+        }
     }
 
     /// Commands that show or change the queue.
