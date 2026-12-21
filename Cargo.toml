@@ -57,3 +57,7 @@ canens-voice = { path = "crates/canens-voice", version = "0.1.0" }
 # with the matrix-sdk rev above.
 [patch.crates-io]
 const_panic = { git = "https://github.com/jplatte/const_panic", rev = "e0b317a9a7bde2d48a7d15b6a60d70e4a41d3b5f" }
+
+# Dependencies build without debug info to keep target/debug small.
+[profile.dev.package."*"]
+debug = false
