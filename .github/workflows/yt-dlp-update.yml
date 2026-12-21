@@ -95,8 +95,7 @@ jobs:
             --signer-workflow "$YT_DLP_REPO/.github/workflows/build-image.yml" \
             --source-ref refs/heads/main --deny-self-hosted-runners
 
-      # Pull requests created with GITHUB_TOKEN do not trigger CI, so the bump is built and run
-      # here before anything is proposed
+      # Bumps that do not build or run are never proposed
       - name: Build and run the image with the new tools
         if: steps.find.outputs.pin != ''
         env:
@@ -107,21 +106,33 @@ jobs:
             'canens --version && ffmpeg -version | head -1 && ffprobe -version | head -1 && deno --version | head -1 && yt-dlp --version && deno eval "console.log(1)"'
 
   # Commits the new pin through the API, so no token reaches git, opens the pull request and
-  # starts CI on its branch. The job runs no code of the repository.
+  # turns on its auto-merge. The job runs no code of the repository.
   propose:
     name: propose
     needs: check
     if: needs.check.outputs.pin != ''
     runs-on: ubuntu-24.04
     timeout-minutes: 5
-    permissions:
-      contents: write # creates the branch and commits the pin
-      pull-requests: write # opens the pull request
-      actions: write # dispatches ci.yml on the branch
+    # The App key is a secret of environment release, whose branch rule admits runs on main
+    environment:
+      name: release
+      deployment: false
+    # Every write to the repository goes through the token of the App
+    permissions: {}
     steps:
+      # Pull requests of the App start CI, those of the workflow token wait for an approval, and
+      # merges by the App start the workflows of main
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app-token
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Open a pull request for the new release
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
           REPO: ${{ github.repository }}
           BASE: ${{ github.event.repository.default_branch }}
           CURRENT: ${{ needs.check.outputs.current }}
@@ -145,12 +156,11 @@ jobs:
             -f content="$(printf '%s\n' "$PIN" | base64 -w0)" \
             -f sha="$blob_sha" \
             -f branch="$branch" --silent
-          gh api "repos/$REPO/pulls" \
+          number=$(gh api "repos/$REPO/pulls" \
             -f title="Bump yt-dlp-docker to $LATEST" \
             -f head="$branch" \
             -f base="$BASE" \
             -f body="Updates the pinned yt-dlp-docker image from $CURRENT to $LATEST (\`$PIN\`). The provenance of the image was verified against build-image.yml of $YT_DLP_REPO." \
-            --silent
-          # Run CI on the branch explicitly. This dispatched run is not attached to the pull
-          # request as a check; look for it under the Actions tab (workflow CI, branch $branch).
-          gh api "repos/$REPO/actions/workflows/ci.yml/dispatches" -f ref="$branch"
+            --jq .number)
+          # The ruleset of main holds the squash merge until the required checks pass
+          gh pr merge "$number" --repo "$REPO" --auto --squash

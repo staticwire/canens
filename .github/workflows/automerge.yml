@@ -1,0 +1,55 @@
+name: Auto-merge
+
+# Turns on the squash auto-merge of the dependency pull requests of Dependabot and of
+# yt-dlp-update.yml. Runs that Dependabot starts get neither the App key nor a token whose merge
+# starts the workflows of main, so this workflow runs on a schedule instead.
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: automerge
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  automerge:
+    name: automerge
+    if: github.repository_owner == 'staticwire'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # The App key is a secret of environment release, whose branch rule admits runs on main
+    environment:
+      name: release
+      deployment: false
+    # Every write to the repository goes through the token of the App
+    permissions: {}
+    steps:
+      # Merges by the App start the workflows of main, those of the workflow token do not
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app-token
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      # The ruleset of main holds each merge until the required checks pass. Release pull requests
+      # of release-please stay with the owner.
+      - name: Turn on auto-merge
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          numbers=$(gh pr list --repo "$REPO" --state open --limit 100 \
+            --json number,author,headRefName,isCrossRepository,isDraft,autoMergeRequest \
+            --jq '.[] | select(.isCrossRepository | not) | select(.isDraft | not)
+              | select(.autoMergeRequest == null)
+              | select(.author.login == "app/dependabot"
+                or (.author.login == "app/canens-herald" and (.headRefName | startswith("deps/"))))
+              | .number')
+          for number in $numbers; do
+            gh pr merge "$number" --repo "$REPO" --auto --squash
+          done
