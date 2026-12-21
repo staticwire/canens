@@ -56,8 +56,9 @@ impl YoutubeSignIn {
     /// Routes under `/youtube/`; they answer 404 while no sign-in runs.
     pub fn router(&self) -> Router {
         Router::new()
-            .route("/youtube/{*rest}", any(forward))
-            .with_state(self.clone())
+            // `nest_service` hides its tail from `Path`; a `{*rest}` route would hand the page a
+            // second path parameter.
+            .nest_service(PREFIX, any(forward).with_state(self.clone()))
     }
 
     /// Starts Chromium and returns the address of the sign-in page, such as
@@ -81,7 +82,7 @@ impl YoutubeSignIn {
         let url = format!("{}{PREFIX}{}", self.base, page.path());
         *running = Some(Running {
             url: url.clone(),
-            routes: Router::new().nest(PREFIX, page.router(&sign_in)),
+            routes: page.router(&sign_in),
         });
         let this = self.clone();
         tokio::spawn(async move {
@@ -139,5 +140,34 @@ mod tests {
             .unwrap();
         let response = sign_in.router().oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn page_gets_only_its_own_path_parameter() {
+        let sign_in = YoutubeSignIn::new(
+            &YoutubeConfig::default(),
+            PathBuf::from("/nonexistent/cookies.txt"),
+            23648,
+        );
+        let page = Router::new().route(
+            "/{token}/",
+            axum::routing::get(
+                |axum::extract::Path(token): axum::extract::Path<String>| async move { token },
+            ),
+        );
+        *sign_in.running.lock().await = Some(Running {
+            url: String::new(),
+            routes: page,
+        });
+        let request = axum::http::Request::builder()
+            .uri("/youtube/0123/")
+            .body(Body::empty())
+            .unwrap();
+        let response = sign_in.router().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 64)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"0123");
     }
 }
