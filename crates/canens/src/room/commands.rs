@@ -73,6 +73,7 @@ impl RoomActor {
         actor: &Actor,
         rules: &RoomRules,
         command: Command,
+        private: bool,
     ) {
         let need = match required(&command, &self.queue, &actor.user) {
             Ok(need) => need,
@@ -82,11 +83,14 @@ impl RoomActor {
             }
         };
         if let Err(denied) = check(actor, &need, rules) {
-            self.reply(event_id, Reply::Failed(denied.to_string()))
-                .await;
+            // Whoever may not sign the bot in gets no answer, so the command stays unseen.
+            if !matches!(command, Command::Login(_)) {
+                self.reply(event_id, Reply::Failed(denied.to_string()))
+                    .await;
+            }
             return;
         }
-        if let Some(reply) = self.execute(event_id, actor, rules, command).await {
+        if let Some(reply) = self.execute(event_id, actor, rules, command, private).await {
             self.reply(event_id, reply).await;
         }
     }
@@ -98,6 +102,7 @@ impl RoomActor {
         actor: &Actor,
         rules: &RoomRules,
         command: Command,
+        private: bool,
     ) -> Option<Reply> {
         let reply = match command {
             Command::Play(input) => {
@@ -192,28 +197,31 @@ impl RoomActor {
             Command::Settings(key, value) => self.settings(key, value),
             Command::Perm(args) => self.perm(rules, &args).await,
             Command::Help(topic) => Reply::Help(help(topic.as_deref(), &self.prefix())),
-            Command::Login(LoginService::Youtube) => self.youtube_login(&actor.user).await,
+            Command::Login(service) => self.login(service, private).await,
         };
         Some(reply)
     }
 
-    /// Starts the `YouTube` sign-in and sends the address of its page to `user` in a direct
-    /// chat, so the room never sees it.
-    async fn youtube_login(&self, user: &UserId) -> Reply {
+    /// Starts the sign-in to `service` and answers with the address of its page. The address
+    /// goes only to a room where nobody but the bot and the sender can read it.
+    async fn login(&self, service: Option<LoginService>, private: bool) -> Reply {
+        if !private {
+            return Reply::Notice(
+                "Send this command to me in an encrypted direct chat.".to_owned(),
+            );
+        }
+        let Some(LoginService::Youtube) = service else {
+            return Reply::Failed("name the service: youtube".to_owned());
+        };
         let Some(youtube) = &self.deps.youtube else {
             return Reply::Failed("the YouTube sign-in is off".to_owned());
         };
-        let url = match youtube.start().await {
-            Ok(url) => url,
-            Err(e) => return Reply::Failed(format!("cannot start the YouTube sign-in: {e:#}")),
-        };
-        let link = Reply::Notice(format!(
-            "Sign in to YouTube at {url} within 15 minutes. The address is on the bot host; other computers reach it through an SSH tunnel."
-        ));
-        if self.deps.chat.direct(user, link).await {
-            Reply::Notice("The sign-in link is in a direct message.".to_owned())
-        } else {
-            Reply::Failed("cannot send the sign-in link in a direct message".to_owned())
+        match youtube.start().await {
+            Ok(url) => Reply::SignIn {
+                service: "YouTube".to_owned(),
+                url,
+            },
+            Err(e) => Reply::Failed(format!("cannot start the YouTube sign-in: {e:#}")),
         }
     }
 

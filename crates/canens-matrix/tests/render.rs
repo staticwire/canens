@@ -100,3 +100,23 @@ fn render_skips_blank_icy_title() {
     });
     assert!(!r.plain.unwrap().contains("Stream title"));
 }
+
+#[test]
+fn sign_in_puts_the_address_on_its_own_line() {
+    let r = render(&Reply::SignIn {
+        service: "YouTube".to_owned(),
+        url: "http://127.0.0.1:23648/youtube/0123/".to_owned(),
+    });
+    assert_eq!(
+        r.plain.as_deref(),
+        Some(
+            "Sign in to YouTube within 15 minutes.\n\nhttp://127.0.0.1:23648/youtube/0123/\n\nThe address is on the bot host."
+        )
+    );
+    assert_eq!(
+        r.html.as_deref(),
+        Some(
+            "<b>Sign in to YouTube within 15 minutes.</b><br><br><a href=\"http://127.0.0.1:23648/youtube/0123/\">http://127.0.0.1:23648/youtube/0123/</a><br><br>The address is on the bot host."
+        )
+    );
+}
