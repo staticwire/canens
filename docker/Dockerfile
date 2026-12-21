@@ -69,7 +69,7 @@ ENV XDG_CACHE_HOME=/tmp/cache DENO_DIR=/tmp/cache/deno
 
 USER 10001:10001
 WORKDIR /data
-EXPOSE 8080
+EXPOSE 23648
 VOLUME ["/data"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["canens","healthcheck"]
 ENTRYPOINT ["tini","--","canens"]
