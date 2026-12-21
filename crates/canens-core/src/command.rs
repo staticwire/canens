@@ -69,6 +69,8 @@ pub enum Command {
     Settings(Option<String>, Option<String>),
     /// Inspect or change room permission rules.
     Perm(Vec<String>),
+    /// Sign the bot in to a service on a web page.
+    Login(LoginService),
     /// Show help, optionally for one topic.
     Help(Option<String>),
 }
@@ -232,8 +234,20 @@ fn parse_command(text: &str) -> Result<Command, ParseError> {
             arg.split_whitespace().map(str::to_owned).collect(),
         )),
         "help" => Ok(Command::Help(opt(arg))),
+        "login" => match arg.to_lowercase().as_str() {
+            "" => Err(ParseError::MissingArg("service")),
+            "youtube" => Ok(Command::Login(LoginService::Youtube)),
+            _ => Err(bad("service", "the services are: youtube")),
+        },
         _ => Err(ParseError::Unknown(word.to_owned())),
     }
+}
+
+/// Service that `login` signs the bot in to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginService {
+    /// `YouTube`, for the `YouTube` source.
+    Youtube,
 }
 
 /// One chat command word: the single source for the parser and for help.
@@ -406,6 +420,13 @@ pub const COMMANDS: &[CommandInfo] = &[
         "anyone to show, settings to change",
     ),
     info("help", &[], "[command]", "show help", "anyone"),
+    info(
+        "login",
+        &[],
+        "<youtube>",
+        "sign the bot in to a service",
+        "bot admins",
+    ),
 ];
 
 /// Resolves a lowercase command word or alias to its canonical name.
@@ -590,6 +611,7 @@ pub fn required(cmd: &Command, queue: &Queue, _actor: &UserId) -> Result<Need, Q
         // Showing the rules is open to members; changing them is not.
         Command::Perm(args) if args.is_empty() => Need::None,
         Command::Settings(Some(_), Some(_)) | Command::Perm(_) => Need::Perm(Permission::Settings),
+        Command::Login(_) => Need::BotAdmin,
         Command::NowPlaying
         | Command::Queue(_)
         | Command::History
@@ -631,6 +653,16 @@ mod tests {
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
+    }
+
+    #[test]
+    fn parses_login() {
+        assert_eq!(
+            p("!login YouTube"),
+            Ok(Command::Login(LoginService::Youtube))
+        );
+        assert_eq!(p("!login"), Err(ParseError::MissingArg("service")));
+        assert!(p("!login spotify").is_err());
     }
 
     #[test]
@@ -920,9 +952,7 @@ mod tests {
         );
         assert_eq!(
             check(&a, &need, &RoomRules::default()),
-            Err(Denied {
-                missing: Permission::PlaybackControl
-            })
+            Err(Denied::Missing(Permission::PlaybackControl))
         );
     }
 
@@ -1145,6 +1175,7 @@ mod tests {
             ("settings", &["", "k v"]),
             ("perm", &["", "clear"]),
             ("help", &[""]),
+            ("login", &["youtube"]),
         ];
         let covered: Vec<&str> = samples.iter().map(|(n, _)| *n).collect();
         for c in COMMANDS {
@@ -1160,6 +1191,7 @@ mod tests {
                 let cmd = p(format!("!{name} {arg}").trim()).unwrap();
                 match required(&cmd, &q, &uid("a")).unwrap() {
                     Need::None => anyone = true,
+                    Need::BotAdmin => {}
                     Need::Perm(x) => {
                         needed.insert(x.as_str());
                     }

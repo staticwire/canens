@@ -16,7 +16,8 @@ pub mod track;
 
 pub use child_env::child_env;
 pub use command::{
-    COMMANDS, Command, CommandInfo, ParseError, RemoveSpec, SeekTo, canonical_name, parse, required,
+    COMMANDS, Command, CommandInfo, LoginService, ParseError, RemoveSpec, SeekTo, canonical_name,
+    parse, required,
 };
 pub use help::help;
 pub use ids::{IdError, RoomKey, UserId};

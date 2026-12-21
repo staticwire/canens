@@ -1,0 +1,14 @@
+{
+  "URLBlocklist": ["*"],
+  "URLAllowlist": [
+    "about:blank",
+    "google.com",
+    "youtube.com",
+    "gstatic.com",
+    "googleapis.com",
+    "googleusercontent.com",
+    "googlevideo.com",
+    "ytimg.com",
+    "ggpht.com"
+  ]
+}

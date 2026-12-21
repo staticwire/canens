@@ -7,7 +7,7 @@ use matrix_sdk::ruma::events::Mentions;
 use matrix_sdk::ruma::events::reaction::ReactionEventContent;
 use matrix_sdk::ruma::events::relation::{Annotation, InReplyTo, Reply};
 use matrix_sdk::ruma::events::room::message::{Relation, RoomMessageEventContent};
-use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId};
+use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId, UserId};
 use matrix_sdk::{Client, Room};
 
 use crate::render::Rendered;
@@ -91,6 +91,19 @@ impl Outbox {
     /// Sends a notice that does not answer a particular event.
     pub async fn notice(&self, room: &RoomKey, r: &Rendered) -> Result<(), MatrixError> {
         let room = self.room(room)?;
+        if let Some(content) = notice_content(r, None) {
+            room.send(content).await.map_err(sdk_err)?;
+        }
+        Ok(())
+    }
+
+    /// Sends a notice in the direct chat with `user`, and opens that chat when none exists.
+    pub async fn direct(&self, user: &str, r: &Rendered) -> Result<(), MatrixError> {
+        let user = UserId::parse(user).map_err(sdk_err)?;
+        let room = match self.client.get_dm_room(&user) {
+            Some(room) => room,
+            None => self.client.create_dm(&user).await.map_err(sdk_err)?,
+        };
         if let Some(content) = notice_content(r, None) {
             room.send(content).await.map_err(sdk_err)?;
         }

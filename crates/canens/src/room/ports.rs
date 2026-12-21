@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use canens_audio::{DriverConfig, StreamSource};
-use canens_core::{Limits, Reply, RoomKey, RoomRules};
+use canens_core::{Limits, Reply, RoomKey, RoomRules, UserId};
 use canens_providers::{Registry, ResolveLimits};
 use canens_store::Store;
 use canens_voice::VoiceTransport;
@@ -32,6 +32,8 @@ pub trait Chat: Send + Sync {
     async fn reply(&self, room: &RoomKey, to_event: &str, reply: Reply);
     /// Posts a message that answers no command.
     async fn notice(&self, room: &RoomKey, reply: Reply);
+    /// Posts a message in the direct chat with `user`; returns whether it went out.
+    async fn direct(&self, user: &UserId, reply: Reply) -> bool;
     /// Writes the room's permission rules.
     async fn set_rules(&self, room: &RoomKey, rules: &RoomRules) -> Result<(), RulesWriteError>;
 }
@@ -136,6 +138,8 @@ pub struct RoomDeps {
     pub calls: Arc<tokio::sync::Semaphore>,
     /// Metric handles.
     pub metrics: RoomMetrics,
+    /// Starts the `YouTube` sign-in; `None` turns the command off.
+    pub youtube: Option<crate::youtube::YoutubeSignIn>,
 }
 
 impl std::fmt::Debug for RoomDeps {
