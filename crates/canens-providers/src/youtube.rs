@@ -69,6 +69,9 @@ pub struct YoutubeOptions {
     pub program: PathBuf,
     /// Cookies in Netscape format; redacted in `Debug` output.
     pub cookies: Option<String>,
+    /// Cookie file, read on every call; when it exists it takes the place of
+    /// [`Self::cookies`].
+    pub cookie_file: Option<PathBuf>,
     /// PO token passed as `youtube:po_token`; redacted in `Debug` output.
     pub po_token: Option<String>,
     /// Time limit for resolving a URL.
@@ -83,6 +86,7 @@ impl fmt::Debug for YoutubeOptions {
         f.debug_struct("YoutubeOptions")
             .field("program", &self.program)
             .field("cookies", &redact(&self.cookies))
+            .field("cookie_file", &self.cookie_file)
             .field("po_token", &redact(&self.po_token))
             .field("resolve_timeout", &self.resolve_timeout)
             .field("stream_timeout", &self.stream_timeout)
@@ -329,12 +333,20 @@ impl Workspace {
             ));
         }
         let cookies = opts.cookies.clone();
+        let cookie_file = opts.cookie_file.clone();
         let po_token = opts.po_token.clone();
-        tokio::task::spawn_blocking(move || Self::create_blocking(cookies, po_token))
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .ok_or_else(|| ProviderError::Internal("cannot prepare yt-dlp".to_owned()))
+        tokio::task::spawn_blocking(move || {
+            let cookies = match cookie_file.map(std::fs::read_to_string) {
+                Some(Ok(text)) => Some(text),
+                Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => cookies,
+            };
+            Self::create_blocking(cookies, po_token)
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| ProviderError::Internal("cannot prepare yt-dlp".to_owned()))
     }
 
     fn create_blocking(cookies: Option<String>, po_token: Option<String>) -> io::Result<Self> {

@@ -85,6 +85,7 @@ impl Fake {
         YoutubeOptions {
             program: self.program(),
             cookies: None,
+            cookie_file: None,
             po_token: None,
             resolve_timeout: Duration::from_secs(10),
             stream_timeout: Duration::from_secs(10),
@@ -441,6 +442,7 @@ async fn missing_program_is_unavailable() {
     let p = Youtube::new(YoutubeOptions {
         program: dir.path().join("no-such-yt-dlp"),
         cookies: None,
+        cookie_file: None,
         po_token: None,
         resolve_timeout: Duration::from_secs(5),
         stream_timeout: Duration::from_secs(5),
@@ -557,6 +559,31 @@ async fn secrets_not_in_argv() {
         files.contains("youtube:po_token=web.gvs+POTOKENSECRET"),
         "{files}"
     );
+}
+
+#[tokio::test]
+async fn cookie_file_replaces_configured_cookies() {
+    let fake = Fake::print("video.json");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("cookies.txt");
+    let p = Youtube::new(YoutubeOptions {
+        cookies: Some(COOKIES.to_owned()),
+        cookie_file: Some(file.clone()),
+        ..fake.options()
+    });
+    let link = url("https://youtu.be/exampleId01");
+
+    // No file yet: the configured cookies.
+    p.resolve(&link, &no_limits()).await.unwrap();
+    assert!(fake.files().contains("COOKIESECRET"));
+
+    // Once the file exists, the next call reads it.
+    std::fs::write(&file, "# Netscape HTTP Cookie File\nFILESECRET\n").unwrap();
+    p.resolve(&link, &no_limits()).await.unwrap();
+    let files = fake.files();
+    assert!(files.contains("FILESECRET"), "{files}");
+    // The fake appends the files of every run; only the first carried the configured cookies.
+    assert_eq!(files.matches("COOKIESECRET").count(), 1, "{files}");
 }
 
 #[tokio::test]

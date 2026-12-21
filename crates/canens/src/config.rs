@@ -301,6 +301,8 @@ pub struct SourcesConfig {
     pub youtube: YoutubeConfig,
     #[serde(default)]
     pub limits: Limits,
+    #[serde(default)]
+    pub paths: PathsConfig,
 }
 
 impl Config {
@@ -312,6 +314,7 @@ impl Config {
             http_source: self.http_source.clone(),
             youtube: self.youtube.clone(),
             limits: self.limits.clone(),
+            paths: self.paths.clone(),
         }
     }
 }
