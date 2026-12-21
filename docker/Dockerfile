@@ -1,4 +1,5 @@
 # syntax=docker/dockerfile:1
+# check=skip=InvalidDefaultArgInFrom
 
 # Build: docker build -f docker/Dockerfile \
 #   --build-arg YT_DLP_VERSION=$(cat docker/yt-dlp.version) -t canens:dev .
