@@ -3,8 +3,6 @@ name: CI
 on:
   push:
   pull_request:
-  # Also dispatched on bump branches by yt-dlp-update.yml (events caused by
-  # GITHUB_TOKEN do not start workflows on their own).
   workflow_dispatch:
 
 # Pushes to a pull request cancel its older runs, and every other run has a group of its own
