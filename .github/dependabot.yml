@@ -22,7 +22,7 @@ updates:
       codeql-action:
         patterns: ["github/codeql-action*"]
   # The base images of docker/Dockerfile and the tool images of ci-image/. The yt-dlp-docker
-  # image of docker/yt-dlp.version is bumped by yt-dlp-update.yml.
+  # image of docker/yt-dlp.version is bumped by update.yml.
   - package-ecosystem: "docker"
     directories: ["/docker", "/ci-image"]
     schedule:

@@ -2,7 +2,7 @@ name: Smoke
 
 on:
   schedule:
-    # After yt-dlp-update.yml, so a fresh yt-dlp bump is already on main
+    # After update.yml, so a fresh yt-dlp bump is already on main
     - cron: "17 7 * * *"
   workflow_dispatch:
 

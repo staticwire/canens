@@ -13,7 +13,7 @@
 
 # The tool image (see below); this must precede every FROM. YT_DLP_VERSION holds
 # "<tag>@sha256:<index digest>" from docker/yt-dlp.version, which
-# yt-dlp-update.yml writes after it verified the SLSA provenance of that digest.
+# update.yml writes after it verified the SLSA provenance of that digest.
 ARG YT_DLP_VERSION
 
 # Keep the Rust version in step with rust-toolchain.toml and rust-version in
