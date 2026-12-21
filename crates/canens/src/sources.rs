@@ -3,6 +3,7 @@
 //! Wiring of the configured audio sources: the provider registry, the
 //! decoder settings and the stream source the playback driver uses.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,6 +21,12 @@ use crate::config::SourcesConfig;
 pub const HTTP_RESOLVE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Time between SIGTERM and SIGKILL when a decoder is stopped.
 pub const KILL_GRACE: Duration = Duration::from_secs(2);
+
+/// `YouTube` cookie file under the data directory.
+#[must_use]
+pub fn youtube_cookie_file(cfg: &SourcesConfig) -> PathBuf {
+    cfg.paths.data.join("youtube").join("cookies.txt")
+}
 
 /// Network policy for user-supplied links.
 #[must_use]
@@ -40,6 +47,7 @@ pub fn registry(cfg: &SourcesConfig) -> Registry {
         providers.push(Arc::new(Youtube::new(YoutubeOptions {
             program: yt.program.clone(),
             cookies: yt.cookies.as_ref().map(|s| s.expose().to_owned()),
+            cookie_file: Some(youtube_cookie_file(cfg)),
             po_token: yt.po_token.as_ref().map(|s| s.expose().to_owned()),
             resolve_timeout: yt.resolve_timeout,
             stream_timeout: yt.stream_timeout,
