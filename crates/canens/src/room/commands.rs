@@ -5,10 +5,10 @@
 use std::time::Duration;
 
 use canens_core::{
-    Actor, Command, Need, PERMS_EVENT_TYPE, PermOp, Permission, PlayerError, PlayerInput,
-    PlayerState, QUEUE_PAGE_SIZE, RemoveSpec, Repeat, Reply, RoomRules, SettingError, TrackRef,
-    TrackView, UserId, check, help, parse_perm_args, queue_page, required, sanitize_title,
-    validate_setting,
+    Actor, Command, LoginService, Need, PERMS_EVENT_TYPE, PermOp, Permission, PlayerError,
+    PlayerInput, PlayerState, QUEUE_PAGE_SIZE, RemoveSpec, Repeat, Reply, RoomRules, SettingError,
+    TrackRef, TrackView, UserId, check, help, parse_perm_args, queue_page, required,
+    sanitize_title, validate_setting,
 };
 use canens_providers::ResolveLimits;
 use canens_store::StoreError;
@@ -192,7 +192,7 @@ impl RoomActor {
             Command::Settings(key, value) => self.settings(key, value),
             Command::Perm(args) => self.perm(rules, &args).await,
             Command::Help(topic) => Reply::Help(help(topic.as_deref(), &self.prefix())),
-            Command::YoutubeLogin => self.youtube_login(&actor.user).await,
+            Command::Login(LoginService::Youtube) => self.youtube_login(&actor.user).await,
         };
         Some(reply)
     }
