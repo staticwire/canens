@@ -22,7 +22,7 @@ Deno and yt-dlp included). Put the bot's Matrix password in `./secrets/matrix_pa
 ```sh
 docker run -d --name canens --restart unless-stopped \
   --read-only --tmpfs /tmp:exec \
-  -p 127.0.0.1:8080:8080 \
+  -p 127.0.0.1:23648:23648 \
   -v canens-data:/data \
   -v "$PWD/secrets/matrix_password:/run/secrets/matrix_password:ro" \
   -e CANENS_MATRIX__HOMESERVER=https://matrix.example.org \

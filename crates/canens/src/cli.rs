@@ -28,7 +28,7 @@ use canens::sources::{self, RegistrySource};
 
 use crate::{doctor, probe};
 
-const DEFAULT_HEALTH_PORT: u16 = 8080;
+const DEFAULT_HEALTH_PORT: u16 = 23648;
 const BIND_ENV: &str = "CANENS_HTTP__BIND";
 const DATA_PROBE_FILE: &str = ".canens-write-probe";
 const HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(3);
@@ -51,7 +51,7 @@ pub enum Command {
     /// Probe the HTTP health endpoint; exit 0 on HTTP 200, otherwise 1.
     Healthcheck {
         /// URL to probe. Defaults to `http://127.0.0.1:<port>/healthz`, with
-        /// the port taken from `CANENS_HTTP__BIND` if set, else 8080.
+        /// the port taken from `CANENS_HTTP__BIND` if set, else 23648.
         #[arg(long)]
         url: Option<String>,
     },
@@ -393,7 +393,7 @@ fn current_uid() -> String {
 }
 
 /// Builds the default probe URL: always loopback, port from the bind address
-/// if it parses, else 8080.
+/// if it parses, else 23648.
 fn default_health_url(bind: Option<&str>) -> String {
     let port = bind
         .and_then(|b| b.trim().parse::<SocketAddr>().ok())
@@ -458,7 +458,7 @@ mod tests {
 
     #[test]
     fn default_health_url_follows_bind_port() {
-        assert_eq!(default_health_url(None), "http://127.0.0.1:8080/healthz");
+        assert_eq!(default_health_url(None), "http://127.0.0.1:23648/healthz");
         assert_eq!(
             default_health_url(Some("0.0.0.0:9000")),
             "http://127.0.0.1:9000/healthz"
@@ -469,7 +469,7 @@ mod tests {
         );
         assert_eq!(
             default_health_url(Some("garbage")),
-            "http://127.0.0.1:8080/healthz"
+            "http://127.0.0.1:23648/healthz"
         );
     }
 }

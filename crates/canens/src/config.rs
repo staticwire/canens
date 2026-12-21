@@ -155,7 +155,7 @@ pub struct HttpConfig {
 impl Default for HttpConfig {
     fn default() -> Self {
         Self {
-            bind: SocketAddr::from(([0, 0, 0, 0], 8080)),
+            bind: SocketAddr::from(([0, 0, 0, 0], 23648)),
         }
     }
 }
@@ -660,7 +660,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("absent.toml");
         let cfg = load(Some(&missing), &env(&minimal())).unwrap();
-        assert_eq!(cfg.http.bind, "0.0.0.0:8080".parse().unwrap());
+        assert_eq!(cfg.http.bind, "0.0.0.0:23648".parse().unwrap());
         assert_eq!(cfg.log.format, LogFormat::Pretty);
         assert_eq!(cfg.log.level, "info");
         assert_eq!(cfg.playback.prefix, "!");

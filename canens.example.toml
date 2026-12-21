@@ -34,7 +34,7 @@ membership_format = "room_state"
 
 [http]
 # Address the HTTP server listens on inside the container.
-bind = "0.0.0.0:8080"
+bind = "0.0.0.0:23648"
 
 [log]
 # "pretty" (default) or "json".
