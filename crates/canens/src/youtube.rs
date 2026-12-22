@@ -337,10 +337,19 @@ mod tests {
     }
 
     async fn ask(sign_in: &YoutubeSignIn, chat: &Arc<RecordingChat>, name: &str) {
+        ask_with(sign_in, chat, name, "!").await;
+    }
+
+    async fn ask_with(
+        sign_in: &YoutubeSignIn,
+        chat: &Arc<RecordingChat>,
+        name: &str,
+        prefix: &str,
+    ) {
         let chat = Arc::clone(chat) as Arc<dyn Chat>;
         assert_eq!(
             sign_in
-                .start(room(name), "!".to_owned(), chat)
+                .start(room(name), prefix.to_owned(), chat)
                 .await
                 .unwrap(),
             PAGE
@@ -474,18 +483,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_waiting_room_is_told_once() {
+    async fn every_waiting_room_is_told_once_with_its_prefix() {
         let (sign_in, chat) = running(PathBuf::from("/nonexistent/cookies.txt")).await;
         ask(&sign_in, &chat, "a").await;
         let end = async {
             // The browser still runs, so these rooms join its sign-in.
-            ask(&sign_in, &chat, "b").await;
-            ask(&sign_in, &chat, "a").await;
-            Err(SignInError::Exited)
+            ask_with(&sign_in, &chat, "b", "?").await;
+            ask_with(&sign_in, &chat, "a", "%").await;
+            Ok(None)
         };
         sign_in.finish(end, &*chat).await;
-        let rooms: Vec<_> = chat.notices().into_iter().map(|(room, _)| room).collect();
-        assert_eq!(rooms, [room("a"), room("b")]);
+        let text = |prefix| {
+            format!(
+                "The YouTube sign-in timed out after 15 minutes. \
+                 Use {prefix}login youtube to try again."
+            )
+        };
+        assert_eq!(
+            chat.notices(),
+            [(room("a"), text("%")), (room("b"), text("?"))]
+        );
     }
 
     #[tokio::test]
@@ -540,7 +557,7 @@ mod tests {
             },
             limits,
             playback: PlaybackSettings {
-                prefix: "?".to_owned(),
+                prefix: playback.prefix,
                 default_volume: playback.default_volume,
                 alone_timeout: playback.alone_timeout,
                 idle_timeout: playback.idle_timeout,
@@ -552,8 +569,12 @@ mod tests {
         };
         let (handle, task) = spawn_room(room("admin"), None, deps, Resume::No);
         for (event_id, command) in [
-            ("e1", Command::Login(Some(LoginService::Youtube))),
-            ("e2", Command::Volume(None)),
+            (
+                "e1",
+                Command::Settings(Some("prefix".to_owned()), Some("?".to_owned())),
+            ),
+            ("e2", Command::Login(Some(LoginService::Youtube))),
+            ("e3", Command::Volume(None)),
         ] {
             let message = RoomMsg::Command {
                 event_id: event_id.to_owned(),
@@ -570,10 +591,11 @@ mod tests {
         }
         handle.tx.send(RoomMsg::Shutdown).await.unwrap();
         task.await.unwrap();
-        // The actor answered both commands while the browser was still running.
+        // The actor answered every command while the browser was still running.
         assert_eq!(
             *chat.replies.lock().unwrap(),
             [
+                Reply::Done,
                 Reply::SignIn {
                     service: "YouTube".to_owned(),
                     url: PAGE.to_owned(),
