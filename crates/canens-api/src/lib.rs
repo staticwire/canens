@@ -110,11 +110,15 @@ impl Metrics {
         self.queued_entries.clone()
     }
 
-    /// Counter of errors of `provider` (label `provider`).
+    /// Counter of errors of one `kind` from `provider` (labels `provider` and
+    /// `kind`).
     #[must_use]
-    pub fn provider_errors(&self, provider: &str) -> Counter {
+    pub fn provider_errors(&self, provider: &str, kind: &str) -> Counter {
         self.provider_errors
-            .get_or_create(&vec![("provider".to_owned(), provider.to_owned())])
+            .get_or_create(&vec![
+                ("provider".to_owned(), provider.to_owned()),
+                ("kind".to_owned(), kind.to_owned()),
+            ])
             .clone()
     }
 

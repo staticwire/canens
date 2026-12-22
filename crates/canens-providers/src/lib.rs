@@ -73,6 +73,20 @@ pub enum ProviderError {
     Internal(String),
 }
 
+impl ProviderError {
+    /// Fixed word for the variant, without the text of the error.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::NotFound => "not_found",
+            Self::Unavailable(_) => "unavailable",
+            Self::Timeout => "timeout",
+            Self::Internal(_) => "internal",
+        }
+    }
+}
+
 /// Provider health as reported by [`Registry::health`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProviderHealth {
@@ -99,5 +113,23 @@ pub trait Provider: Send + Sync {
     /// Searches for tracks; unsupported by default.
     async fn search(&self, _query: &str, _limit: usize) -> Result<Vec<TrackRef>, ProviderError> {
         Err(ProviderError::Unsupported)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_kind_is_one_word_per_variant() {
+        for (error, kind) in [
+            (ProviderError::Unsupported, "unsupported"),
+            (ProviderError::NotFound, "not_found"),
+            (ProviderError::Unavailable("a".to_owned()), "unavailable"),
+            (ProviderError::Timeout, "timeout"),
+            (ProviderError::Internal("b".to_owned()), "internal"),
+        ] {
+            assert_eq!(error.kind(), kind);
+        }
     }
 }

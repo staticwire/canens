@@ -116,7 +116,7 @@ async fn run(config_path: &Path) -> Result<()> {
 
     let health = Health::default();
     let metrics = Metrics::new(env!("CARGO_PKG_VERSION"));
-    let room_metrics = RoomMetrics::new(&metrics);
+    let bot_metrics = metrics.clone();
     let youtube = YoutubeSignIn::new(
         &cfg.youtube,
         sources::youtube_cookie_file(&cfg.sources()),
@@ -147,7 +147,7 @@ async fn run(config_path: &Path) -> Result<()> {
         &cfg,
         store,
         &health,
-        room_metrics,
+        &bot_metrics,
         youtube,
         &mut server_ended,
     )
@@ -168,7 +168,7 @@ async fn run_bot(
     cfg: &Config,
     store: Store,
     health: &Health,
-    room_metrics: RoomMetrics,
+    metrics: &Metrics,
     youtube: YoutubeSignIn,
     server_ended: &mut oneshot::Receiver<()>,
 ) -> Result<()> {
@@ -198,7 +198,7 @@ async fn run_bot(
     };
     tracing::info!(?recovery, "encryption recovery is ready");
 
-    let deps = room_deps(cfg, &client, store, room_metrics, youtube);
+    let deps = room_deps(cfg, &client, store, metrics, youtube);
     let mut router = Router::new(RoomDepsFactory::new(deps));
     tokio::select! {
         _ = router.preload_settings() => {}
@@ -334,11 +334,11 @@ fn room_deps(
     cfg: &Config,
     client: &canens_matrix::Client,
     store: Store,
-    metrics: RoomMetrics,
+    metrics: &Metrics,
     youtube: YoutubeSignIn,
 ) -> RoomDeps {
     let sources_cfg = cfg.sources();
-    let registry = Arc::new(sources::registry(&sources_cfg));
+    let registry = Arc::new(sources::counted_registry(&sources_cfg, metrics));
     let format = match cfg.matrix.membership_format {
         MembershipFormat::RoomState => CallFormat::RoomState,
         MembershipFormat::Msc => CallFormat::Msc,
@@ -360,7 +360,7 @@ fn room_deps(
             max_active_calls: cfg.playback.max_active_calls,
         },
         calls: Arc::new(Semaphore::new(cfg.playback.max_active_calls)),
-        metrics,
+        metrics: RoomMetrics::new(metrics),
         youtube: Some(youtube),
     }
 }
@@ -489,5 +489,39 @@ mod tests {
             default_health_url(Some("garbage")),
             "http://127.0.0.1:23648/healthz"
         );
+    }
+
+    #[tokio::test]
+    async fn room_deps_report_to_the_given_metrics() {
+        let env = [
+            ("CANENS_MATRIX__HOMESERVER", "https://matrix.example.org"),
+            ("CANENS_MATRIX__USER", "@canens:example.org"),
+            ("CANENS_MATRIX__PASSWORD", "s3cret"),
+            ("CANENS_YOUTUBE__PROGRAM", "/nonexistent/yt-dlp"),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .into();
+        let cfg = config::load(Some(Path::new("/nonexistent/canens.toml")), &env).unwrap();
+        let client = canens_matrix::Client::builder()
+            .homeserver_url(cfg.matrix.homeserver.as_str())
+            .build()
+            .await
+            .unwrap();
+        let store = Store::open_in_memory().await.unwrap();
+        let youtube = YoutubeSignIn::new(
+            &cfg.youtube,
+            PathBuf::from("/nonexistent/cookies.txt"),
+            DEFAULT_HEALTH_PORT,
+        );
+        let metrics = Metrics::new("1.2.3");
+
+        let deps = room_deps(&cfg, &client, store, &metrics, youtube);
+        let yt = url::Url::parse("https://www.youtube.com/watch?v=jNQXAC9IVRw").unwrap();
+        deps.registry.resolve(&yt, &deps.resolve).await.unwrap_err();
+
+        assert_eq!(metrics.provider_errors("youtube", "unavailable").get(), 1);
+
+        deps.metrics.active_calls.inc();
+        assert_eq!(metrics.active_calls().get(), 1);
     }
 }

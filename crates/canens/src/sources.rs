@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use canens_api::Metrics;
 use canens_audio::{DEFAULT_PREFETCH_TTL, DriverConfig, FfmpegConfig, StreamSource, Timeouts};
 use canens_core::{StreamSpec, TrackRef};
 use canens_net::NetPolicy;
@@ -59,6 +60,15 @@ pub fn registry(cfg: &SourcesConfig) -> Registry {
     Registry::new(providers)
 }
 
+/// Builds the [`registry`] whose provider errors count in `metrics`.
+#[must_use]
+pub fn counted_registry(cfg: &SourcesConfig, metrics: &Metrics) -> Registry {
+    let metrics = metrics.clone();
+    registry(cfg).with_observer(move |provider, error| {
+        metrics.provider_errors(provider, error.kind()).inc();
+    })
+}
+
 /// Limits applied when resolving a link.
 #[must_use]
 pub fn resolve_limits(cfg: &SourcesConfig) -> ResolveLimits {
@@ -100,7 +110,12 @@ impl StreamSource for RegistrySource {
 
 #[cfg(test)]
 mod tests {
+    use axum::body::Body;
+    use axum::http::Request;
+    use canens_api::{Health, router};
     use canens_core::Source;
+    use canens_providers::ProviderError;
+    use tower::ServiceExt;
     use url::Url;
 
     use super::*;
@@ -131,6 +146,30 @@ mod tests {
             ("CANENS_HTTP_SOURCE__ENABLED", "false"),
         ]));
         assert!(none.find(&radio).is_none());
+    }
+
+    #[tokio::test]
+    async fn counted_registry_raises_the_metric() {
+        let cfg = sources(&[("CANENS_YOUTUBE__PROGRAM", "/nonexistent/yt-dlp")]);
+        let metrics = Metrics::new("1.2.3");
+        let yt = Url::parse("https://www.youtube.com/watch?v=jNQXAC9IVRw").unwrap();
+        let err = counted_registry(&cfg, &metrics)
+            .resolve(&yt, &resolve_limits(&cfg))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProviderError::Unavailable(_)), "{err}");
+
+        let request = Request::get("/metrics").body(Body::empty()).unwrap();
+        let response = router(Health::default(), metrics)
+            .oneshot(request)
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let body = std::str::from_utf8(&body).unwrap();
+        let series = "canens_provider_errors_total{provider=\"youtube\",kind=\"unavailable\"} 1";
+        assert!(body.contains(series), "missing {series}: {body}");
     }
 
     #[tokio::test]
