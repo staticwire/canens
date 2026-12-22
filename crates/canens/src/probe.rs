@@ -147,9 +147,7 @@ pub async fn run(config_path: &Path, input: &str, seconds: u32) -> Result<()> {
         .resolve(&url, &sources::resolve_limits(&cfg))
         .await
         .map_err(|e| match e {
-            ProviderError::Unavailable(reason) if reason == SIGN_IN_REQUIRED => {
-                anyhow::Error::new(BotCheck)
-            }
+            ProviderError::SignInRequired => anyhow::Error::new(BotCheck),
             e => anyhow!("resolving failed: {e}"),
         })?;
     let track = match resolved.items.first() {
@@ -376,7 +374,7 @@ mod tests {
         assert!(err.to_string().contains("ended"), "{err}");
         let err = verdict(&loud, 200, &Outcome::Failed("the stream stalled".into())).unwrap_err();
         assert!(err.to_string().contains("the stream stalled"), "{err}");
-        let bot_check = Outcome::Failed(format!("the source is unavailable: {SIGN_IN_REQUIRED}"));
+        let bot_check = Outcome::Failed(ProviderError::SignInRequired.to_string());
         let err = verdict(&loud, 200, &bot_check).unwrap_err();
         assert!(err.downcast_ref::<BotCheck>().is_some(), "{err}");
         assert_eq!(err.to_string(), SIGN_IN_REQUIRED);

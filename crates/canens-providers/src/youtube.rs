@@ -444,7 +444,7 @@ pub const SIGN_IN_REQUIRED: &str = "YouTube asks to sign in; configure cookies f
 fn classify(stderr: &[u8]) -> ProviderError {
     let text = String::from_utf8_lossy(stderr);
     if text.contains("Sign in to confirm") {
-        ProviderError::Unavailable(SIGN_IN_REQUIRED.to_owned())
+        ProviderError::SignInRequired
     } else if text.contains("Private video") {
         ProviderError::Unavailable("this video is private".to_owned())
     } else if text.contains("Video unavailable") {
