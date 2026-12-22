@@ -58,6 +58,11 @@ canens-voice = { path = "crates/canens-voice", version = "0.3.1" }
 [patch.crates-io]
 const_panic = { git = "https://github.com/jplatte/const_panic", rev = "e0b317a9a7bde2d48a7d15b6a60d70e4a41d3b5f" }
 
-# Dependencies build without debug info to keep target/debug small.
+# Workspace crates keep line tables for backtraces, and dependencies build
+# without debug info. Incremental caches are off: they grow by gigabytes.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
 [profile.dev.package."*"]
 debug = false
