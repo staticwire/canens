@@ -106,6 +106,24 @@ impl Outbox {
         Ok(())
     }
 
+    /// Same as [`Self::notice`] under a transaction ID of the caller: a homeserver that has the
+    /// message drops one that repeats the ID.
+    pub async fn notice_once(
+        &self,
+        room: &RoomKey,
+        r: &Rendered,
+        transaction_id: &str,
+    ) -> Result<(), MatrixError> {
+        let room = self.room(room)?;
+        if let Some(content) = notice_content(r, None) {
+            room.send(content)
+                .with_transaction_id(transaction_id.into())
+                .await
+                .map_err(sdk_err)?;
+        }
+        Ok(())
+    }
+
     /// Writes the room rules into the permissions state event.
     ///
     /// A homeserver refusal (`M_FORBIDDEN`, the bot lacks the power level to

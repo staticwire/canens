@@ -440,7 +440,7 @@ mod tests {
                 })
             },
             Vec::new(),
-            |_, _| async { Ok(()) },
+            |_, _, _| async { Ok(()) },
         );
         // Checks of the configured cookies and of the saved session.
         let checks = async || {
