@@ -1154,6 +1154,43 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn untold_sign_in_error_waits_a_minute() {
+        let bench = Bench::empty().with_admins();
+        bench.answer_of(ALICE, Tell::Error);
+        bench.answer_of(BOB, Tell::Error);
+        let _watcher = bench.run([], secs(10)).await;
+        bench.signal.sign_in_error();
+        sleep(secs(1)).await;
+        bench.answer_of(ALICE, Tell::Sent);
+        bench.signal.sign_in_error();
+        sleep(secs(61)).await;
+        assert_eq!(bench.take_messages(), []);
+        bench.signal.sign_in_error();
+        sleep(secs(1)).await;
+        assert_eq!(bench.take_messages(), [sign_in_required_to(72, ALICE, "!")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_ends_an_untold_sign_in_error() {
+        for state in [SessionState::Alive, SessionState::SignedOut] {
+            let bench = Bench::empty().with_admins();
+            bench.answer_of(ALICE, Tell::Error);
+            bench.answer_of(BOB, Tell::Error);
+            let _watcher = bench.run([Answer::State(state.clone())], secs(10)).await;
+            bench.signal.sign_in_error();
+            sleep(secs(1)).await;
+            std::fs::write(bench.file("cookies.txt"), cookies("new")).unwrap();
+            bench.signal.saved();
+            sleep(secs(1)).await;
+            assert_eq!(bench.times(), [11], "{state:?}");
+            bench.answer_of(ALICE, Tell::Sent);
+            std::fs::remove_file(bench.file("cookies.txt")).unwrap();
+            sleep(INTERVAL * 2).await;
+            assert_eq!(bench.take_messages(), [], "{state:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn without_admins_nothing_is_marked_as_told() {
         let mut bench = Bench::new();
         drop(bench.run([signed_out(), signed_out()], INTERVAL).await);
