@@ -2,6 +2,7 @@
 
 //! Matrix client: login, sync and call signalling for Canens.
 
+mod direct;
 mod inbound;
 mod invites;
 mod outbound;

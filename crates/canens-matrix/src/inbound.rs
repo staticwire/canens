@@ -461,7 +461,7 @@ async fn handle(ev: OriginalSyncRoomMessageEvent, room: Room, st: &HandlerState)
 
 /// Nobody but the bot and the sender can read the room, now or later: no other member,
 /// entry by invitation only, end-to-end encryption, and history hidden from later members.
-fn is_private(room: &Room) -> bool {
+pub(crate) fn is_private(room: &Room) -> bool {
     room.active_members_count() <= 2
         && matches!(room.join_rule(), Some(JoinRule::Invite))
         && room.encryption_state().is_encrypted()

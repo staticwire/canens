@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+//! Private direct chats between the bot and one user.
+
+use canens_core::{RoomKey, UserId};
+use matrix_sdk::RoomState;
+use matrix_sdk::ruma::OwnedUserId;
+use matrix_sdk::ruma::api::client::room::create_room::v3::{Request, RoomPreset};
+use matrix_sdk::ruma::events::InitialStateEvent;
+use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
+use matrix_sdk::ruma::events::room::history_visibility::{
+    HistoryVisibility, RoomHistoryVisibilityEventContent,
+};
+use matrix_sdk::ruma::events::room::member::MembershipState;
+
+use crate::inbound::is_private;
+use crate::outbound::Outbox;
+use crate::{MatrixError, sdk_err};
+
+/// What decides whether a room serves as the direct chat with a user.
+#[derive(Debug)]
+struct Candidate {
+    /// The bot created the room and no sync has returned its state yet.
+    unsynced: bool,
+    /// Nobody else can read the room, see [`is_private`].
+    private: bool,
+    /// Membership of the user; `None` when the user was never in the room.
+    membership: Option<MembershipState>,
+}
+
+impl Candidate {
+    fn serves(&self) -> bool {
+        (self.unsynced || self.private)
+            && matches!(
+                self.membership,
+                Some(MembershipState::Join | MembershipState::Invite)
+            )
+    }
+}
+
+/// The request for an encrypted room with `user` that passes [`is_private`].
+fn direct_room_request(user: OwnedUserId) -> Request {
+    let encryption = RoomEncryptionEventContent::with_recommended_defaults();
+    // `Joined` would keep the room key from a user who has not accepted the invite yet.
+    let history = RoomHistoryVisibilityEventContent::new(HistoryVisibility::Invited);
+    let mut request = Request::new();
+    request.is_direct = true;
+    request.invite = vec![user];
+    request.preset = Some(RoomPreset::TrustedPrivateChat);
+    request.initial_state = vec![
+        InitialStateEvent::with_empty_state_key(encryption).to_raw_any(),
+        InitialStateEvent::with_empty_state_key(history).to_raw_any(),
+    ];
+    request
+}
+
+impl Outbox {
+    /// Returns the private direct chat with `user` and creates one when there is none.
+    ///
+    /// The user is a member of the room or invited to it.
+    pub async fn direct_room(&self, user: &UserId) -> Result<RoomKey, MatrixError> {
+        let user_id = OwnedUserId::try_from(user.as_str()).map_err(sdk_err)?;
+        let mut created = self.created.lock().await;
+        // The SDK lists a created room as a direct chat only after a sync.
+        let known = created
+            .get(user)
+            .and_then(|id| self.client.get_room(id))
+            .filter(|room| room.state() == RoomState::Joined);
+        for room in known.into_iter().chain(self.client.get_dm_rooms(&user_id)) {
+            // Fetches the member list when the store does not hold all of it.
+            let member = room.get_member(&user_id).await.map_err(sdk_err)?;
+            let candidate = Candidate {
+                unsynced: !room.is_state_partially_or_fully_synced(),
+                private: is_private(&room),
+                membership: member.map(|m| m.membership().clone()),
+            };
+            if candidate.serves() {
+                return RoomKey::parse(room.room_id().as_str()).map_err(sdk_err);
+            }
+        }
+        let room = self
+            .client
+            .create_room(direct_room_request(user_id))
+            .await
+            .map_err(sdk_err)?;
+        created.insert(user.clone(), room.room_id().to_owned());
+        RoomKey::parse(room.room_id().as_str()).map_err(sdk_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use matrix_sdk::ruma::user_id;
+    use serde_json::json;
+
+    use super::*;
+
+    fn candidate(private: bool, membership: Option<MembershipState>) -> Candidate {
+        Candidate {
+            unsynced: false,
+            private,
+            membership,
+        }
+    }
+
+    #[test]
+    fn private_room_with_the_user_serves() {
+        assert!(candidate(true, Some(MembershipState::Join)).serves());
+        assert!(candidate(true, Some(MembershipState::Invite)).serves());
+    }
+
+    #[test]
+    fn room_that_is_not_private_does_not_serve() {
+        assert!(!candidate(false, Some(MembershipState::Join)).serves());
+        assert!(!candidate(false, Some(MembershipState::Invite)).serves());
+    }
+
+    #[test]
+    fn room_without_the_user_does_not_serve() {
+        for gone in [
+            Some(MembershipState::Leave),
+            Some(MembershipState::Ban),
+            Some(MembershipState::Knock),
+            None,
+        ] {
+            assert!(!candidate(true, gone.clone()).serves(), "{gone:?}");
+            let unsynced = Candidate {
+                unsynced: true,
+                ..candidate(false, gone.clone())
+            };
+            assert!(!unsynced.serves(), "{gone:?}");
+        }
+    }
+
+    #[test]
+    fn created_room_serves_before_its_state_is_synced() {
+        let created = Candidate {
+            unsynced: true,
+            ..candidate(false, Some(MembershipState::Invite))
+        };
+        assert!(created.serves());
+    }
+
+    #[test]
+    fn request_opens_a_private_encrypted_chat() {
+        let alice = user_id!("@alice:example.org");
+        let request = direct_room_request(alice.to_owned());
+        assert!(request.is_direct);
+        assert_eq!(request.invite, [alice]);
+        assert_eq!(
+            serde_json::to_value(&request.preset).unwrap(),
+            "trusted_private_chat"
+        );
+        // Any other state event, such as a join rule, would override the preset.
+        assert_eq!(
+            serde_json::to_value(&request.initial_state).unwrap(),
+            json!([
+                {
+                    "type": "m.room.encryption",
+                    "state_key": "",
+                    "content": {
+                        "algorithm": "m.megolm.v1.aes-sha2",
+                        "rotation_period_ms": 604_800_000,
+                        "rotation_period_msgs": 100,
+                    },
+                },
+                {
+                    "type": "m.room.history_visibility",
+                    "state_key": "",
+                    "content": {"history_visibility": "invited"},
+                },
+            ])
+        );
+    }
+}
