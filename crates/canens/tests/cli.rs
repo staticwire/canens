@@ -216,6 +216,27 @@ fn cli_probe_plays_a_local_file_when_private_networks_are_allowed() {
         .stdout(predicate::str::contains("RMS"));
 }
 
+#[cfg(unix)]
+#[test]
+fn cli_probe_exits_with_3_when_youtube_asks_to_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../canens-providers/tests/fake-yt-dlp.sh");
+    let program = dir.path().join("yt-dlp");
+    std::os::unix::fs::symlink(script, &program).unwrap();
+    std::fs::write(dir.path().join("env"), "FAKE_YTDLP_MODE=signin\n").unwrap();
+    Command::cargo_bin("canens")
+        .unwrap()
+        .env_clear()
+        .env("CANENS_YOUTUBE__PROGRAM", &program)
+        .args(["probe", "--config"])
+        .arg(dir.path().join("absent.toml"))
+        .arg("https://youtu.be/exampleId01")
+        .assert()
+        .code(3)
+        .stderr("error: YouTube asks to sign in; configure cookies for yt-dlp\n");
+}
+
 #[test]
 fn cli_probe_rejects_too_many_seconds() {
     Command::cargo_bin("canens")

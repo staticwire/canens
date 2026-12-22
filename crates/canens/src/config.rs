@@ -212,6 +212,9 @@ impl Default for PlaybackConfig {
     }
 }
 
+/// Frequent requests put the `YouTube` account at risk.
+const MIN_SESSION_CHECK_INTERVAL: Duration = Duration::from_mins(1);
+
 /// `YouTube` source settings.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -228,6 +231,9 @@ pub struct YoutubeConfig {
     /// Time limit for obtaining the stream of a track.
     #[serde(with = "humantime_serde")]
     pub stream_timeout: Duration,
+    /// Time between two checks of the saved session.
+    #[serde(with = "humantime_serde")]
+    pub session_check_interval: Duration,
     /// Chromium program of the sign-in page.
     pub chromium: PathBuf,
     /// Chromium's sandbox; containers without user namespaces need it off.
@@ -243,6 +249,7 @@ impl Default for YoutubeConfig {
             po_token: None,
             resolve_timeout: Duration::from_secs(60),
             stream_timeout: Duration::from_secs(30),
+            session_check_interval: Duration::from_mins(10),
             chromium: PathBuf::from("chromium"),
             chromium_sandbox: true,
         }
@@ -588,6 +595,12 @@ fn validate_sources(audio: &AudioConfig, youtube: &YoutubeConfig) -> Result<(), 
             return Err(validation(field, "must be longer than zero"));
         }
     }
+    if youtube.session_check_interval < MIN_SESSION_CHECK_INTERVAL {
+        return Err(validation(
+            "youtube.session_check_interval",
+            "must be at least one minute",
+        ));
+    }
     Ok(())
 }
 
@@ -739,6 +752,23 @@ mod tests {
         let err =
             load_sources(None, &env(&[("CANENS_YOUTUBE__STREAM_TIMEOUT", "0s")])).unwrap_err();
         assert!(err.to_string().contains("youtube.stream_timeout"), "{err}");
+    }
+
+    #[test]
+    fn session_check_interval_is_at_least_one_minute() {
+        let load = |value| {
+            load_sources(
+                None,
+                &env(&[("CANENS_YOUTUBE__SESSION_CHECK_INTERVAL", value)]),
+            )
+        };
+        let err = load("59s").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid configuration: `youtube.session_check_interval` must be at least one minute"
+        );
+        let cfg = load("1m").unwrap();
+        assert_eq!(cfg.youtube.session_check_interval, Duration::from_mins(1));
     }
 
     #[test]
@@ -1050,5 +1080,7 @@ max_track_duration = "10m"
         assert_eq!(cfg.audio.stall_timeout, Duration::from_secs(15));
         assert!(!cfg.http_source.allow_private_networks);
         assert_eq!(cfg.youtube.stream_timeout, Duration::from_secs(30));
+        assert!(text.contains("\nsession_check_interval = \"10m\"\n"));
+        assert_eq!(cfg.youtube.session_check_interval, Duration::from_mins(10));
     }
 }

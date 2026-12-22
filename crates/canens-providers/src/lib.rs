@@ -65,6 +65,9 @@ pub enum ProviderError {
     /// The upstream service failed or refused the request.
     #[error("the source is unavailable: {0}")]
     Unavailable(String),
+    /// `YouTube` answered with a bot check and asks to sign in.
+    #[error("the source is unavailable: {}", youtube::SIGN_IN_REQUIRED)]
+    SignInRequired,
     /// The provider did not answer in time.
     #[error("the source timed out")]
     Timeout,
@@ -81,6 +84,7 @@ impl ProviderError {
             Self::Unsupported => "unsupported",
             Self::NotFound => "not_found",
             Self::Unavailable(_) => "unavailable",
+            Self::SignInRequired => "sign_in",
             Self::Timeout => "timeout",
             Self::Internal(_) => "internal",
         }
@@ -126,6 +130,7 @@ mod tests {
             (ProviderError::Unsupported, "unsupported"),
             (ProviderError::NotFound, "not_found"),
             (ProviderError::Unavailable("a".to_owned()), "unavailable"),
+            (ProviderError::SignInRequired, "sign_in"),
             (ProviderError::Timeout, "timeout"),
             (ProviderError::Internal("b".to_owned()), "internal"),
         ] {

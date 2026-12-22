@@ -479,12 +479,7 @@ async fn stderr_is_classified() {
             "private",
             ProviderError::Unavailable("this video is private".to_owned()),
         ),
-        (
-            "signin",
-            ProviderError::Unavailable(
-                "YouTube asks to sign in; configure cookies for yt-dlp".to_owned(),
-            ),
-        ),
+        ("signin", ProviderError::SignInRequired),
         (
             "fail",
             ProviderError::Unavailable("yt-dlp failed".to_owned()),
@@ -504,6 +499,21 @@ async fn stderr_is_classified() {
             "{mode}"
         );
     }
+}
+
+#[tokio::test]
+async fn sign_in_error_has_its_own_kind_and_the_usual_text() {
+    let fake = Fake::new("signin", None);
+    let err = fake
+        .provider()
+        .resolve(&url("https://youtu.be/exampleId01"), &no_limits())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "the source is unavailable: YouTube asks to sign in; configure cookies for yt-dlp"
+    );
+    assert_eq!(err.kind(), "sign_in");
 }
 
 #[tokio::test]
