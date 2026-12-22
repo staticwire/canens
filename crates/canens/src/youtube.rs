@@ -3,7 +3,7 @@
 //! `YouTube` sign-in through the HTTP server of the bot: a Chromium window shown on a page
 //! under `/youtube/`, whose cookies go to the file the `YouTube` provider reads.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,12 +30,12 @@ const PREFIX: &str = "/youtube";
 const SIGN_IN_TIMEOUT: Duration = Duration::from_mins(15);
 
 /// Running sign-in: the address of its page, the routes that serve it and the rooms that got
-/// the address.
+/// the address, each with its command prefix.
 #[derive(Debug)]
 struct Running {
     url: String,
     routes: Router,
-    rooms: HashSet<RoomKey>,
+    rooms: HashMap<RoomKey, String>,
 }
 
 /// Starts sign-ins and serves the page of the one that runs. One runs at a time.
@@ -71,14 +71,20 @@ impl YoutubeSignIn {
 
     /// Starts Chromium and returns the address of the sign-in page, such as
     /// `http://127.0.0.1:23648/youtube/3f9c.../`. While a sign-in runs, returns the address of that one.
-    /// `chat` tells every `room` that got the address how the sign-in ended.
-    pub async fn start(&self, room: RoomKey, chat: Arc<dyn Chat>) -> Result<String> {
+    /// `chat` tells every `room` that got the address how the sign-in ended, and names the
+    /// command with the `prefix` of that room.
+    pub async fn start(
+        &self,
+        room: RoomKey,
+        prefix: String,
+        chat: Arc<dyn Chat>,
+    ) -> Result<String> {
         let mut running = self.running.lock().await;
         let current = match running.as_mut() {
             Some(current) => current,
             None => running.insert(self.open(chat).await?),
         };
-        current.rooms.insert(room);
+        current.rooms.insert(room, prefix);
         Ok(current.url.clone())
     }
 
@@ -97,7 +103,7 @@ impl YoutubeSignIn {
         let running = Running {
             url: format!("{}{PREFIX}{}", self.base, page.path()),
             routes: page.router(&sign_in),
-            rooms: HashSet::new(),
+            rooms: HashMap::new(),
         };
         let this = self.clone();
         tokio::spawn(async move {
@@ -116,28 +122,39 @@ impl YoutubeSignIn {
     ) {
         let result = end.await;
         let ended = self.running.lock().await.take();
-        let text = match result {
+        let (text, retry) = match result {
             Ok(Some(signed_in)) => match self.save(signed_in).await {
-                Ok(()) => "Signed in to YouTube; the session is saved.".to_owned(),
-                Err(why) => {
-                    format!("The YouTube sign-in worked, but the session could not be saved: {why}")
-                }
+                Ok(()) => (
+                    "Signed in to YouTube; the session is saved.".to_owned(),
+                    false,
+                ),
+                Err(why) => (
+                    format!(
+                        "The YouTube sign-in worked, but the session could not be saved: {why}"
+                    ),
+                    false,
+                ),
             },
             Ok(None) => {
                 tracing::warn!("the YouTube sign-in timed out");
-                format!(
-                    "The YouTube sign-in timed out after {} minutes. \
-                     Use login youtube to try again.",
-                    SIGN_IN_TIMEOUT.as_secs() / 60
+                let minutes = SIGN_IN_TIMEOUT.as_secs() / 60;
+                (
+                    format!("The YouTube sign-in timed out after {minutes} minutes."),
+                    true,
                 )
             }
             Err(e) => {
                 tracing::warn!(error = %e, "the YouTube sign-in failed");
-                format!("The YouTube sign-in failed: {e}. Use login youtube to try again.")
+                (format!("The YouTube sign-in failed: {e}."), true)
             }
         };
-        for room in ended.into_iter().flat_map(|r| r.rooms) {
-            chat.notice(&room, Reply::Notice(text.clone())).await;
+        for (room, prefix) in ended.into_iter().flat_map(|r| r.rooms) {
+            let text = if retry {
+                format!("{text} Use {prefix}login youtube to try again.")
+            } else {
+                text.clone()
+            };
+            chat.notice(&room, Reply::Notice(text)).await;
         }
     }
 
@@ -244,7 +261,7 @@ mod tests {
         *sign_in.running.lock().await = Some(Running {
             url: String::new(),
             routes: page,
-            rooms: HashSet::new(),
+            rooms: HashMap::new(),
         });
         let request = axum::http::Request::builder()
             .uri("/youtube/0123/")
@@ -314,14 +331,20 @@ mod tests {
         *sign_in.running.lock().await = Some(Running {
             url: PAGE.to_owned(),
             routes: Router::new(),
-            rooms: HashSet::new(),
+            rooms: HashMap::new(),
         });
         (sign_in, Arc::default())
     }
 
     async fn ask(sign_in: &YoutubeSignIn, chat: &Arc<RecordingChat>, name: &str) {
         let chat = Arc::clone(chat) as Arc<dyn Chat>;
-        assert_eq!(sign_in.start(room(name), chat).await.unwrap(), PAGE);
+        assert_eq!(
+            sign_in
+                .start(room(name), "!".to_owned(), chat)
+                .await
+                .unwrap(),
+            PAGE
+        );
     }
 
     fn signed_in() -> SignedIn {
@@ -371,12 +394,12 @@ mod tests {
         for (result, text) in [
             (
                 Ok(None),
-                "The YouTube sign-in timed out after 15 minutes. Use login youtube to try again.",
+                "The YouTube sign-in timed out after 15 minutes. Use !login youtube to try again.",
             ),
             (
                 Err(SignInError::Exited),
                 "The YouTube sign-in failed: the browser exited during the sign-in. \
-                 Use login youtube to try again.",
+                 Use !login youtube to try again.",
             ),
         ] {
             let (sign_in, chat) = running(dir.path().join("cookies.txt")).await;
@@ -478,7 +501,11 @@ mod tests {
         );
         let chat = Arc::new(RecordingChat::default());
         let started = sign_in
-            .start(room("admin"), Arc::clone(&chat) as Arc<dyn Chat>)
+            .start(
+                room("admin"),
+                "!".to_owned(),
+                Arc::clone(&chat) as Arc<dyn Chat>,
+            )
             .await;
         assert!(started.is_err());
         assert!(sign_in.running.lock().await.is_none());
@@ -513,7 +540,7 @@ mod tests {
             },
             limits,
             playback: PlaybackSettings {
-                prefix: playback.prefix,
+                prefix: "?".to_owned(),
                 default_volume: playback.default_volume,
                 alone_timeout: playback.alone_timeout,
                 idle_timeout: playback.idle_timeout,
@@ -557,7 +584,13 @@ mod tests {
         assert_eq!(chat.notices(), []);
 
         sign_in.finish(ready(Ok(None)), &*chat).await;
-        let rooms: Vec<_> = chat.notices().into_iter().map(|(room, _)| room).collect();
-        assert_eq!(rooms, [room("admin")]);
+        let notices = chat.notices();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].0, room("admin"));
+        let text = &notices[0].1;
+        assert!(
+            text.ends_with(" Use ?login youtube to try again."),
+            "{text}"
+        );
     }
 }

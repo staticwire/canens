@@ -218,7 +218,11 @@ impl RoomActor {
             return Reply::Failed("the YouTube sign-in is off".to_owned());
         };
         match youtube
-            .start(self.room.clone(), Arc::clone(&self.deps.chat))
+            .start(
+                self.room.clone(),
+                self.prefix(),
+                Arc::clone(&self.deps.chat),
+            )
             .await
         {
             Ok(url) => Reply::SignIn {
