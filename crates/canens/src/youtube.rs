@@ -101,16 +101,20 @@ impl YoutubeSignIn {
         };
         let this = self.clone();
         tokio::spawn(async move {
-            let result = sign_in
-                .finish_until(tokio::time::sleep(SIGN_IN_TIMEOUT))
-                .await;
-            this.finish(result, &*chat).await;
+            let end = sign_in.finish_until(tokio::time::sleep(SIGN_IN_TIMEOUT));
+            this.finish(end, &*chat).await;
         });
         Ok(running)
     }
 
-    /// Saves the session, if there is one, and tells the waiting rooms how the sign-in ended.
-    async fn finish(&self, result: Result<Option<SignedIn>, SignInError>, chat: &dyn Chat) {
+    /// Waits for the `end` of the browser, saves the session, if there is one, and tells the
+    /// waiting rooms how the sign-in ended.
+    async fn finish(
+        &self,
+        end: impl Future<Output = Result<Option<SignedIn>, SignInError>>,
+        chat: &dyn Chat,
+    ) {
+        let result = end.await;
         let ended = self.running.lock().await.take();
         let text = match result {
             Ok(Some(signed_in)) => match self.save(signed_in).await {
@@ -190,6 +194,8 @@ async fn forward(State(s): State<YoutubeSignIn>, request: Request) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use std::future::ready;
+
     use async_trait::async_trait;
     use axum::body::Body;
     use canens_audio::{DriverConfig, FfmpegConfig, Timeouts};
@@ -340,7 +346,7 @@ mod tests {
         let (sign_in, chat) = running(cookies.clone()).await;
         ask(&sign_in, &chat, "admin").await;
 
-        sign_in.finish(Ok(Some(signed_in())), &*chat).await;
+        sign_in.finish(ready(Ok(Some(signed_in()))), &*chat).await;
 
         assert_eq!(
             chat.notices(),
@@ -375,7 +381,7 @@ mod tests {
         ] {
             let (sign_in, chat) = running(dir.path().join("cookies.txt")).await;
             ask(&sign_in, &chat, "admin").await;
-            sign_in.finish(result, &*chat).await;
+            sign_in.finish(ready(result), &*chat).await;
             assert_eq!(chat.text(), text);
             assert!(sign_in.running.lock().await.is_none());
         }
@@ -387,7 +393,7 @@ mod tests {
         let (sign_in, chat) = running(dir.path().join("missing/cookies.txt")).await;
         ask(&sign_in, &chat, "admin").await;
 
-        sign_in.finish(Ok(Some(signed_in())), &*chat).await;
+        sign_in.finish(ready(Ok(Some(signed_in()))), &*chat).await;
 
         assert_eq!(
             chat.text(),
@@ -407,7 +413,7 @@ mod tests {
         let (sign_in, chat) = running(cookies).await;
         ask(&sign_in, &chat, "admin").await;
 
-        sign_in.finish(Ok(Some(signed_in())), &*chat).await;
+        sign_in.finish(ready(Ok(Some(signed_in()))), &*chat).await;
 
         let text = chat.text();
         assert!(text.contains("could not be saved"), "{text}");
@@ -421,7 +427,7 @@ mod tests {
         let (sign_in, chat) = running(dir.path().join("cookies.txt")).await;
         ask(&sign_in, &chat, "admin").await;
 
-        sign_in.finish(Ok(Some(signed_in())), &*chat).await;
+        sign_in.finish(ready(Ok(Some(signed_in()))), &*chat).await;
 
         assert_eq!(
             std::fs::read_to_string(dir.path().join("user-agent.txt")).ok(),
@@ -438,7 +444,7 @@ mod tests {
         let (sign_in, chat) = running(cookies.clone()).await;
         ask(&sign_in, &chat, "admin").await;
 
-        sign_in.finish(Ok(Some(signed_in())), &*chat).await;
+        sign_in.finish(ready(Ok(Some(signed_in()))), &*chat).await;
 
         assert_eq!(chat.text(), "Signed in to YouTube; the session is saved.");
         assert_eq!(Jar::load(&cookies).unwrap(), signed_in().jar);
@@ -447,10 +453,14 @@ mod tests {
     #[tokio::test]
     async fn every_waiting_room_is_told_once() {
         let (sign_in, chat) = running(PathBuf::from("/nonexistent/cookies.txt")).await;
-        for name in ["a", "b", "a"] {
-            ask(&sign_in, &chat, name).await;
-        }
-        sign_in.finish(Ok(None), &*chat).await;
+        ask(&sign_in, &chat, "a").await;
+        let end = async {
+            // The browser still runs, so these rooms join its sign-in.
+            ask(&sign_in, &chat, "b").await;
+            ask(&sign_in, &chat, "a").await;
+            Err(SignInError::Exited)
+        };
+        sign_in.finish(end, &*chat).await;
         let rooms: Vec<_> = chat.notices().into_iter().map(|(room, _)| room).collect();
         assert_eq!(rooms, [room("a"), room("b")]);
     }
@@ -472,7 +482,7 @@ mod tests {
             .await;
         assert!(started.is_err());
         assert!(sign_in.running.lock().await.is_none());
-        sign_in.finish(Ok(None), &*chat).await;
+        sign_in.finish(ready(Ok(None)), &*chat).await;
         assert_eq!(chat.notices(), []);
     }
 
@@ -546,7 +556,7 @@ mod tests {
         );
         assert_eq!(chat.notices(), []);
 
-        sign_in.finish(Ok(None), &*chat).await;
+        sign_in.finish(ready(Ok(None)), &*chat).await;
         let rooms: Vec<_> = chat.notices().into_iter().map(|(room, _)| room).collect();
         assert_eq!(rooms, [room("admin")]);
     }
