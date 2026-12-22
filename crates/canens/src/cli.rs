@@ -292,9 +292,9 @@ fn watch_youtube(
         metrics.clone(),
         session,
         cfg.admins.clone(),
-        move |admin, alert| {
+        move |admin, alert, transaction_id| {
             let (outbox, prefix_for) = (outbox.clone(), Arc::clone(&prefix_for));
-            async move { tell_admin(&outbox, &*prefix_for, &admin, alert).await }
+            async move { tell_admin(&outbox, &*prefix_for, &admin, alert, &transaction_id).await }
         },
     )
 }
@@ -305,6 +305,7 @@ async fn tell_admin(
     prefix_for: &(dyn Fn(&RoomKey) -> String + Send + Sync),
     admin: &UserId,
     alert: SignInAlert,
+    transaction_id: &str,
 ) -> Result<()> {
     let room = outbox
         .direct_room(admin)
@@ -312,7 +313,7 @@ async fn tell_admin(
         .context("opening the direct chat")?;
     let notice = render(&Reply::Notice(alert.text(&prefix_for(&room))));
     outbox
-        .notice(&room, &notice)
+        .notice_once(&room, &notice, transaction_id)
         .await
         .context("sending the message")
 }
@@ -600,7 +601,7 @@ mod tests {
             youtube.session_signal(),
             |_, _| async { anyhow::Ok(tesserula::SessionState::Alive) },
             Vec::new(),
-            |_, _| async { Ok(()) },
+            |_, _, _| async { Ok(()) },
         );
         let checks = metrics.youtube_session_checks("alive");
         let reached = async |count| {

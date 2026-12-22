@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Opening a direct chat against canned HTTP answers on loopback.
+//! Direct chats against canned HTTP answers on loopback.
 
 #![allow(clippy::unwrap_used)]
 
@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use canens_core::UserId;
-use canens_matrix::{Client, MatrixError, Outbox};
+use canens_core::{RoomKey, UserId};
+use canens_matrix::{Client, MatrixError, Outbox, Rendered};
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::ruma::RoomId;
@@ -33,6 +33,8 @@ struct Homeserver {
     lost_answer: bool,
     /// Content of `m.direct` that the client uploaded last.
     marked: Mutex<Value>,
+    /// Transaction IDs of the messages, one per request.
+    transactions: Mutex<Vec<String>>,
 }
 
 impl Homeserver {
@@ -45,6 +47,7 @@ impl Homeserver {
             answer_after: Duration::ZERO,
             lost_answer: false,
             marked: Mutex::default(),
+            transactions: Mutex::default(),
         }
     }
 
@@ -90,6 +93,10 @@ impl Homeserver {
         } else if request.starts_with("PUT") && request.contains("/account_data/m.direct") {
             *self.marked.lock().unwrap() = serde_json::from_slice(body).unwrap();
             ("200 OK", json!({}))
+        } else if let Some((_, sent)) = request.split_once("/send/m.room.message/") {
+            let id = sent.split(' ').next().unwrap().to_owned();
+            self.transactions.lock().unwrap().push(id);
+            ("200 OK", json!({"event_id": "$message"}))
         } else {
             (
                 "404 Not Found",
@@ -336,4 +343,24 @@ async fn creation_with_a_lost_answer_is_not_repeated() {
         server.created.load(Ordering::SeqCst)
     );
     assert_eq!(server.created.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn repeated_notice_keeps_its_transaction_id() {
+    let sync = direct_chat("join", "!old:example.org", false);
+    let (client, server) = log_in(Homeserver::new("join", sync)).await;
+    client.sync_once(SyncSettings::new()).await.unwrap();
+    let outbox = Outbox::new(client);
+    let room = RoomKey::parse("!old:example.org").unwrap();
+    let notice = Rendered {
+        plain: Some("hi".to_owned()),
+        ..Rendered::default()
+    };
+    for id in ["first", "first", "second"] {
+        outbox.notice_once(&room, &notice, id).await.unwrap();
+    }
+    assert_eq!(
+        *server.transactions.lock().unwrap(),
+        ["first", "first", "second"]
+    );
 }

@@ -502,6 +502,31 @@ async fn stderr_is_classified() {
 }
 
 #[tokio::test]
+async fn refused_video_is_a_sign_in_error() {
+    let fake = Fake::new("signin-video", None);
+    let err = fake
+        .provider()
+        .stream(&track("exampleId01"))
+        .await
+        .unwrap_err();
+    assert_eq!(err, ProviderError::SignInRequired);
+}
+
+#[tokio::test]
+async fn age_check_is_unavailable() {
+    let fake = Fake::new("age", None);
+    let err = fake
+        .provider()
+        .stream(&track("exampleId01"))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ProviderError::Unavailable("this video is age-restricted".to_owned())
+    );
+}
+
+#[tokio::test]
 async fn sign_in_error_has_its_own_kind_and_the_usual_text() {
     let fake = Fake::new("signin", None);
     let err = fake
@@ -594,6 +619,23 @@ async fn cookie_file_replaces_configured_cookies() {
     assert!(files.contains("FILESECRET"), "{files}");
     // The fake appends the files of every run; only the first carried the configured cookies.
     assert_eq!(files.matches("COOKIESECRET").count(), 1, "{files}");
+}
+
+#[tokio::test]
+async fn unreadable_cookie_file_is_named_without_its_path() {
+    let fake = Fake::print("video.json");
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("cookies.txt");
+    std::fs::write(&file, b"COOKIESECRET\xff").unwrap();
+    let p = Youtube::new(YoutubeOptions {
+        cookie_file: Some(file),
+        ..fake.options()
+    });
+    let err = p.stream(&track("exampleId01")).await.unwrap_err();
+    assert_eq!(
+        err,
+        ProviderError::Internal("cannot read the YouTube cookies: invalid data".to_owned())
+    );
 }
 
 #[tokio::test]
@@ -705,12 +747,18 @@ async fn health_is_cached() {
 const CANARY: &str = "CANENS_TEST_CANARY";
 
 /// Runs the test `name` of this binary in a child process whose environment
-/// holds the canary, since this process cannot change its own environment
-/// safely, and checks that it ran and passed.
+/// holds the canary.
 fn run_with_canary(name: &str) {
+    run_with_env(name, CANARY, "leaked-canary");
+}
+
+/// Runs the test `name` of this binary in a child process with `key` set to
+/// `value`, since this process cannot change its own environment safely, and
+/// checks that it ran and passed.
+fn run_with_env(name: &str, key: &str, value: &str) {
     let out = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name, "--test-threads=1"])
-        .env(CANARY, "leaked-canary")
+        .env(key, value)
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -750,6 +798,34 @@ async fn canary_inner() {
     assert!(!environ.contains(CANARY), "{environ}");
     assert!(!environ.contains("leaked-canary"), "{environ}");
     assert!(environ.lines().any(|l| l.starts_with("PATH=")), "{environ}");
+}
+
+const MISSING_DIR: &str = "/nonexistent-canens-test";
+
+#[test]
+fn missing_temp_dir_is_named_without_its_path() {
+    run_with_env("missing_temp_dir_inner", "TMPDIR", MISSING_DIR);
+}
+
+/// Does nothing unless started by `missing_temp_dir_is_named_without_its_path`.
+#[tokio::test]
+async fn missing_temp_dir_inner() {
+    if std::env::temp_dir() != Path::new(MISSING_DIR) {
+        return;
+    }
+    let p = Youtube::new(YoutubeOptions {
+        program: PathBuf::from("yt-dlp"),
+        cookies: None,
+        cookie_file: None,
+        po_token: None,
+        resolve_timeout: Duration::from_secs(10),
+        stream_timeout: Duration::from_secs(10),
+    });
+    let err = p.stream(&track("exampleId01")).await.unwrap_err();
+    assert_eq!(
+        err,
+        ProviderError::Internal("cannot prepare yt-dlp: entity not found".to_owned())
+    );
 }
 
 /// Whether the process `pid` has exited (gone, or a zombie waiting to be reaped).

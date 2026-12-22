@@ -338,15 +338,18 @@ impl Workspace {
         tokio::task::spawn_blocking(move || {
             let cookies = match cookie_file.map(std::fs::read_to_string) {
                 Some(Ok(text)) => Some(text),
-                Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => {
+                    return Err(format!("cannot read the YouTube cookies: {}", e.kind()));
+                }
                 _ => cookies,
             };
+            // Only the kind: the full text of the error can hold a path.
             Self::create_blocking(cookies, po_token)
+                .map_err(|e| format!("cannot prepare yt-dlp: {}", e.kind()))
         })
         .await
-        .ok()
-        .and_then(Result::ok)
-        .ok_or_else(|| ProviderError::Internal("cannot prepare yt-dlp".to_owned()))
+        .unwrap_or_else(|_| Err("cannot prepare yt-dlp".to_owned()))
+        .map_err(ProviderError::Internal)
     }
 
     fn create_blocking(cookies: Option<String>, po_token: Option<String>) -> io::Result<Self> {
@@ -437,13 +440,16 @@ fn watch_url(id: &str) -> String {
     format!("https://www.youtube.com/watch?v={id}")
 }
 
-/// The error text when `YouTube` answers with a bot check and asks to sign in.
+/// The error text when `YouTube` asks to sign in.
 pub const SIGN_IN_REQUIRED: &str = "YouTube asks to sign in; configure cookies for yt-dlp";
 
 /// Maps a failed run's diagnostics to a user-safe error.
 fn classify(stderr: &[u8]) -> ProviderError {
     let text = String::from_utf8_lossy(stderr);
-    if text.contains("Sign in to confirm") {
+    // The age check concerns one video and says nothing about the session.
+    if text.contains("Sign in to confirm your age") {
+        ProviderError::Unavailable("this video is age-restricted".to_owned())
+    } else if text.contains("Sign in to confirm") || text.contains("Please sign in") {
         ProviderError::SignInRequired
     } else if text.contains("Private video") {
         ProviderError::Unavailable("this video is private".to_owned())

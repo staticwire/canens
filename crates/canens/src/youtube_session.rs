@@ -3,6 +3,8 @@
 //! Watches the saved `YouTube` session: checks it on a timer and on signals, shows the state in
 //! the log and the metrics, and tells the admins when the bot needs a sign-in.
 
+use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,6 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use canens_api::Metrics;
 use canens_core::UserId;
+use serde::{Deserialize, Serialize};
 use tesserula::{Jar, SessionState};
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
@@ -28,6 +31,10 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const SIGN_IN_ERROR_GAP: Duration = Duration::from_mins(1);
 /// Time limit for the message to one admin.
 const TELL_TIMEOUT: Duration = Duration::from_mins(1);
+/// An admin whose message failed is left out this long; every further failure doubles it.
+const FIRST_PAUSE: Duration = Duration::from_mins(1);
+/// The pause of a failing admin grows up to this.
+const LONGEST_PAUSE: Duration = Duration::from_hours(24);
 /// User agent for cookies that did not come from `!login youtube`.
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
 
@@ -112,7 +119,8 @@ impl SignInAlert {
 pub struct SessionWatcher(AbortHandle);
 
 impl SessionWatcher {
-    /// Starts the watcher with requests to `YouTube`. `tell` writes an alert to one of `admins`.
+    /// Starts the watcher with requests to `YouTube`. `tell` writes an alert to one of `admins`
+    /// under a transaction ID, which stays the same when the watcher repeats the message.
     pub fn start<T, Sent>(
         cfg: SourcesConfig,
         metrics: Metrics,
@@ -121,7 +129,7 @@ impl SessionWatcher {
         tell: T,
     ) -> Self
     where
-        T: Fn(UserId, SignInAlert) -> Sent + Send + Sync + 'static,
+        T: Fn(UserId, SignInAlert, String) -> Sent + Send + Sync + 'static,
         Sent: Future<Output = Result<()>> + Send + 'static,
     {
         Self::spawn(async move {
@@ -152,7 +160,7 @@ impl SessionWatcher {
         F: Fn(Jar, String) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<SessionState, E>> + Send + 'static,
         E: Into<anyhow::Error> + Send + 'static,
-        T: Fn(UserId, SignInAlert) -> Sent + Send + Sync + 'static,
+        T: Fn(UserId, SignInAlert, String) -> Sent + Send + Sync + 'static,
         Sent: Future<Output = Result<()>> + Send + 'static,
     {
         Self::spawn(watch(cfg, metrics, signal, check, admins, tell))
@@ -189,7 +197,7 @@ async fn watch<F, Fut, E, T, Sent>(
     F: Fn(Jar, String) -> Fut,
     Fut: Future<Output = Result<SessionState, E>>,
     E: Into<anyhow::Error>,
-    T: Fn(UserId, SignInAlert) -> Sent,
+    T: Fn(UserId, SignInAlert, String) -> Sent,
     Sent: Future<Output = Result<()>>,
 {
     if !cfg.youtube.enabled {
@@ -218,16 +226,17 @@ async fn watch<F, Fut, E, T, Sent>(
                 alert = refused.then_some(SignInAlert::SignInRequired);
                 (None, Some(false))
             }
-            Ok(Some(SessionState::Alive)) => {
+            Ok(Some((_, SessionState::Alive))) => {
                 refused = false;
                 (Some("alive"), Some(true))
             }
-            Ok(Some(SessionState::SignedOut)) => {
+            Ok(Some((session, SessionState::SignedOut))) => {
                 refused = false;
+                told.session_ended(session);
                 alert = Some(SignInAlert::SignedOut);
                 (Some("signed_out"), Some(false))
             }
-            Ok(Some(SessionState::Unknown { status })) => {
+            Ok(Some((_, SessionState::Unknown { status }))) => {
                 tracing::debug!(status, "unclear answer to a check of the YouTube session");
                 (Some("unknown"), None)
             }
@@ -252,9 +261,7 @@ async fn watch<F, Fut, E, T, Sent>(
         if state == Some(true) {
             told.forget_sign_out().await;
         }
-        if let Some(alert) = alert
-            && !told.knows(alert)
-        {
+        if let Some(alert) = alert {
             tell_admins(&admins, &tell, alert, &signal, &mut told).await;
         }
         // Checks without a session make no request, so the first sign-in error needs no gap.
@@ -268,8 +275,8 @@ async fn watch<F, Fut, E, T, Sent>(
     }
 }
 
-/// Sends `alert` to every admin and records it in `told` once one of them got it. A session saved
-/// meanwhile makes the alert stale and ends the sending.
+/// Sends `alert` to the admins who have not got it, except those in a pause after a failure. A
+/// session saved meanwhile makes the alert stale and ends the sending.
 async fn tell_admins<T, Sent>(
     admins: &[UserId],
     tell: &T,
@@ -277,70 +284,140 @@ async fn tell_admins<T, Sent>(
     signal: &SessionSignal,
     told: &mut Told,
 ) where
-    T: Fn(UserId, SignInAlert) -> Sent,
+    T: Fn(UserId, SignInAlert, String) -> Sent,
     Sent: Future<Output = Result<()>>,
 {
     // One after another: a direct chat that hangs while it is created holds back all others.
     for admin in admins {
+        let delivery = told.delivery(alert, admin);
+        if !delivery.is_due() {
+            continue;
+        }
+        let transaction_id = delivery.transaction_id.clone();
         let sent = tokio::select! {
             biased;
             () = signal.session_saved() => return,
-            sent = timeout(TELL_TIMEOUT, tell(admin.clone(), alert)) => sent,
+            sent = timeout(TELL_TIMEOUT, tell(admin.clone(), alert, transaction_id)) => sent,
         };
         match sent.unwrap_or_else(|elapsed| Err(elapsed.into())) {
-            Ok(()) => told.add(alert).await,
-            Err(e) => tracing::warn!(
-                user = %admin,
-                error = %format!("{e:#}"),
-                "cannot tell an admin about the YouTube sign-in"
-            ),
+            Ok(()) => {
+                delivery.told = true;
+                if alert == SignInAlert::SignedOut {
+                    told.save_sign_out().await;
+                }
+            }
+            Err(e) => {
+                delivery.failed();
+                tracing::warn!(
+                    user = %admin,
+                    error = %format!("{e:#}"),
+                    "cannot tell an admin about the YouTube sign-in"
+                );
+            }
         }
     }
 }
 
-/// Alerts that at least one admin got.
+/// One alert on its way to one admin.
+#[derive(Debug)]
+struct Delivery {
+    /// Same for every attempt, so that a homeserver that has the message drops the repetition.
+    /// Random, because some homeservers compare it without the room.
+    transaction_id: String,
+    told: bool,
+    /// Length of the pause after the next failure.
+    pause: Duration,
+    paused_until: Option<Instant>,
+}
+
+impl Delivery {
+    fn new() -> Self {
+        Self {
+            transaction_id: format!("{:032x}", rand::random::<u128>()),
+            told: false,
+            pause: FIRST_PAUSE,
+            paused_until: None,
+        }
+    }
+
+    fn is_due(&self) -> bool {
+        !self.told && self.paused_until.is_none_or(|end| end <= Instant::now())
+    }
+
+    fn failed(&mut self) {
+        self.paused_until = Some(Instant::now() + self.pause);
+        self.pause = LONGEST_PAUSE.min(self.pause * 2);
+    }
+}
+
+/// Which admins got the alerts.
 #[derive(Debug)]
 struct Told {
-    /// File that keeps `sign_out` over a restart.
+    /// File that keeps `session` and who was told of its sign-out over a restart.
     marker: PathBuf,
-    sign_out: bool,
-    refusal: bool,
+    /// The session of `sign_out`, see [`session_hash`].
+    session: Option<u64>,
+    sign_out: BTreeMap<UserId, Delivery>,
+    refusal: BTreeMap<UserId, Delivery>,
+}
+
+/// Content of the marker file.
+#[derive(Default, Serialize, Deserialize)]
+struct Marker {
+    session: Option<u64>,
+    told: Vec<UserId>,
 }
 
 impl Told {
     async fn load(marker: PathBuf) -> Self {
-        let sign_out = tokio::fs::read(&marker).await.is_ok();
+        let bytes = tokio::fs::read(&marker).await.unwrap_or_default();
+        let Marker { session, told } = serde_json::from_slice(&bytes).unwrap_or_default();
+        let known = |admin| {
+            let delivery = Delivery {
+                told: true,
+                ..Delivery::new()
+            };
+            (admin, delivery)
+        };
         Self {
             marker,
-            sign_out,
-            refusal: false,
+            session,
+            sign_out: told.into_iter().map(known).collect(),
+            refusal: BTreeMap::new(),
         }
     }
 
-    fn knows(&self, alert: SignInAlert) -> bool {
-        match alert {
-            SignInAlert::SignedOut => self.sign_out,
-            SignInAlert::SignInRequired => self.refusal,
+    fn delivery(&mut self, alert: SignInAlert, admin: &UserId) -> &mut Delivery {
+        let deliveries = match alert {
+            SignInAlert::SignedOut => &mut self.sign_out,
+            SignInAlert::SignInRequired => &mut self.refusal,
+        };
+        deliveries
+            .entry(admin.clone())
+            .or_insert_with(Delivery::new)
+    }
+
+    /// Starts a new sign-out unless `session` is the one that `sign_out` is about.
+    fn session_ended(&mut self, session: u64) {
+        if self.session.replace(session) != Some(session) {
+            self.sign_out.clear();
         }
     }
 
-    async fn add(&mut self, alert: SignInAlert) {
-        if self.knows(alert) {
-            return;
-        }
-        match alert {
-            SignInAlert::SignedOut => {
-                self.sign_out = true;
-                if let Err(e) = write_marker(&self.marker).await {
-                    tracing::warn!(error = %e, "cannot write the marker of the YouTube sign-out");
-                }
-            }
-            SignInAlert::SignInRequired => self.refusal = true,
+    async fn save_sign_out(&self) {
+        let told = self.sign_out.iter().filter(|(_, delivery)| delivery.told);
+        let content = Marker {
+            session: self.session,
+            told: told.map(|(admin, _)| admin.clone()).collect(),
+        };
+        if let Err(e) = write_marker(&self.marker, &content).await {
+            tracing::warn!(error = %e, "cannot write the marker of the YouTube sign-out");
         }
     }
 
     async fn forget_sign_out(&mut self) {
-        self.sign_out = false;
+        self.session = None;
+        self.sign_out.clear();
         if let Err(e) = tokio::fs::remove_file(&self.marker).await
             && e.kind() != io::ErrorKind::NotFound
         {
@@ -349,21 +426,30 @@ impl Told {
     }
 }
 
-/// File beside `cookie_file` that exists while the admins know of a sign-out.
+/// File beside `cookie_file` that names the session that ended and the admins who know of it.
 fn sign_out_marker(cookie_file: &Path) -> PathBuf {
     cookie_file.with_file_name("sign-out-told")
 }
 
-async fn write_marker(marker: &Path) -> io::Result<()> {
+async fn write_marker(marker: &Path, content: &Marker) -> io::Result<()> {
     // Configured cookies need no directory, so it can be missing.
     if let Some(dir) = marker.parent() {
         tokio::fs::create_dir_all(dir).await?;
     }
-    tokio::fs::write(marker, "").await
+    tokio::fs::write(marker, serde_json::to_vec(content)?).await
 }
 
-/// Checks the session once; `None` means that the cookies hold no session.
-async fn look<F, Fut, E>(cfg: &SourcesConfig, check: &F) -> Result<Option<SessionState>>
+/// Tells the cookies of one session from those of another without showing them.
+fn session_hash(jar: &Jar) -> u64 {
+    // Rust releases can change the hasher; the admins then get one message again.
+    let mut hasher = DefaultHasher::new();
+    jar.to_netscape().hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Checks the session once and returns its hash and state; `None` means that the cookies hold no
+/// session.
+async fn look<F, Fut, E>(cfg: &SourcesConfig, check: &F) -> Result<Option<(u64, SessionState)>>
 where
     F: Fn(Jar, String) -> Fut,
     Fut: Future<Output = Result<SessionState, E>>,
@@ -379,7 +465,9 @@ where
     if !jar.has_session() {
         return Ok(None);
     }
-    check(jar, user_agent).await.map(Some).map_err(Into::into)
+    let session = session_hash(&jar);
+    let state = check(jar, user_agent).await.map_err(Into::into)?;
+    Ok(Some((session, state)))
 }
 
 /// Reads the cookies that the provider uses.
@@ -406,7 +494,7 @@ fn read_user_agent(cookie_file: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::path::PathBuf;
     use std::sync::Mutex;
 
@@ -457,6 +545,10 @@ mod tests {
         Slow(Duration),
         Error,
         Hang,
+        /// The homeserver has the message, and its answer is lost.
+        Lost,
+        /// The homeserver has the message, and its answer takes this long.
+        Late(Duration),
     }
 
     /// Time in whole seconds, admin and text.
@@ -472,6 +564,10 @@ mod tests {
         admins: Vec<UserId>,
         /// Admins that are missing here get every message.
         tells: Arc<Mutex<HashMap<String, Tell>>>,
+        /// Time in whole seconds and admin of every attempt to send a message.
+        attempts: Arc<Mutex<Vec<(u64, String)>>>,
+        /// Transaction IDs that the homeserver knows, whatever the room.
+        transactions: Arc<Mutex<HashSet<String>>>,
         messages: Arc<Mutex<Vec<Message>>>,
     }
 
@@ -495,6 +591,8 @@ mod tests {
                 calls: Arc::default(),
                 admins: Vec::new(),
                 tells: Arc::default(),
+                attempts: Arc::default(),
+                transactions: Arc::default(),
                 messages: Arc::default(),
             }
         }
@@ -549,20 +647,32 @@ mod tests {
             };
             let tells = Arc::clone(&self.tells);
             let messages = Arc::clone(&self.messages);
-            let tell = move |admin: UserId, alert: SignInAlert| {
+            let attempts = Arc::clone(&self.attempts);
+            let transactions = Arc::clone(&self.transactions);
+            let tell = move |admin: UserId, alert: SignInAlert, transaction_id: String| {
                 let admin = admin.as_str().to_owned();
                 let answer = tells.lock().unwrap().get(&admin).copied();
+                let attempt = (started.elapsed().as_secs(), admin.clone());
+                attempts.lock().unwrap().push(attempt);
                 let messages = Arc::clone(&messages);
+                let transactions = Arc::clone(&transactions);
                 async move {
                     match answer {
-                        None | Some(Tell::Sent) => {}
+                        None | Some(Tell::Sent | Tell::Lost | Tell::Late(_)) => {}
                         Some(Tell::Slow(time)) => sleep(time).await,
                         Some(Tell::Error) => return Err(anyhow!("no room")),
                         Some(Tell::Hang) => std::future::pending().await,
                     }
                     let text = alert.text(if admin == ALICE { "!" } else { "?" });
                     let at = started.elapsed().as_secs();
-                    messages.lock().unwrap().push((at, admin, text));
+                    if transactions.lock().unwrap().insert(transaction_id) {
+                        messages.lock().unwrap().push((at, admin, text));
+                    }
+                    match answer {
+                        Some(Tell::Lost) => return Err(anyhow!("the answer was lost")),
+                        Some(Tell::Late(time)) => sleep(time).await,
+                        _ => {}
+                    }
                     Ok(())
                 }
             };
@@ -590,6 +700,13 @@ mod tests {
         /// The messages since the last call.
         fn take_messages(&self) -> Vec<Message> {
             std::mem::take(&mut *self.messages.lock().unwrap())
+        }
+
+        /// Times of the attempts to reach `admin` since the last call.
+        fn take_attempts(&self, admin: &str) -> Vec<u64> {
+            let attempts = std::mem::take(&mut *self.attempts.lock().unwrap());
+            let of_admin = attempts.iter().filter(|(_, to)| to == admin);
+            of_admin.map(|(at, _)| *at).collect()
         }
 
         /// Start times of the checks, in whole seconds.
@@ -984,7 +1101,8 @@ mod tests {
         drop(bench.run(answers, INTERVAL * 3 + secs(1)).await);
         drop(bench.run([signed_out()], secs(1)).await);
         assert_eq!(bench.take_messages(), []);
-        assert_eq!(std::fs::read(bench.file(MARKER)).unwrap(), b"");
+        let marker = std::fs::read_to_string(bench.file(MARKER)).unwrap();
+        assert!(!marker.contains("file"), "{marker}");
     }
 
     #[tokio::test(start_paused = true)]
@@ -1104,7 +1222,39 @@ mod tests {
         );
         sleep(INTERVAL).await;
         assert_eq!(bench.take_messages(), []);
-        assert_eq!(log.take(), [""; 0]);
+        assert_eq!(
+            log.take(),
+            [
+                "WARN cannot tell an admin about the YouTube sign-in user=@alice:example.org error=no room"
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn told_admin_does_not_hold_back_the_next() {
+        let bench = Bench::new().with_admins();
+        bench.answer_of(BOB, Tell::Error);
+        let _watcher = bench.run([signed_out(), signed_out()], secs(1)).await;
+        assert_eq!(bench.take_messages(), [signed_out_to(0, ALICE, "!")]);
+        bench.answer_of(BOB, Tell::Sent);
+        sleep(INTERVAL).await;
+        assert_eq!(bench.take_messages(), [signed_out_to(600, BOB, "?")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_admin_does_not_hold_back_the_next() {
+        let mut bench = Bench::new().with_admins();
+        let interval = ("CANENS_YOUTUBE__SESSION_CHECK_INTERVAL", "1m".to_owned());
+        bench.env.push(interval);
+        bench.answer_of(ALICE, Tell::Error);
+        bench.answer_of(BOB, Tell::Hang);
+        let answers = [signed_out(), signed_out(), signed_out()];
+        let _watcher = bench.run(answers, secs(61)).await;
+        // Alice failed at 0 and 60 and waits until 180; Bob failed at 60 and waits until 120.
+        bench.answer_of(BOB, Tell::Sent);
+        sleep(secs(60)).await;
+        assert_eq!(bench.take_messages(), [signed_out_to(120, BOB, "?")]);
+        assert_eq!(bench.take_attempts(ALICE), [0, 60]);
     }
 
     #[tokio::test(start_paused = true)]
@@ -1210,11 +1360,13 @@ mod tests {
             .await;
         assert_eq!(bench.take_messages().len(), 2);
         let lines = log.take();
-        assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(
-            lines[1].starts_with("WARN cannot write the marker of the YouTube sign-out"),
-            "{lines:?}"
-        );
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        for line in &lines[1..] {
+            assert!(
+                line.starts_with("WARN cannot write the marker of the YouTube sign-out"),
+                "{lines:?}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1273,6 +1425,213 @@ mod tests {
         assert_eq!(bench.take_messages(), []);
         assert!(!bench.file(MARKER).exists());
         assert_eq!(bench.times(), [0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn admin_whose_message_failed_is_told_at_a_later_check() {
+        let bench = Bench::new().with_admins();
+        bench.answer_of(ALICE, Tell::Error);
+        let answers = [signed_out(), unknown(), signed_out(), signed_out()];
+        let watcher = bench.run(answers, secs(1)).await;
+        assert_eq!(bench.take_messages(), [signed_out_to(0, BOB, "?")]);
+        bench.answer_of(ALICE, Tell::Sent);
+        sleep(INTERVAL * 3).await;
+        assert_eq!(bench.take_messages(), [signed_out_to(1200, ALICE, "!")]);
+        drop(watcher);
+        drop(bench.run([signed_out()], secs(1)).await);
+        assert_eq!(bench.take_messages(), []);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sign_in_error_reaches_the_admin_whose_message_failed() {
+        let bench = Bench::empty().with_admins();
+        bench.answer_of(ALICE, Tell::Error);
+        let _watcher = bench.run([], secs(10)).await;
+        bench.signal.sign_in_error();
+        sleep(secs(1)).await;
+        assert_eq!(bench.take_messages(), [sign_in_required_to(10, BOB, "?")]);
+        bench.answer_of(ALICE, Tell::Sent);
+        sleep(INTERVAL * 2).await;
+        assert_eq!(
+            bench.take_messages(),
+            [sign_in_required_to(610, ALICE, "!")]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn restart_reaches_the_admin_who_was_not_told() {
+        let bench = Bench::new().with_admins();
+        bench.answer_of(ALICE, Tell::Error);
+        drop(bench.run([signed_out()], secs(1)).await);
+        assert_eq!(bench.take_messages(), [signed_out_to(0, BOB, "?")]);
+        bench.answer_of(ALICE, Tell::Sent);
+        drop(bench.run([signed_out()], secs(1)).await);
+        assert_eq!(bench.take_messages(), [signed_out_to(0, ALICE, "!")]);
+        drop(bench.run([signed_out()], secs(1)).await);
+        assert_eq!(bench.take_messages(), []);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn admin_listed_twice_gets_one_message() {
+        let mut bench = Bench::new().with_admins();
+        bench.admins.push(bench.admins[0].clone());
+        let _watcher = bench.run([signed_out(), signed_out()], secs(10)).await;
+        assert_eq!(
+            bench.take_messages(),
+            [signed_out_to(0, ALICE, "!"), signed_out_to(0, BOB, "?")]
+        );
+        // Failed messages are not repeated by the second entry either.
+        bench.answer_of(ALICE, Tell::Error);
+        bench.signal.saved();
+        sleep(secs(1)).await;
+        assert_eq!(bench.take_attempts(ALICE), [0, 10]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failing_admin_is_tried_at_growing_pauses() {
+        let mut bench = Bench::new().with_admins();
+        let interval = ("CANENS_YOUTUBE__SESSION_CHECK_INTERVAL", "1m".to_owned());
+        bench.env.push(interval);
+        bench.answer_of(ALICE, Tell::Error);
+        let answers = std::iter::repeat_with(signed_out).take(10_000);
+        let _watcher = bench.run(answers, secs(300_000)).await;
+        // The pause doubles from one minute and stops growing at one day.
+        assert_eq!(
+            bench.take_attempts(ALICE),
+            [
+                0, 60, 180, 420, 900, 1860, 3780, 7620, 15300, 30660, 61380, 122_820, 209_220,
+                295_620,
+            ]
+        );
+        assert_eq!(bench.take_messages(), [signed_out_to(0, BOB, "?")]);
+
+        // Neither admin waits for the pause of the last sign-out.
+        bench.signal.saved();
+        sleep(secs(61)).await;
+        assert_eq!(bench.take_messages(), [signed_out_to(300_000, BOB, "?")]);
+        assert_eq!(bench.take_attempts(ALICE), [300_000, 300_060]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sign_out_of_replaced_cookies_is_told() {
+        let bench = Bench::new().with_admins();
+        let watcher = bench
+            .run([signed_out(), signed_out(), signed_out()], secs(1))
+            .await;
+        assert_eq!(bench.take_messages().len(), 2);
+        std::fs::write(bench.file("cookies.txt"), cookies("new")).unwrap();
+        sleep(INTERVAL * 2).await;
+        assert_eq!(
+            bench.take_messages(),
+            [signed_out_to(600, ALICE, "!"), signed_out_to(600, BOB, "?")]
+        );
+        drop(watcher);
+        std::fs::write(bench.file("cookies.txt"), cookies("newer")).unwrap();
+        drop(bench.run([signed_out()], secs(1)).await);
+        assert_eq!(
+            bench.take_messages(),
+            [signed_out_to(0, ALICE, "!"), signed_out_to(0, BOB, "?")]
+        );
+        drop(bench.run([signed_out()], secs(1)).await);
+        assert_eq!(bench.take_messages(), []);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn marker_of_something_else_counts_as_absent() {
+        for marker in [&b""[..], b"\xff\xfe", b"told\n", b"{}", ALICE.as_bytes()] {
+            let bench = Bench::new().with_admins();
+            std::fs::write(bench.file(MARKER), marker).unwrap();
+            drop(bench.run([signed_out()], secs(1)).await);
+            assert_eq!(bench.take_messages().len(), 2, "{marker:?}");
+            drop(bench.run([signed_out()], secs(1)).await);
+            assert_eq!(bench.take_messages(), [], "{marker:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn message_with_a_lost_answer_is_not_repeated() {
+        for tell in [Tell::Lost, Tell::Late(secs(61))] {
+            let mut bench = Bench::new().with_admins();
+            bench.admins.pop();
+            bench.answer_of(ALICE, tell);
+            let _watcher = bench
+                .run([signed_out(), signed_out()], INTERVAL + secs(1))
+                .await;
+            assert_eq!(bench.take_attempts(ALICE), [0, 600]);
+            assert_eq!(bench.take_messages(), [signed_out_to(0, ALICE, "!")]);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transaction_ids_differ_between_admins_alerts_and_runs() {
+        let bench = Bench::empty().with_admins();
+        for _ in 0..2 {
+            let _watcher = bench.run([signed_out()], secs(1)).await;
+            bench.signal.sign_in_error();
+            sleep(secs(1)).await;
+            std::fs::write(bench.file("cookies.txt"), cookies("new")).unwrap();
+            bench.signal.saved();
+            sleep(secs(1)).await;
+            std::fs::remove_file(bench.file("cookies.txt")).unwrap();
+        }
+        assert_eq!(bench.transactions.lock().unwrap().len(), 8);
+        assert_eq!(bench.take_messages().len(), 8);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sign_in_error_after_a_session_in_between_is_not_told_again() {
+        let bench = Bench::empty().with_admins();
+        let _watcher = bench.run([], secs(1)).await;
+        bench.signal.sign_in_error();
+        sleep(secs(1)).await;
+        assert_eq!(bench.take_messages().len(), 2);
+        std::fs::write(bench.file("cookies.txt"), cookies("new")).unwrap();
+        bench.signal.saved();
+        sleep(secs(1)).await;
+        assert_eq!(bench.metrics.youtube_signed_in().get(), 1);
+        std::fs::remove_file(bench.file("cookies.txt")).unwrap();
+        sleep(INTERVAL).await;
+        bench.signal.sign_in_error();
+        sleep(INTERVAL).await;
+        assert_eq!(bench.metrics.youtube_signed_in().get(), 0);
+        assert_eq!(bench.take_messages(), []);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unclear_check_keeps_an_untold_sign_in_error() {
+        for unclear in [unknown(), Answer::Error] {
+            let bench = Bench::empty().with_admins();
+            bench.answer_of(ALICE, Tell::Error);
+            bench.answer_of(BOB, Tell::Error);
+            let _watcher = bench.run([unclear], secs(10)).await;
+            bench.signal.sign_in_error();
+            sleep(secs(1)).await;
+            std::fs::write(bench.file("cookies.txt"), cookies("new")).unwrap();
+            sleep(INTERVAL).await;
+            assert_eq!(bench.times(), [610]);
+            std::fs::remove_file(bench.file("cookies.txt")).unwrap();
+            bench.answer_of(ALICE, Tell::Sent);
+            sleep(INTERVAL).await;
+            assert_eq!(
+                bench.take_messages(),
+                [sign_in_required_to(1210, ALICE, "!")]
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sign_in_errors_after_a_failed_check_wait_a_minute() {
+        let bench = Bench::new();
+        let _watcher = bench.run([Answer::Error], secs(10)).await;
+        for _ in 0..3 {
+            bench.signal.sign_in_error();
+            sleep(secs(10)).await;
+        }
+        assert_eq!(bench.times(), [0]);
+        sleep(secs(21)).await;
+        bench.signal.sign_in_error();
+        sleep(secs(1)).await;
+        assert_eq!(bench.times(), [0, 61]);
     }
 
     #[tokio::test]

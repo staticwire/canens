@@ -65,7 +65,7 @@ pub enum ProviderError {
     /// The upstream service failed or refused the request.
     #[error("the source is unavailable: {0}")]
     Unavailable(String),
-    /// `YouTube` answered with a bot check and asks to sign in.
+    /// `YouTube` asks to sign in, with a bot check or for the video.
     #[error("the source is unavailable: {}", youtube::SIGN_IN_REQUIRED)]
     SignInRequired,
     /// The provider did not answer in time.
