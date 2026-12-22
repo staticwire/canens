@@ -26,6 +26,7 @@ use canens::room::{MatrixChat, PlaybackSettings, RoomDeps, RoomDepsFactory, Room
 use canens::secret::Secret;
 use canens::sources::{self, RegistrySource};
 use canens::youtube::YoutubeSignIn;
+use canens::youtube_session::SessionWatcher;
 
 use crate::{doctor, probe};
 
@@ -198,6 +199,7 @@ async fn run_bot(
     };
     tracing::info!(?recovery, "encryption recovery is ready");
 
+    let session = youtube.session_signal();
     let deps = room_deps(cfg, &client, store, metrics, youtube);
     let mut router = Router::new(RoomDepsFactory::new(deps));
     tokio::select! {
@@ -257,6 +259,7 @@ async fn run_bot(
     }
     health.set_ready(true);
     tracing::info!("canens is ready");
+    let watcher = SessionWatcher::start(cfg.sources(), metrics.clone(), session);
 
     let outcome = serve(
         &mut router,
@@ -269,6 +272,7 @@ async fn run_bot(
     .await;
     health.set_ready(false);
     tracing::info!("canens stopping");
+    drop(watcher);
     router.shutdown().await;
     sync.stop().await;
     outcome
@@ -338,7 +342,11 @@ fn room_deps(
     youtube: YoutubeSignIn,
 ) -> RoomDeps {
     let sources_cfg = cfg.sources();
-    let registry = Arc::new(sources::counted_registry(&sources_cfg, metrics));
+    let registry = Arc::new(sources::counted_registry(
+        &sources_cfg,
+        metrics,
+        youtube.session_signal(),
+    ));
     let format = match cfg.matrix.membership_format {
         MembershipFormat::RoomState => CallFormat::RoomState,
         MembershipFormat::Msc => CallFormat::Msc,
@@ -491,13 +499,16 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn room_deps_report_to_the_given_metrics() {
+    /// Dependencies of the rooms, as `run_bot` wires them, with `program` in place of yt-dlp.
+    async fn deps_with(program: &Path, metrics: &Metrics) -> (Config, YoutubeSignIn, RoomDeps) {
+        let program = program.to_str().unwrap();
         let env = [
             ("CANENS_MATRIX__HOMESERVER", "https://matrix.example.org"),
             ("CANENS_MATRIX__USER", "@canens:example.org"),
             ("CANENS_MATRIX__PASSWORD", "s3cret"),
-            ("CANENS_YOUTUBE__PROGRAM", "/nonexistent/yt-dlp"),
+            ("CANENS_YOUTUBE__PROGRAM", program),
+            ("CANENS_YOUTUBE__COOKIES", COOKIES),
+            ("CANENS_PATHS__DATA", "/nonexistent"),
         ]
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .into();
@@ -513,9 +524,16 @@ mod tests {
             PathBuf::from("/nonexistent/cookies.txt"),
             DEFAULT_HEALTH_PORT,
         );
-        let metrics = Metrics::new("1.2.3");
+        let deps = room_deps(&cfg, &client, store, metrics, youtube.clone());
+        (cfg, youtube, deps)
+    }
 
-        let deps = room_deps(&cfg, &client, store, &metrics, youtube);
+    const COOKIES: &str = ".youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-3PSID\tcookie-value\n";
+
+    #[tokio::test]
+    async fn room_deps_report_to_the_given_metrics() {
+        let metrics = Metrics::new("1.2.3");
+        let (_, _, deps) = deps_with(Path::new("/nonexistent/yt-dlp"), &metrics).await;
         let yt = url::Url::parse("https://www.youtube.com/watch?v=jNQXAC9IVRw").unwrap();
         deps.registry.resolve(&yt, &deps.resolve).await.unwrap_err();
 
@@ -523,5 +541,52 @@ mod tests {
 
         deps.metrics.active_calls.inc();
         assert_eq!(metrics.active_calls().get(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sign_in_error_of_a_room_reaches_the_session_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../canens-providers/tests/fake-yt-dlp.sh");
+        let program = dir.path().join("yt-dlp");
+        std::os::unix::fs::symlink(script, &program).unwrap();
+        let env = dir.path().join("env");
+        std::fs::write(&env, "FAKE_YTDLP_MODE=unavailable\n").unwrap();
+        let metrics = Metrics::new("1.2.3");
+        let (cfg, youtube, deps) = deps_with(&program, &metrics).await;
+        let _watcher = SessionWatcher::start_with(
+            cfg.sources(),
+            metrics.clone(),
+            youtube.session_signal(),
+            |_, _| async { anyhow::Ok(tesserula::SessionState::Alive) },
+        );
+        let checks = metrics.youtube_session_checks("alive");
+        let reached = async |count| {
+            let wait = async {
+                while checks.get() < count {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), wait).await
+        };
+        reached(1).await.expect("no check at the start");
+
+        // The watcher drops sign-in errors for a minute after a check.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::resume();
+        let yt = url::Url::parse("https://www.youtube.com/watch?v=jNQXAC9IVRw").unwrap();
+        deps.registry.resolve(&yt, &deps.resolve).await.unwrap_err();
+        assert_eq!(metrics.provider_errors("youtube", "not_found").get(), 1);
+        tokio::time::pause();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::resume();
+        assert_eq!(checks.get(), 1, "check after an unavailable video");
+
+        std::fs::write(&env, "FAKE_YTDLP_MODE=signin\n").unwrap();
+        deps.registry.resolve(&yt, &deps.resolve).await.unwrap_err();
+        assert_eq!(metrics.provider_errors("youtube", "sign_in").get(), 1);
+        reached(2).await.expect("no check after the sign-in error");
     }
 }

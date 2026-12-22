@@ -13,9 +13,10 @@ use canens_audio::{DEFAULT_PREFETCH_TTL, DriverConfig, FfmpegConfig, StreamSourc
 use canens_core::{StreamSpec, TrackRef};
 use canens_net::NetPolicy;
 use canens_providers::youtube::{Youtube, YoutubeOptions};
-use canens_providers::{Http, Provider, Registry, ResolveLimits};
+use canens_providers::{Http, Provider, ProviderError, Registry, ResolveLimits};
 
 use crate::config::SourcesConfig;
+use crate::youtube_session::SessionSignal;
 
 /// Time limit for resolving a direct HTTP link (headers, or a playlist
 /// file and the station it names).
@@ -60,12 +61,20 @@ pub fn registry(cfg: &SourcesConfig) -> Registry {
     Registry::new(providers)
 }
 
-/// Builds the [`registry`] whose provider errors count in `metrics`.
+/// Builds the [`registry`] whose provider errors count in `metrics` and whose `YouTube` sign-in
+/// errors reach `session`.
 #[must_use]
-pub fn counted_registry(cfg: &SourcesConfig, metrics: &Metrics) -> Registry {
+pub fn counted_registry(
+    cfg: &SourcesConfig,
+    metrics: &Metrics,
+    session: SessionSignal,
+) -> Registry {
     let metrics = metrics.clone();
     registry(cfg).with_observer(move |provider, error| {
         metrics.provider_errors(provider, error.kind()).inc();
+        if provider == "youtube" && matches!(error, ProviderError::SignInRequired) {
+            session.sign_in_error();
+        }
     })
 }
 
@@ -114,7 +123,6 @@ mod tests {
     use axum::http::Request;
     use canens_api::{Health, router};
     use canens_core::Source;
-    use canens_providers::ProviderError;
     use tower::ServiceExt;
     use url::Url;
 
@@ -153,7 +161,7 @@ mod tests {
         let cfg = sources(&[("CANENS_YOUTUBE__PROGRAM", "/nonexistent/yt-dlp")]);
         let metrics = Metrics::new("1.2.3");
         let yt = Url::parse("https://www.youtube.com/watch?v=jNQXAC9IVRw").unwrap();
-        let err = counted_registry(&cfg, &metrics)
+        let err = counted_registry(&cfg, &metrics, SessionSignal::default())
             .resolve(&yt, &resolve_limits(&cfg))
             .await
             .unwrap_err();

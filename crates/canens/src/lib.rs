@@ -7,3 +7,4 @@ pub mod room;
 pub mod secret;
 pub mod sources;
 pub mod youtube;
+pub mod youtube_session;

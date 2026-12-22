@@ -68,6 +68,8 @@ async fn metrics_render_new_series() {
     metrics.provider_errors("youtube", "timeout").inc();
     metrics.track_failures().inc();
     metrics.actor_restarts().inc();
+    metrics.youtube_signed_in().set(1);
+    metrics.youtube_session_checks("alive").inc();
     let (status, body, _) = get(router(Health::default(), metrics), "/metrics").await;
     assert_eq!(status, StatusCode::OK);
     for series in [
@@ -76,6 +78,8 @@ async fn metrics_render_new_series() {
         "canens_provider_errors_total{provider=\"youtube\",kind=\"timeout\"} 1",
         "canens_track_failures_total 1",
         "canens_actor_restarts_total 1",
+        "canens_youtube_signed_in 1",
+        "canens_youtube_session_checks_total{result=\"alive\"} 1",
     ] {
         assert!(body.contains(series), "missing {series}: {body}");
     }

@@ -46,6 +46,8 @@ pub struct Metrics {
     provider_errors: Family<Vec<(String, String)>, Counter>,
     track_failures: Counter,
     actor_restarts: Counter,
+    youtube_signed_in: Gauge,
+    youtube_session_checks: Family<Vec<(String, String)>, Counter>,
 }
 
 impl Metrics {
@@ -88,6 +90,18 @@ impl Metrics {
             "Room actors restarted after a crash",
             actor_restarts.clone(),
         );
+        let youtube_signed_in = Gauge::default();
+        registry.register(
+            "canens_youtube_signed_in",
+            "Whether the last conclusive check found the YouTube session alive",
+            youtube_signed_in.clone(),
+        );
+        let youtube_session_checks = Family::<Vec<(String, String)>, Counter>::default();
+        registry.register(
+            "canens_youtube_session_checks",
+            "Checks of the YouTube session",
+            youtube_session_checks.clone(),
+        );
         Self {
             registry: Arc::new(registry),
             active_calls,
@@ -95,6 +109,8 @@ impl Metrics {
             provider_errors,
             track_failures,
             actor_restarts,
+            youtube_signed_in,
+            youtube_session_checks,
         }
     }
 
@@ -132,6 +148,20 @@ impl Metrics {
     #[must_use]
     pub fn actor_restarts(&self) -> Counter {
         self.actor_restarts.clone()
+    }
+
+    /// Gauge that is 1 while the `YouTube` session is alive.
+    #[must_use]
+    pub fn youtube_signed_in(&self) -> Gauge {
+        self.youtube_signed_in.clone()
+    }
+
+    /// Counter of checks of the `YouTube` session that ended with `result` (label `result`).
+    #[must_use]
+    pub fn youtube_session_checks(&self, result: &str) -> Counter {
+        self.youtube_session_checks
+            .get_or_create(&vec![("result".to_owned(), result.to_owned())])
+            .clone()
     }
 
     fn render(&self) -> Option<String> {

@@ -24,6 +24,7 @@ use tower::ServiceExt;
 
 use crate::config::YoutubeConfig;
 use crate::room::Chat;
+use crate::youtube_session::SessionSignal;
 
 const PREFIX: &str = "/youtube";
 /// Longest time the browser waits for the user to sign in.
@@ -47,6 +48,7 @@ pub struct YoutubeSignIn {
     /// Address of the HTTP server as seen from the host, such as `http://127.0.0.1:23648`.
     base: String,
     running: Arc<Mutex<Option<Running>>>,
+    session: SessionSignal,
 }
 
 impl YoutubeSignIn {
@@ -58,7 +60,14 @@ impl YoutubeSignIn {
             cookie_file,
             base: format!("http://127.0.0.1:{port}"),
             running: Arc::default(),
+            session: SessionSignal::default(),
         }
+    }
+
+    /// Signal that a saved session raises.
+    #[must_use]
+    pub fn session_signal(&self) -> SessionSignal {
+        self.session.clone()
     }
 
     /// Routes under `/youtube/`; they answer 404 while no sign-in runs.
@@ -172,6 +181,7 @@ impl YoutubeSignIn {
         match saved.await {
             Ok(Ok(())) => {
                 tracing::info!(cookies = count, "saved the YouTube session");
+                self.session.saved();
                 Ok(())
             }
             Ok(Err(e)) => {
@@ -187,6 +197,11 @@ impl YoutubeSignIn {
     }
 }
 
+/// File beside `cookie_file` with the user agent of the browser that signed in.
+pub(crate) fn user_agent_file(cookie_file: &Path) -> PathBuf {
+    cookie_file.with_file_name("user-agent.txt")
+}
+
 /// Replaces `user-agent.txt` beside `cookie_file` in one rename, with mode 0600.
 fn save_user_agent(cookie_file: &Path, user_agent: &str) -> io::Result<()> {
     let tmp = cookie_file.with_file_name("user-agent.txt.tmp");
@@ -195,7 +210,7 @@ fn save_user_agent(cookie_file: &Path, user_agent: &str) -> io::Result<()> {
         _ => {}
     }
     write_secret_file(&tmp, user_agent)?;
-    std::fs::rename(&tmp, cookie_file.with_file_name("user-agent.txt"))
+    std::fs::rename(&tmp, user_agent_file(cookie_file))
 }
 
 async fn forward(State(s): State<YoutubeSignIn>, request: Request) -> Response {
@@ -215,20 +230,22 @@ mod tests {
 
     use async_trait::async_trait;
     use axum::body::Body;
+    use canens_api::Metrics;
     use canens_audio::{DriverConfig, FfmpegConfig, Timeouts};
     use canens_core::{Actor, Command, Limits, LoginService, RoomRules, UserId};
     use canens_net::NetPolicy;
     use canens_providers::{Registry, ResolveLimits};
     use canens_store::Store;
     use canens_voice::fake::FakeTransport;
-    use tesserula::Jar;
+    use tesserula::{Jar, SessionState};
 
     use super::*;
-    use crate::config::PlaybackConfig;
+    use crate::config::{PlaybackConfig, load_sources};
     use crate::room::{
         PlaybackSettings, Resume, RoomDeps, RoomMetrics, RoomMsg, RulesWriteError, spawn_room,
     };
-    use crate::sources::RegistrySource;
+    use crate::sources::{RegistrySource, youtube_cookie_file};
+    use crate::youtube_session::SessionWatcher;
 
     #[tokio::test]
     async fn page_is_not_found_while_no_sign_in_runs() {
@@ -395,6 +412,52 @@ mod tests {
         assert_eq!((mode(&cookies), mode(&user_agent)), (0o600, 0o600));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
         assert!(sign_in.running.lock().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_saved_session_is_checked_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let configured = ".youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-3PSID\tconfigured\n";
+        let env = [
+            ("CANENS_PATHS__DATA", dir.path().to_str().unwrap()),
+            ("CANENS_YOUTUBE__COOKIES", configured),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .into();
+        let cfg = load_sources(Some(Path::new("/nonexistent/canens.toml")), &env).unwrap();
+        let (sign_in, chat) = running(youtube_cookie_file(&cfg)).await;
+        let metrics = Metrics::new("1.2.3");
+        let _watcher = SessionWatcher::start_with(
+            cfg,
+            metrics.clone(),
+            sign_in.session_signal(),
+            |jar, user_agent| async move {
+                let saved = (signed_in().jar, signed_in().user_agent);
+                anyhow::Ok(if (jar, user_agent) == saved {
+                    SessionState::Alive
+                } else {
+                    SessionState::SignedOut
+                })
+            },
+        );
+        // Checks of the configured cookies and of the saved session.
+        let checks = async || {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            ["signed_out", "alive"].map(|result| metrics.youtube_session_checks(result).get())
+        };
+        assert_eq!(checks().await, [1, 0]);
+
+        sign_in.finish(ready(Ok(None)), &*chat).await;
+        assert_eq!(checks().await, [1, 0], "check after a timeout");
+
+        // The directory of the cookie file is missing.
+        sign_in.finish(ready(Ok(Some(signed_in()))), &*chat).await;
+        assert_eq!(checks().await, [1, 0], "check after a failed write");
+
+        std::fs::create_dir(dir.path().join("youtube")).unwrap();
+        sign_in.finish(ready(Ok(Some(signed_in()))), &*chat).await;
+        assert_eq!(checks().await, [1, 1]);
+        assert_eq!(metrics.youtube_signed_in().get(), 1);
     }
 
     #[tokio::test]
