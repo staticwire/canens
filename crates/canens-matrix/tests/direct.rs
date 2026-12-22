@@ -6,14 +6,15 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use canens_core::UserId;
 use canens_matrix::{Client, MatrixError, Outbox};
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::SyncSettings;
+use matrix_sdk::ruma::RoomId;
 use matrix_sdk::{SessionMeta, SessionTokens};
 use serde_json::{Value, json};
 
@@ -30,6 +31,8 @@ struct Homeserver {
     answer_after: Duration,
     /// Whether a proxy loses the answer to a created room.
     lost_answer: bool,
+    /// Content of `m.direct` that the client uploaded last.
+    marked: Mutex<Value>,
 }
 
 impl Homeserver {
@@ -41,10 +44,11 @@ impl Homeserver {
             forbidden: None,
             answer_after: Duration::ZERO,
             lost_answer: false,
+            marked: Mutex::default(),
         }
     }
 
-    fn respond(&self, request: &str) -> (&'static str, Value) {
+    fn respond(&self, request: &str, body: &[u8]) -> (&'static str, Value) {
         let member = |user: &str, membership: &str| {
             json!({
                 "type": "m.room.member",
@@ -84,6 +88,7 @@ impl Homeserver {
             ];
             ("200 OK", json!({"chunk": chunk}))
         } else if request.starts_with("PUT") && request.contains("/account_data/m.direct") {
+            *self.marked.lock().unwrap() = serde_json::from_slice(body).unwrap();
             ("200 OK", json!({}))
         } else {
             (
@@ -118,7 +123,7 @@ fn answer(stream: TcpStream, server: &Homeserver) {
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
 
-    let (status, body) = server.respond(&request);
+    let (status, body) = server.respond(&request, &body);
     let body = body.to_string();
     write!(
         reader.into_inner(),
@@ -208,6 +213,21 @@ async fn second_call_before_the_sync_returns_the_same_room() {
     assert_eq!(first.as_str(), "!direct1:example.org");
     assert_eq!(second, first);
     assert_eq!(server.created.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn created_chat_is_known_and_marked_as_direct() {
+    let (client, server) = log_in(Homeserver::new("invite", json!({}))).await;
+    let room = Outbox::new(client.clone())
+        .direct_room(&alice())
+        .await
+        .unwrap();
+    let id = RoomId::parse(room.as_str()).unwrap();
+    assert!(client.get_room(&id).is_some(), "the SDK does not know {id}");
+    assert_eq!(
+        *server.marked.lock().unwrap(),
+        json!({"@alice:example.org": ["!direct1:example.org"]})
+    );
 }
 
 #[tokio::test]
