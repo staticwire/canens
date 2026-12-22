@@ -439,6 +439,8 @@ mod tests {
                     SessionState::SignedOut
                 })
             },
+            Vec::new(),
+            |_, _| async { Ok(()) },
         );
         // Checks of the configured cookies and of the saved session.
         let checks = async || {

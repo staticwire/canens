@@ -2,13 +2,17 @@
 
 //! Sending bot messages, reactions and the permissions state event.
 
-use canens_core::{PERMS_EVENT_TYPE, RoomKey, RoomRules};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use canens_core::{PERMS_EVENT_TYPE, RoomKey, RoomRules, UserId};
 use matrix_sdk::ruma::events::Mentions;
 use matrix_sdk::ruma::events::reaction::ReactionEventContent;
 use matrix_sdk::ruma::events::relation::{Annotation, InReplyTo, Reply};
 use matrix_sdk::ruma::events::room::message::{Relation, RoomMessageEventContent};
 use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId};
 use matrix_sdk::{Client, Room};
+use tokio::sync::Mutex;
 
 use crate::render::Rendered;
 use crate::{MatrixError, sdk_err};
@@ -16,7 +20,9 @@ use crate::{MatrixError, sdk_err};
 /// Sends rendered replies into rooms.
 #[derive(Clone)]
 pub struct Outbox {
-    client: Client,
+    pub(crate) client: Client,
+    /// Direct rooms that this process created, by user.
+    pub(crate) created: Arc<Mutex<HashMap<UserId, OwnedRoomId>>>,
 }
 
 impl std::fmt::Debug for Outbox {
@@ -51,7 +57,10 @@ impl Outbox {
     /// Creates an outbox on top of a logged-in client.
     #[must_use]
     pub fn new(client: Client) -> Self {
-        Self { client }
+        Self {
+            client,
+            created: Arc::default(),
+        }
     }
 
     fn room(&self, key: &RoomKey) -> Result<Room, MatrixError> {
