@@ -2,6 +2,7 @@
   "URLBlocklist": ["*"],
   "URLAllowlist": [
     "about:blank",
+    "https://*/accounts/SetSID",
     "google.com",
     "youtube.com",
     "gstatic.com",

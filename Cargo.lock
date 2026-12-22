@@ -5464,9 +5464,9 @@ checksum = "8f50febec83f5ee1df3015341d8bd429f2d1cc62bcba7ea2076759d315084683"
 
 [[package]]
 name = "tesserula"
-version = "0.2.0"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "40f722f4e916752c0187796f9f8122a642de161134853177038c74caabbe0e10"
+checksum = "f341efb00ee26b0ec08168663408b8e3a07628f4eb0d3af1885539523b74400c"
 dependencies = [
  "axum",
  "command-fds",
@@ -5477,6 +5477,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
  "url",
 ]
 

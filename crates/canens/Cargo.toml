@@ -31,7 +31,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 figment = { version = "0.10.19", features = ["toml", "env"] }
 canens-core.workspace = true
 humantime-serde.workspace = true
-tesserula = "0.2.0"
+tesserula = "0.3.0"
 serde_json.workspace = true
 rand = "0.10.4"
 time.workspace = true
