@@ -2,7 +2,8 @@
 
 //! End to end: the bot, run as the `canens` binary, plays a tone into a real
 //! encrypted `MatrixRTC` call on the matrix-rust-rtc stand, and a listener in
-//! the call hears it.
+//! the call hears it. Then the bot writes to the listener, its admin, that
+//! `YouTube` asks for a sign-in.
 //!
 //! Needs the stand (`demo/backend` of matrix-rust-rtc, the services of its
 //! first homeserver) and `CANENS_E2E_HOMESERVER`, its client API URL, e.g.
@@ -35,7 +36,7 @@ use anyhow::{Context, Result, bail, ensure};
 use matrix_sdk::ruma::UserId;
 use tokio::process::{Child, Command};
 
-use listener::{Call, Listener};
+use listener::{Call, Listener, wait_for_notice};
 
 /// Environment variable with the client API URL of the stand's homeserver.
 const HOMESERVER_ENV: &str = "CANENS_E2E_HOMESERVER";
@@ -49,6 +50,8 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const BOT_CALL: Duration = Duration::from_secs(60);
 /// How soon after `!stop` the bot must be out of the call.
 const LEAVE_WITHIN: Duration = Duration::from_secs(5);
+/// Longest wait for each step of the direct chat with the bot.
+const DIRECT_CHAT: Duration = Duration::from_secs(60);
 
 /// Registers a throwaway user (open registration of the stand) and returns
 /// its full user ID.
@@ -100,10 +103,18 @@ impl Bot {
         user: &str,
         password: &str,
         server_name: &str,
+        admin: &str,
     ) -> Result<Self> {
         let ffmpeg = support::ffmpeg();
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../canens-providers/tests/fake-yt-dlp.sh");
+        let yt_dlp = dir.join("yt-dlp");
+        std::os::unix::fs::symlink(script, &yt_dlp)?;
+        std::fs::write(dir.join("env"), "FAKE_YTDLP_MODE=signin\n")?;
         let config = format!(
-            r#"[matrix]
+            r#"admins = ["{admin}"]
+
+[matrix]
 homeserver = "{homeserver}"
 user = "{user}"
 
@@ -120,7 +131,9 @@ allow_servers = ["{server_name}"]
 allow_private_networks = true
 
 [youtube]
-enabled = false
+enabled = true
+program = "{yt_dlp}"
+chromium = "{chromium}"
 
 [audio]
 ffmpeg = "{ffmpeg}"
@@ -129,6 +142,8 @@ ffmpeg = "{ffmpeg}"
 data = "{data}"
 cache = "{cache}"
 "#,
+            yt_dlp = yt_dlp.display(),
+            chromium = dir.join("no-chromium").display(),
             ffmpeg = ffmpeg.display(),
             data = dir.join("data").display(),
             cache = dir.join("cache").display(),
@@ -210,7 +225,7 @@ async fn scenario(homeserver: &str, dir: &Path, bot_slot: &mut Option<Bot>) -> R
     let (listener_name, listener_password) =
         (format!("listener-{id}"), format!("pw-{id}-listener"));
     let bot_id = register(&http, homeserver, &bot_name, &bot_password).await?;
-    register(&http, homeserver, &listener_name, &listener_password).await?;
+    let listener_id = register(&http, homeserver, &listener_name, &listener_password).await?;
     let bot_user = UserId::parse(&bot_id)?;
     let server_name = bot_user.server_name().to_string();
 
@@ -227,6 +242,7 @@ async fn scenario(homeserver: &str, dir: &Path, bot_slot: &mut Option<Bot>) -> R
         &bot_name,
         &bot_password,
         &server_name,
+        &listener_id,
     )?);
     let joined = listener.wait_for_member(&room, &bot_user, BOT_JOIN);
     tokio::pin!(joined);
@@ -252,5 +268,25 @@ async fn scenario(homeserver: &str, dir: &Path, bot_slot: &mut Option<Bot>) -> R
 
     listener.say(&room, "!stop").await?;
     call.wait_until_gone(&member, LEAVE_WITHIN).await?;
-    call.leave().await
+    call.leave().await?;
+
+    // The bot has no YouTube session, so the refused link makes it write to its admin.
+    listener
+        .say(&room, "!play https://youtu.be/exampleId01")
+        .await?;
+    let chat = listener.accept_invite(&bot_user, DIRECT_CHAT).await?;
+    wait_for_notice(
+        &chat,
+        "YouTube asks the bot to sign in, so its tracks may not play. Send !login youtube here to sign in.",
+        DIRECT_CHAT,
+    )
+    .await?;
+    // The bot starts the browser only in a chat that it takes as private.
+    listener.say(&chat, "!login youtube").await?;
+    wait_for_notice(
+        &chat,
+        "cannot start the YouTube sign-in: starting Chromium: cannot start the browser",
+        DIRECT_CHAT,
+    )
+    .await
 }

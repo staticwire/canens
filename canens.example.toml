@@ -14,7 +14,8 @@
 #   CANENS_PLAYBACK__PREFIX=?
 # and the list of admins with CANENS_ADMINS='["@admin:example.org"]'.
 
-# Matrix users allowed to run admin commands.
+# Matrix users allowed to run admin commands. The bot writes to them when YouTube
+# needs a sign-in.
 admins = ["@admin:example.org"]
 
 [matrix]

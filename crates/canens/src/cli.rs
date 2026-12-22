@@ -10,10 +10,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use std::sync::Arc;
 
 use canens_api::{Health, Metrics, router};
-use canens_core::UserId;
+use canens_core::{Reply, RoomKey, UserId};
 use canens_matrix::{
     InboundFilter, InvitePolicy, MatrixSettings, Outbox, Supervisor, SyncEvent, SyncLoop,
-    ensure_recovery,
+    ensure_recovery, render,
 };
 use canens_store::Store;
 use canens_voice::{CallFormat, LiveKitTransport};
@@ -26,7 +26,7 @@ use canens::room::{MatrixChat, PlaybackSettings, RoomDeps, RoomDepsFactory, Room
 use canens::secret::Secret;
 use canens::sources::{self, RegistrySource};
 use canens::youtube::YoutubeSignIn;
-use canens::youtube_session::SessionWatcher;
+use canens::youtube_session::{SessionSignal, SessionWatcher, SignInAlert};
 
 use crate::{doctor, probe};
 
@@ -259,7 +259,7 @@ async fn run_bot(
     }
     health.set_ready(true);
     tracing::info!("canens is ready");
-    let watcher = SessionWatcher::start(cfg.sources(), metrics.clone(), session);
+    let watcher = watch_youtube(cfg, &client, metrics, session, router.prefix_for());
 
     let outcome = serve(
         &mut router,
@@ -276,6 +276,45 @@ async fn run_bot(
     router.shutdown().await;
     sync.stop().await;
     outcome
+}
+
+/// Starts the watcher of the `YouTube` session, which writes to the admins of `cfg`.
+fn watch_youtube(
+    cfg: &Config,
+    client: &canens_matrix::Client,
+    metrics: &Metrics,
+    session: SessionSignal,
+    prefix_for: Arc<dyn Fn(&RoomKey) -> String + Send + Sync>,
+) -> SessionWatcher {
+    let outbox = Outbox::new(client.clone());
+    SessionWatcher::start(
+        cfg.sources(),
+        metrics.clone(),
+        session,
+        cfg.admins.clone(),
+        move |admin, alert| {
+            let (outbox, prefix_for) = (outbox.clone(), Arc::clone(&prefix_for));
+            async move { tell_admin(&outbox, &*prefix_for, &admin, alert).await }
+        },
+    )
+}
+
+/// Writes `alert` to `admin` in their direct chat with the bot.
+async fn tell_admin(
+    outbox: &Outbox,
+    prefix_for: &(dyn Fn(&RoomKey) -> String + Send + Sync),
+    admin: &UserId,
+    alert: SignInAlert,
+) -> Result<()> {
+    let room = outbox
+        .direct_room(admin)
+        .await
+        .context("opening the direct chat")?;
+    let notice = render(&Reply::Notice(alert.text(&prefix_for(&room))));
+    outbox
+        .notice(&room, &notice)
+        .await
+        .context("sending the message")
 }
 
 /// Dispatches commands and watches the sync until a stop signal, a sync
@@ -560,6 +599,8 @@ mod tests {
             metrics.clone(),
             youtube.session_signal(),
             |_, _| async { anyhow::Ok(tesserula::SessionState::Alive) },
+            Vec::new(),
+            |_, _| async { Ok(()) },
         );
         let checks = metrics.youtube_session_checks("alive");
         let reached = async |count| {

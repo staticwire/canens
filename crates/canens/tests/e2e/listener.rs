@@ -2,7 +2,7 @@
 
 //! The listener of the end-to-end test: a second Matrix account that creates
 //! the encrypted room, joins the call as a participant that subscribes to
-//! others, and measures the audio the bot publishes.
+//! others, measures the audio the bot publishes, and reads its direct chat.
 
 use std::collections::VecDeque;
 use std::f64::consts::PI;
@@ -13,15 +13,19 @@ use futures_util::StreamExt;
 use matrix_rtc_call_sdk::{CallEvent, LiveKitCall, LiveKitCallOptions};
 use matrix_rtc_core::compat::MembershipFormat;
 use matrix_rtc_transport::MediaStreamKind;
+use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk::encryption::EncryptionSettings;
+use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoomRequest;
-use matrix_sdk::ruma::events::InitialStateEvent;
 use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
 use matrix_sdk::ruma::events::room::history_visibility::{
     HistoryVisibility, RoomHistoryVisibilityEventContent,
 };
 use matrix_sdk::ruma::events::room::message::{
     MessageType, OriginalSyncRoomMessageEvent, RoomMessageEventContent,
+};
+use matrix_sdk::ruma::events::{
+    AnySyncMessageLikeEvent, AnySyncTimelineEvent, InitialStateEvent, SyncMessageLikeEvent,
 };
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedUserId, UserId};
@@ -183,6 +187,28 @@ impl Listener {
         }
     }
 
+    /// Joins the room that `user` invites the listener to.
+    pub async fn accept_invite(&self, user: &UserId, within: Duration) -> Result<Room> {
+        let deadline = Instant::now() + within;
+        loop {
+            let mut seen = Vec::new();
+            for room in self.client.invited_rooms() {
+                match room.invite_details().await {
+                    Ok(invite) if invite.inviter_id == user => {
+                        room.join().await.context("accepting the invite")?;
+                        return Ok(room);
+                    }
+                    Ok(invite) => seen.push(format!("invite from {}", invite.inviter_id)),
+                    Err(e) => seen.push(format!("unreadable invite: {e}")),
+                }
+            }
+            if Instant::now() >= deadline {
+                bail!("no invite from {user} within {within:?}; seen: {seen:?}");
+            }
+            sleep(Duration::from_millis(500)).await;
+        }
+    }
+
     /// Starts collecting the notices that other users send to `room`.
     pub fn watch_notices(&self, room: &Room) -> Notices {
         let (tx, rx) = unbounded_channel();
@@ -223,6 +249,52 @@ impl Listener {
             .await
             .with_context(|| format!("sending {text:?}"))?;
         Ok(())
+    }
+}
+
+/// Waits until the latest messages of `room` hold a notice that starts with `text`, sent before
+/// or after the listener joined.
+pub async fn wait_for_notice(room: &Room, text: &str, within: Duration) -> Result<()> {
+    let deadline = Instant::now() + within;
+    loop {
+        let page = room
+            .messages(MessagesOptions::backward())
+            .await
+            .context("reading the messages of the room")?;
+        if page
+            .chunk
+            .iter()
+            .filter_map(notice_body)
+            .any(|body| body.starts_with(text))
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            let seen: Vec<String> = page
+                .chunk
+                .iter()
+                .map(|event| match notice_body(event) {
+                    Some(body) => format!("notice {body:?}"),
+                    None => format!("{:?}", event.raw().get_field::<String>("type")),
+                })
+                .collect();
+            bail!("no notice {text:?} within {within:?}; seen: {seen:?}");
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// The text of a decrypted notice.
+fn notice_body(event: &TimelineEvent) -> Option<String> {
+    let Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(
+        SyncMessageLikeEvent::Original(message),
+    ))) = event.raw().deserialize()
+    else {
+        return None;
+    };
+    match message.content.msgtype {
+        MessageType::Notice(notice) => Some(notice.body),
+        _ => None,
     }
 }
 
