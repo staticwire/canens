@@ -16,11 +16,14 @@ use crate::{Provider, ProviderError, ProviderHealth, ResolveLimits, Resolved};
 
 const CRASHED: &str = "provider crashed";
 
+type Observer = Box<dyn Fn(&'static str, &ProviderError) + Send + Sync>;
+
 /// Providers in priority order plus the set of providers that crashed and
 /// have not succeeded since.
 pub struct Registry {
     providers: Vec<Arc<dyn Provider>>,
     crashed: Mutex<HashSet<&'static str>>,
+    observer: Option<Observer>,
 }
 
 impl std::fmt::Debug for Registry {
@@ -39,7 +42,19 @@ impl Registry {
         Self {
             providers,
             crashed: Mutex::new(HashSet::new()),
+            observer: None,
         }
+    }
+
+    /// Calls `observer` with the provider ID and the error of every failed
+    /// [`Self::resolve`] and [`Self::stream`] that reached a provider.
+    #[must_use]
+    pub fn with_observer(
+        mut self,
+        observer: impl Fn(&'static str, &ProviderError) + Send + Sync + 'static,
+    ) -> Self {
+        self.observer = Some(Box::new(observer));
+        self
     }
 
     /// Returns the first provider that matches the URL.
@@ -102,7 +117,7 @@ impl Registry {
         id: &'static str,
         result: Result<Result<T, ProviderError>, JoinError>,
     ) -> Result<T, ProviderError> {
-        match result {
+        let result = match result {
             Ok(inner) => {
                 if inner.is_ok() {
                     self.set_crashed(id, false);
@@ -116,7 +131,11 @@ impl Registry {
             Err(_) => Err(ProviderError::Internal(
                 "provider task cancelled".to_owned(),
             )),
+        };
+        if let (Err(error), Some(observer)) = (&result, &self.observer) {
+            observer(id, error);
         }
+        result
     }
 
     fn is_crashed(&self, id: &'static str) -> bool {
@@ -300,6 +319,95 @@ mod tests {
         assert_eq!(reg.health().await[0], ("youtube", ProviderHealth::Healthy));
     }
 
+    /// Fails every call with its error.
+    struct Failing(ProviderError);
+
+    #[async_trait]
+    impl Provider for Failing {
+        fn id(&self) -> &'static str {
+            "http"
+        }
+        fn matches(&self, input: &Url) -> bool {
+            input.host_str() == Some("failing.example.org")
+        }
+        async fn resolve(&self, _: &Url, _: &ResolveLimits) -> Result<Resolved, ProviderError> {
+            Err(self.0.clone())
+        }
+        async fn stream(&self, _: &TrackRef) -> Result<StreamSpec, ProviderError> {
+            Err(self.0.clone())
+        }
+        async fn health(&self) -> ProviderHealth {
+            ProviderHealth::Healthy
+        }
+    }
+
+    type Reports = Arc<Mutex<Vec<(&'static str, ProviderError)>>>;
+
+    fn observed(providers: Vec<Arc<dyn Provider>>) -> (Registry, Reports) {
+        let reports = Reports::default();
+        let seen = Arc::clone(&reports);
+        let reg = Registry::new(providers)
+            .with_observer(move |id, error| seen.lock().unwrap().push((id, error.clone())));
+        (reg, reports)
+    }
+
+    #[tokio::test]
+    async fn failed_calls_are_reported_once() {
+        let (reg, reports) = observed(vec![Arc::new(Failing(ProviderError::Timeout))]);
+
+        let err = reg
+            .resolve(&url("https://failing.example.org/"), &limits())
+            .await
+            .unwrap_err();
+        assert_eq!(err, ProviderError::Timeout);
+        assert_eq!(*reports.lock().unwrap(), [("http", ProviderError::Timeout)]);
+
+        reports.lock().unwrap().clear();
+        let err = reg.stream(&track(Source::Http)).await.unwrap_err();
+        assert_eq!(err, ProviderError::Timeout);
+        assert_eq!(*reports.lock().unwrap(), [("http", ProviderError::Timeout)]);
+    }
+
+    #[tokio::test]
+    async fn panic_is_reported_as_internal() {
+        let bad = Fake::new("youtube", "bad.example.org");
+        bad.panic.store(true, Ordering::SeqCst);
+        let (reg, reports) = observed(vec![bad]);
+
+        reg.resolve(&url("https://bad.example.org/"), &limits())
+            .await
+            .unwrap_err();
+        let reports = reports.lock().unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!((reports[0].0, reports[0].1.kind()), ("youtube", "internal"));
+    }
+
+    #[tokio::test]
+    async fn aborted_task_is_reported_as_internal() {
+        let (reg, reports) = observed(Vec::new());
+        let call = tokio::spawn(std::future::pending::<Result<(), ProviderError>>());
+        call.abort();
+
+        let err = reg.settle("http", call.await).unwrap_err();
+        assert_eq!(err.kind(), "internal");
+        assert_eq!(*reports.lock().unwrap(), [("http", err)]);
+    }
+
+    #[tokio::test]
+    async fn calls_without_a_provider_error_are_not_reported() {
+        let (reg, reports) = observed(vec![Fake::new("http", "good.example.org")]);
+
+        reg.resolve(&url("https://good.example.org/"), &limits())
+            .await
+            .unwrap();
+        reg.stream(&track(Source::Http)).await.unwrap();
+        reg.resolve(&url("https://unhandled.example.org/"), &limits())
+            .await
+            .unwrap_err();
+        reg.stream(&track(Source::Youtube)).await.unwrap_err();
+        assert_eq!(*reports.lock().unwrap(), []);
+    }
+
     /// Never finishes a call; records when one starts and when it is dropped.
     #[derive(Default)]
     struct Slow {
@@ -356,7 +464,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_a_call_cancels_the_provider() {
         let slow = Arc::new(Slow::default());
-        let reg = Registry::new(vec![slow.clone()]);
+        let (reg, reports) = observed(vec![slow.clone()]);
         let input = url("https://example.org/");
 
         let limits = limits();
@@ -383,6 +491,7 @@ mod tests {
             () = slow.started.notified() => {}
         }
         assert_cancelled(&slow).await;
+        assert_eq!(*reports.lock().unwrap(), []);
     }
 
     #[tokio::test]

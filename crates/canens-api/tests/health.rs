@@ -65,7 +65,7 @@ async fn metrics_render_new_series() {
     let metrics = Metrics::new("1.2.3");
     metrics.active_calls().inc();
     metrics.queued_entries().inc_by(3);
-    metrics.provider_errors("youtube").inc();
+    metrics.provider_errors("youtube", "timeout").inc();
     metrics.track_failures().inc();
     metrics.actor_restarts().inc();
     let (status, body, _) = get(router(Health::default(), metrics), "/metrics").await;
@@ -73,7 +73,7 @@ async fn metrics_render_new_series() {
     for series in [
         "canens_active_calls 1",
         "canens_queued_entries 3",
-        "canens_provider_errors_total{provider=\"youtube\"} 1",
+        "canens_provider_errors_total{provider=\"youtube\",kind=\"timeout\"} 1",
         "canens_track_failures_total 1",
         "canens_actor_restarts_total 1",
     ] {
