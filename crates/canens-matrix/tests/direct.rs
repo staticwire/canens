@@ -8,6 +8,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use canens_core::UserId;
 use canens_matrix::{Client, MatrixError, Outbox};
@@ -25,6 +26,10 @@ struct Homeserver {
     sync: Value,
     /// Endpoint that answers `M_FORBIDDEN`.
     forbidden: Option<&'static str>,
+    /// Time between the creation of a room and the answer.
+    answer_after: Duration,
+    /// Whether a proxy loses the answer to a created room.
+    lost_answer: bool,
 }
 
 impl Homeserver {
@@ -34,6 +39,8 @@ impl Homeserver {
             alice,
             sync,
             forbidden: None,
+            answer_after: Duration::ZERO,
+            lost_answer: false,
         }
     }
 
@@ -60,10 +67,16 @@ impl Homeserver {
             ("200 OK", self.sync.clone())
         } else if request.contains("/createRoom") {
             let n = self.created.fetch_add(1, Ordering::SeqCst) + 1;
-            (
-                "200 OK",
-                json!({"room_id": format!("!direct{n}:example.org")}),
-            )
+            std::thread::sleep(self.answer_after);
+            let status = if self.lost_answer {
+                "502 Bad Gateway"
+            } else {
+                "200 OK"
+            };
+            (status, json!({"room_id": direct(n)}))
+        } else if request.contains("/join") {
+            let n = self.created.load(Ordering::SeqCst);
+            ("200 OK", json!({"room_id": direct(n)}))
         } else if request.contains("/members") {
             let chunk = [
                 member("@canens:example.org", "join"),
@@ -79,6 +92,11 @@ impl Homeserver {
             )
         }
     }
+}
+
+/// ID of the `n`th created room.
+fn direct(n: usize) -> String {
+    format!("!direct{n}:example.org")
 }
 
 /// Answers one request.
@@ -257,4 +275,45 @@ async fn refused_creation_is_an_error() {
     .await;
     let result = Outbox::new(client).direct_room(&alice()).await;
     assert!(matches!(result, Err(MatrixError::Sdk(_))), "{result:?}");
+}
+
+#[tokio::test]
+async fn creation_outlives_the_call_that_started_it() {
+    let (client, server) = log_in(Homeserver {
+        answer_after: Duration::from_millis(300),
+        ..Homeserver::new("invite", json!({}))
+    })
+    .await;
+    let outbox = Outbox::new(client);
+    let first = outbox.clone();
+    let call = tokio::spawn(async move { first.direct_room(&alice()).await });
+    let started = async {
+        while server.created.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), started)
+        .await
+        .unwrap();
+    call.abort();
+    let room = outbox.direct_room(&alice()).await.unwrap();
+    assert_eq!(room.as_str(), "!direct1:example.org");
+    assert_eq!(server.created.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn creation_with_a_lost_answer_is_not_repeated() {
+    let (client, server) = log_in(Homeserver {
+        lost_answer: true,
+        ..Homeserver::new("invite", json!({}))
+    })
+    .await;
+    let outbox = Outbox::new(client);
+    let result = tokio::time::timeout(Duration::from_secs(10), outbox.direct_room(&alice())).await;
+    assert!(
+        matches!(result, Ok(Err(MatrixError::Sdk(_)))),
+        "{result:?}, {} rooms",
+        server.created.load(Ordering::SeqCst)
+    );
+    assert_eq!(server.created.load(Ordering::SeqCst), 1);
 }

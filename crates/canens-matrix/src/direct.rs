@@ -2,9 +2,11 @@
 
 //! Private direct chats between the bot and one user.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use canens_core::{RoomKey, UserId};
-use matrix_sdk::RoomState;
-use matrix_sdk::ruma::OwnedUserId;
+use matrix_sdk::config::RequestConfig;
 use matrix_sdk::ruma::api::client::room::create_room::v3::{Request, RoomPreset};
 use matrix_sdk::ruma::events::InitialStateEvent;
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
@@ -12,6 +14,9 @@ use matrix_sdk::ruma::events::room::history_visibility::{
     HistoryVisibility, RoomHistoryVisibilityEventContent,
 };
 use matrix_sdk::ruma::events::room::member::MembershipState;
+use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId};
+use matrix_sdk::{Client, RoomState};
+use tokio::sync::OwnedMutexGuard;
 
 use crate::inbound::is_private;
 use crate::outbound::Outbox;
@@ -54,13 +59,40 @@ fn direct_room_request(user: OwnedUserId) -> Request {
     request
 }
 
+/// Creates the direct chat with `user`, records it in `created` and marks it in `m.direct`.
+async fn create_direct_room(
+    client: Client,
+    user: UserId,
+    user_id: OwnedUserId,
+    mut created: OwnedMutexGuard<HashMap<UserId, OwnedRoomId>>,
+) -> Result<OwnedRoomId, MatrixError> {
+    // Repeating a request whose answer was lost would create one more room.
+    let id = client
+        .send(direct_room_request(user_id.clone()))
+        .with_request_config(RequestConfig::new().disable_retry())
+        .await
+        .map_err(sdk_err)?
+        .room_id;
+    created.insert(user, id.clone());
+    drop(created);
+    if let Err(e) = client.account().mark_as_dm(&id, &[user_id]).await {
+        tracing::warn!(error = %e, "cannot mark a room as a direct chat");
+    }
+    Ok(id)
+}
+
 impl Outbox {
     /// Returns the private direct chat with `user` and creates one when there is none.
     ///
     /// The user is a member of the room or invited to it.
     pub async fn direct_room(&self, user: &UserId) -> Result<RoomKey, MatrixError> {
         let user_id = OwnedUserId::try_from(user.as_str()).map_err(sdk_err)?;
-        let mut created = self.created.lock().await;
+        let created = Arc::clone(&self.created).lock_owned().await;
+        if let Some(id) = created.get(user)
+            && self.client.get_room(id).is_none()
+        {
+            self.client.join_room_by_id(id).await.map_err(sdk_err)?;
+        }
         // The SDK lists a created room as a direct chat only after a sync.
         let known = created
             .get(user)
@@ -78,13 +110,14 @@ impl Outbox {
                 return RoomKey::parse(room.room_id().as_str()).map_err(sdk_err);
             }
         }
-        let room = self
-            .client
-            .create_room(direct_room_request(user_id))
+        // In a task of its own, so that a caller that gives up does not lose the new room.
+        let creation = create_direct_room(self.client.clone(), user.clone(), user_id, created);
+        let id = tokio::spawn(creation)
             .await
-            .map_err(sdk_err)?;
-        created.insert(user.clone(), room.room_id().to_owned());
-        RoomKey::parse(room.room_id().as_str()).map_err(sdk_err)
+            .map_err(|_| MatrixError::Task)??;
+        // The bot is in the room already; joining it makes the room known to the SDK.
+        self.client.join_room_by_id(&id).await.map_err(sdk_err)?;
+        RoomKey::parse(id.as_str()).map_err(sdk_err)
     }
 }
 
