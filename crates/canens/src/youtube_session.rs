@@ -1231,6 +1231,33 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn told_admin_does_not_hold_back_the_next() {
+        let bench = Bench::new().with_admins();
+        bench.answer_of(BOB, Tell::Error);
+        let _watcher = bench.run([signed_out(), signed_out()], secs(1)).await;
+        assert_eq!(bench.take_messages(), [signed_out_to(0, ALICE, "!")]);
+        bench.answer_of(BOB, Tell::Sent);
+        sleep(INTERVAL).await;
+        assert_eq!(bench.take_messages(), [signed_out_to(600, BOB, "?")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn paused_admin_does_not_hold_back_the_next() {
+        let mut bench = Bench::new().with_admins();
+        let interval = ("CANENS_YOUTUBE__SESSION_CHECK_INTERVAL", "1m".to_owned());
+        bench.env.push(interval);
+        bench.answer_of(ALICE, Tell::Error);
+        bench.answer_of(BOB, Tell::Hang);
+        let answers = [signed_out(), signed_out(), signed_out()];
+        let _watcher = bench.run(answers, secs(61)).await;
+        // Alice failed at 0 and 60 and waits until 180; Bob failed at 60 and waits until 120.
+        bench.answer_of(BOB, Tell::Sent);
+        sleep(secs(60)).await;
+        assert_eq!(bench.take_messages(), [signed_out_to(120, BOB, "?")]);
+        assert_eq!(bench.take_attempts(ALICE), [0, 60]);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn hanging_admin_is_given_up_after_60_seconds() {
         let bench = Bench::new().with_admins();
         bench.answer_of(ALICE, Tell::Hang);
