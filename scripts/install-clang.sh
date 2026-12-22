@@ -13,8 +13,27 @@ if [ "$(id -u)" -ne 0 ]; then
     sudo=(sudo)
 fi
 
-"${sudo[@]}" apt-get update
-"${sudo[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl gnupg
+# apt-get can hang past its own timeouts when a mirror stalls. Only downloads go through here:
+# killing dpkg would leave packages half installed.
+apt_fetch() {
+    local attempt
+    for attempt in 1 2 3; do
+        if "${sudo[@]}" timeout --signal=KILL 180 apt-get "$@"; then
+            return 0
+        fi
+        echo "apt-get $1 failed or hung, attempt $attempt of 3" >&2
+        sleep 5
+    done
+    return 1
+}
+
+apt_install() {
+    apt_fetch install -y --no-install-recommends --download-only "$@"
+    "${sudo[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@"
+}
+
+apt_fetch update
+apt_install ca-certificates curl gnupg
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
@@ -35,10 +54,9 @@ codename=$(. /etc/os-release && echo "$VERSION_CODENAME")
 echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.gpg] https://apt.llvm.org/$codename/ llvm-toolchain-$codename-$version main" |
     "${sudo[@]}" tee /etc/apt/sources.list.d/llvm.list >/dev/null
 
-"${sudo[@]}" apt-get update
+apt_fetch update
 # webrtc-sys also reads the GLib headers through pkg-config.
-"${sudo[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-    "clang-$version" "libclang-$version-dev" libglib2.0-dev pkg-config
+apt_install "clang-$version" "libclang-$version-dev" libglib2.0-dev pkg-config
 
 # Point the build scripts of webrtc-sys and bindgen at it.
 if [ -n "${GITHUB_ENV:-}" ]; then
