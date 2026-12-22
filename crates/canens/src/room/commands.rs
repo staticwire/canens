@@ -2,6 +2,7 @@
 
 //! What each chat command does to a room.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use canens_core::{
@@ -216,7 +217,10 @@ impl RoomActor {
         let Some(youtube) = &self.deps.youtube else {
             return Reply::Failed("the YouTube sign-in is off".to_owned());
         };
-        match youtube.start().await {
+        match youtube
+            .start(self.room.clone(), Arc::clone(&self.deps.chat))
+            .await
+        {
             Ok(url) => Reply::SignIn {
                 service: "YouTube".to_owned(),
                 url,

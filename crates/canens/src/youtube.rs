@@ -3,7 +3,9 @@
 //! `YouTube` sign-in through the HTTP server of the bot: a Chromium window shown on a page
 //! under `/youtube/`, whose cookies go to the file the `YouTube` provider reads.
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,21 +15,27 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
+use canens_core::{Reply, RoomKey};
+use canens_matrix::write_secret_file;
+use tesserula::browser::SignInError;
 use tesserula::{SignIn, SignInConfig, SignInPage, SignedIn};
 use tokio::sync::Mutex;
 use tower::ServiceExt;
 
 use crate::config::YoutubeConfig;
+use crate::room::Chat;
 
 const PREFIX: &str = "/youtube";
 /// Longest time the browser waits for the user to sign in.
 const SIGN_IN_TIMEOUT: Duration = Duration::from_mins(15);
 
-/// Running sign-in: the address of its page and the routes that serve it.
+/// Running sign-in: the address of its page, the routes that serve it and the rooms that got
+/// the address.
 #[derive(Debug)]
 struct Running {
     url: String,
     routes: Router,
+    rooms: HashSet<RoomKey>,
 }
 
 /// Starts sign-ins and serves the page of the one that runs. One runs at a time.
@@ -63,11 +71,18 @@ impl YoutubeSignIn {
 
     /// Starts Chromium and returns the address of the sign-in page, such as
     /// `http://127.0.0.1:23648/youtube/3f9c.../`. While a sign-in runs, returns the address of that one.
-    pub async fn start(&self) -> Result<String> {
+    /// `chat` tells every `room` that got the address how the sign-in ended.
+    pub async fn start(&self, room: RoomKey, chat: Arc<dyn Chat>) -> Result<String> {
         let mut running = self.running.lock().await;
-        if let Some(r) = running.as_ref() {
-            return Ok(r.url.clone());
-        }
+        let current = match running.as_mut() {
+            Some(current) => current,
+            None => running.insert(self.open(chat).await?),
+        };
+        current.rooms.insert(room);
+        Ok(current.url.clone())
+    }
+
+    async fn open(&self, chat: Arc<dyn Chat>) -> Result<Running> {
         let dir = self
             .cookie_file
             .parent()
@@ -79,35 +94,87 @@ impl YoutubeSignIn {
         config.sandbox = self.sandbox;
         let sign_in = SignIn::start(config).await.context("starting Chromium")?;
         let page = SignInPage::new()?;
-        let url = format!("{}{PREFIX}{}", self.base, page.path());
-        *running = Some(Running {
-            url: url.clone(),
+        let running = Running {
+            url: format!("{}{PREFIX}{}", self.base, page.path()),
             routes: page.router(&sign_in),
-        });
+            rooms: HashSet::new(),
+        };
         let this = self.clone();
         tokio::spawn(async move {
             let result = sign_in
                 .finish_until(tokio::time::sleep(SIGN_IN_TIMEOUT))
                 .await;
-            *this.running.lock().await = None;
-            match result {
-                Ok(Some(signed_in)) => this.save(signed_in).await,
-                Ok(None) => tracing::warn!("the YouTube sign-in timed out"),
-                Err(e) => tracing::warn!(error = %e, "the YouTube sign-in failed"),
-            }
+            this.finish(result, &*chat).await;
         });
-        Ok(url)
+        Ok(running)
     }
 
-    async fn save(&self, signed_in: SignedIn) {
-        let file = self.cookie_file.clone();
-        let count = signed_in.jar.len();
-        match tokio::task::spawn_blocking(move || signed_in.jar.save(&file)).await {
-            Ok(Ok(())) => tracing::info!(cookies = count, "saved the YouTube session"),
-            Ok(Err(e)) => tracing::warn!(error = %e, "cannot write the YouTube cookies"),
-            Err(e) => tracing::warn!(error = %e, "the cookie writer failed"),
+    /// Saves the session, if there is one, and tells the waiting rooms how the sign-in ended.
+    async fn finish(&self, result: Result<Option<SignedIn>, SignInError>, chat: &dyn Chat) {
+        let ended = self.running.lock().await.take();
+        let text = match result {
+            Ok(Some(signed_in)) => match self.save(signed_in).await {
+                Ok(()) => "Signed in to YouTube; the session is saved.".to_owned(),
+                Err(why) => {
+                    format!("The YouTube sign-in worked, but the session could not be saved: {why}")
+                }
+            },
+            Ok(None) => {
+                tracing::warn!("the YouTube sign-in timed out");
+                format!(
+                    "The YouTube sign-in timed out after {} minutes. \
+                     Use login youtube to try again.",
+                    SIGN_IN_TIMEOUT.as_secs() / 60
+                )
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "the YouTube sign-in failed");
+                format!("The YouTube sign-in failed: {e}. Use login youtube to try again.")
+            }
+        };
+        for room in ended.into_iter().flat_map(|r| r.rooms) {
+            chat.notice(&room, Reply::Notice(text.clone())).await;
         }
     }
+
+    /// Writes the cookies and the user agent. The error is safe to show to users.
+    async fn save(&self, signed_in: SignedIn) -> Result<(), String> {
+        let file = self.cookie_file.clone();
+        let count = signed_in.jar.len();
+        let saved = tokio::task::spawn_blocking(move || {
+            signed_in.jar.save(&file)?;
+            if let Err(e) = save_user_agent(&file, &signed_in.user_agent) {
+                tracing::warn!(error = %e, "cannot write the user agent of the YouTube session");
+            }
+            Ok::<_, io::Error>(())
+        });
+        match saved.await {
+            Ok(Ok(())) => {
+                tracing::info!(cookies = count, "saved the YouTube session");
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "cannot write the YouTube cookies");
+                // The full text of the error holds the path of the file.
+                Err(e.kind().to_string())
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "the cookie writer failed");
+                Err("the cookie writer failed".to_owned())
+            }
+        }
+    }
+}
+
+/// Replaces `user-agent.txt` beside `cookie_file` in one rename, with mode 0600.
+fn save_user_agent(cookie_file: &Path, user_agent: &str) -> io::Result<()> {
+    let tmp = cookie_file.with_file_name("user-agent.txt.tmp");
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    write_secret_file(&tmp, user_agent)?;
+    std::fs::rename(&tmp, cookie_file.with_file_name("user-agent.txt"))
 }
 
 async fn forward(State(s): State<YoutubeSignIn>, request: Request) -> Response {
@@ -123,9 +190,22 @@ async fn forward(State(s): State<YoutubeSignIn>, request: Request) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use async_trait::async_trait;
     use axum::body::Body;
+    use canens_audio::{DriverConfig, FfmpegConfig, Timeouts};
+    use canens_core::{Actor, Command, Limits, LoginService, RoomRules, UserId};
+    use canens_net::NetPolicy;
+    use canens_providers::{Registry, ResolveLimits};
+    use canens_store::Store;
+    use canens_voice::fake::FakeTransport;
+    use tesserula::Jar;
 
     use super::*;
+    use crate::config::PlaybackConfig;
+    use crate::room::{
+        PlaybackSettings, Resume, RoomDeps, RoomMetrics, RoomMsg, RulesWriteError, spawn_room,
+    };
+    use crate::sources::RegistrySource;
 
     #[tokio::test]
     async fn page_is_not_found_while_no_sign_in_runs() {
@@ -158,6 +238,7 @@ mod tests {
         *sign_in.running.lock().await = Some(Running {
             url: String::new(),
             routes: page,
+            rooms: HashSet::new(),
         });
         let request = axum::http::Request::builder()
             .uri("/youtube/0123/")
@@ -169,5 +250,304 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&body[..], b"0123");
+    }
+
+    const PAGE: &str = "http://127.0.0.1:23648/youtube/3f9c0123/";
+
+    /// Records the notices of every room and the replies to commands.
+    #[derive(Debug, Default)]
+    struct RecordingChat {
+        notices: std::sync::Mutex<Vec<(RoomKey, String)>>,
+        replies: std::sync::Mutex<Vec<Reply>>,
+    }
+
+    impl RecordingChat {
+        fn notices(&self) -> Vec<(RoomKey, String)> {
+            let mut notices = self.notices.lock().unwrap().clone();
+            notices.sort();
+            notices
+        }
+
+        /// The text of the only notice.
+        fn text(&self) -> String {
+            let notices = self.notices();
+            assert_eq!(notices.len(), 1, "{notices:?}");
+            notices[0].1.clone()
+        }
+    }
+
+    #[async_trait]
+    impl Chat for RecordingChat {
+        async fn reply(&self, _room: &RoomKey, _to_event: &str, reply: Reply) {
+            self.replies.lock().unwrap().push(reply);
+        }
+
+        async fn notice(&self, room: &RoomKey, reply: Reply) {
+            let Reply::Notice(text) = reply else {
+                panic!("unexpected notice {reply:?}");
+            };
+            self.notices.lock().unwrap().push((room.clone(), text));
+        }
+
+        async fn set_rules(
+            &self,
+            _room: &RoomKey,
+            _rules: &RoomRules,
+        ) -> Result<(), RulesWriteError> {
+            Ok(())
+        }
+    }
+
+    fn room(name: &str) -> RoomKey {
+        RoomKey::parse(&format!("!{name}:example.org")).unwrap()
+    }
+
+    /// Sign-in with a running browser and no waiting room.
+    async fn running(cookie_file: PathBuf) -> (YoutubeSignIn, Arc<RecordingChat>) {
+        let sign_in = YoutubeSignIn::new(&YoutubeConfig::default(), cookie_file, 23648);
+        *sign_in.running.lock().await = Some(Running {
+            url: PAGE.to_owned(),
+            routes: Router::new(),
+            rooms: HashSet::new(),
+        });
+        (sign_in, Arc::default())
+    }
+
+    async fn ask(sign_in: &YoutubeSignIn, chat: &Arc<RecordingChat>, name: &str) {
+        let chat = Arc::clone(chat) as Arc<dyn Chat>;
+        assert_eq!(sign_in.start(room(name), chat).await.unwrap(), PAGE);
+    }
+
+    fn signed_in() -> SignedIn {
+        let line = ".youtube.com\tTRUE\t/\tTRUE\t1900000000\t__Secure-3PSID\tcookie-value\n";
+        SignedIn {
+            jar: Jar::parse(line),
+            user_agent: "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0.0.0".to_owned(),
+        }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[tokio::test]
+    async fn saved_session_is_told_after_both_files_are_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let cookies = dir.path().join("cookies.txt");
+        let user_agent = dir.path().join("user-agent.txt");
+        std::fs::write(&user_agent, "old").unwrap();
+        let (sign_in, chat) = running(cookies.clone()).await;
+        ask(&sign_in, &chat, "admin").await;
+
+        sign_in.finish(Ok(Some(signed_in())), &*chat).await;
+
+        assert_eq!(
+            chat.notices(),
+            [(
+                room("admin"),
+                "Signed in to YouTube; the session is saved.".to_owned()
+            )]
+        );
+        assert_eq!(Jar::load(&cookies).unwrap(), signed_in().jar);
+        assert_eq!(
+            std::fs::read_to_string(&user_agent).unwrap(),
+            signed_in().user_agent
+        );
+        assert_eq!((mode(&cookies), mode(&user_agent)), (0o600, 0o600));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert!(sign_in.running.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn timeout_and_browser_errors_are_told() {
+        let dir = tempfile::tempdir().unwrap();
+        for (result, text) in [
+            (
+                Ok(None),
+                "The YouTube sign-in timed out after 15 minutes. Use login youtube to try again.",
+            ),
+            (
+                Err(SignInError::Exited),
+                "The YouTube sign-in failed: the browser exited during the sign-in. \
+                 Use login youtube to try again.",
+            ),
+        ] {
+            let (sign_in, chat) = running(dir.path().join("cookies.txt")).await;
+            ask(&sign_in, &chat, "admin").await;
+            sign_in.finish(result, &*chat).await;
+            assert_eq!(chat.text(), text);
+            assert!(sign_in.running.lock().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn unsaved_session_is_told_without_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sign_in, chat) = running(dir.path().join("missing/cookies.txt")).await;
+        ask(&sign_in, &chat, "admin").await;
+
+        sign_in.finish(Ok(Some(signed_in())), &*chat).await;
+
+        assert_eq!(
+            chat.text(),
+            "The YouTube sign-in worked, but the session could not be saved: entity not found"
+        );
+        assert!(sign_in.running.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn unsaved_cookies_keep_the_old_user_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let cookies = dir.path().join("cookies.txt");
+        let user_agent = dir.path().join("user-agent.txt");
+        // Files cannot replace a directory.
+        std::fs::create_dir(&cookies).unwrap();
+        std::fs::write(&user_agent, "old").unwrap();
+        let (sign_in, chat) = running(cookies).await;
+        ask(&sign_in, &chat, "admin").await;
+
+        sign_in.finish(Ok(Some(signed_in())), &*chat).await;
+
+        let text = chat.text();
+        assert!(text.contains("could not be saved"), "{text}");
+        assert_eq!(std::fs::read_to_string(&user_agent).unwrap(), "old");
+    }
+
+    #[tokio::test]
+    async fn leftover_temporary_file_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("user-agent.txt.tmp"), "half").unwrap();
+        let (sign_in, chat) = running(dir.path().join("cookies.txt")).await;
+        ask(&sign_in, &chat, "admin").await;
+
+        sign_in.finish(Ok(Some(signed_in())), &*chat).await;
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("user-agent.txt")).ok(),
+            Some(signed_in().user_agent)
+        );
+    }
+
+    #[tokio::test]
+    async fn unwritable_user_agent_keeps_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let cookies = dir.path().join("cookies.txt");
+        // Files cannot replace a directory.
+        std::fs::create_dir(dir.path().join("user-agent.txt")).unwrap();
+        let (sign_in, chat) = running(cookies.clone()).await;
+        ask(&sign_in, &chat, "admin").await;
+
+        sign_in.finish(Ok(Some(signed_in())), &*chat).await;
+
+        assert_eq!(chat.text(), "Signed in to YouTube; the session is saved.");
+        assert_eq!(Jar::load(&cookies).unwrap(), signed_in().jar);
+    }
+
+    #[tokio::test]
+    async fn every_waiting_room_is_told_once() {
+        let (sign_in, chat) = running(PathBuf::from("/nonexistent/cookies.txt")).await;
+        for name in ["a", "b", "a"] {
+            ask(&sign_in, &chat, name).await;
+        }
+        sign_in.finish(Ok(None), &*chat).await;
+        let rooms: Vec<_> = chat.notices().into_iter().map(|(room, _)| room).collect();
+        assert_eq!(rooms, [room("a"), room("b")]);
+    }
+
+    #[tokio::test]
+    async fn failed_start_leaves_no_room_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        // Directories cannot be created under a file, so the start stops before Chromium.
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let sign_in = YoutubeSignIn::new(
+            &YoutubeConfig::default(),
+            file.join("youtube/cookies.txt"),
+            23648,
+        );
+        let chat = Arc::new(RecordingChat::default());
+        let started = sign_in
+            .start(room("admin"), Arc::clone(&chat) as Arc<dyn Chat>)
+            .await;
+        assert!(started.is_err());
+        assert!(sign_in.running.lock().await.is_none());
+        sign_in.finish(Ok(None), &*chat).await;
+        assert_eq!(chat.notices(), []);
+    }
+
+    #[tokio::test]
+    async fn login_command_registers_its_room() {
+        let (sign_in, chat) = running(PathBuf::from("/nonexistent/cookies.txt")).await;
+        let registry = Arc::new(Registry::new(Vec::new()));
+        let limits = Limits::default();
+        let playback = PlaybackConfig::default();
+        let deps = RoomDeps {
+            chat: Arc::clone(&chat) as Arc<dyn Chat>,
+            voice: Arc::new(FakeTransport::default()),
+            registry: Arc::clone(&registry),
+            source: Arc::new(RegistrySource(registry)),
+            store: Store::open_in_memory().await.unwrap(),
+            driver: DriverConfig::new(FfmpegConfig {
+                program: PathBuf::from("/nonexistent/ffmpeg"),
+                timeouts: Timeouts {
+                    first_byte: Duration::from_secs(10),
+                    stall: Duration::from_secs(10),
+                    kill_grace: Duration::from_secs(1),
+                },
+                net: NetPolicy::default(),
+            }),
+            resolve: ResolveLimits {
+                max_tracks: limits.max_from_playlist,
+                max_track_duration: limits.max_track_duration,
+            },
+            limits,
+            playback: PlaybackSettings {
+                prefix: playback.prefix,
+                default_volume: playback.default_volume,
+                alone_timeout: playback.alone_timeout,
+                idle_timeout: playback.idle_timeout,
+                max_active_calls: playback.max_active_calls,
+            },
+            calls: Arc::new(tokio::sync::Semaphore::new(1)),
+            metrics: RoomMetrics::detached(),
+            youtube: Some(sign_in.clone()),
+        };
+        let (handle, task) = spawn_room(room("admin"), None, deps, Resume::No);
+        for (event_id, command) in [
+            ("e1", Command::Login(Some(LoginService::Youtube))),
+            ("e2", Command::Volume(None)),
+        ] {
+            let message = RoomMsg::Command {
+                event_id: event_id.to_owned(),
+                actor: Actor {
+                    user: UserId::parse("@admin:example.org").unwrap(),
+                    power_level: 0,
+                    is_bot_admin: true,
+                },
+                rules: RoomRules::default(),
+                command,
+                private: true,
+            };
+            handle.tx.send(message).await.unwrap();
+        }
+        handle.tx.send(RoomMsg::Shutdown).await.unwrap();
+        task.await.unwrap();
+        // The actor answered both commands while the browser was still running.
+        assert_eq!(
+            *chat.replies.lock().unwrap(),
+            [
+                Reply::SignIn {
+                    service: "YouTube".to_owned(),
+                    url: PAGE.to_owned(),
+                },
+                Reply::Volume(100),
+            ]
+        );
+        assert_eq!(chat.notices(), []);
+
+        sign_in.finish(Ok(None), &*chat).await;
+        let rooms: Vec<_> = chat.notices().into_iter().map(|(room, _)| room).collect();
+        assert_eq!(rooms, [room("admin")]);
     }
 }
