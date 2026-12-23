@@ -15,7 +15,9 @@ use canens_matrix::{Client, InboundFilter, InvitePolicy, MatrixError, Outbox, Re
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::ruma::RoomId;
-use matrix_sdk::{SessionMeta, SessionTokens};
+use matrix_sdk::ruma::events::StateEventType;
+use matrix_sdk::sliding_sync::Version;
+use matrix_sdk::{EncryptionState, SessionMeta, SessionTokens, SlidingSyncList};
 use serde_json::{Value, json};
 
 struct Homeserver {
@@ -41,12 +43,16 @@ struct Homeserver {
     encrypts: bool,
     /// Time between the creation of a room and the answer.
     answer_after: Duration,
+    /// Time before the answer with the encryption event of a room.
+    state_after: Duration,
     /// Whether a proxy loses the answer to a created room.
     lost_answer: bool,
     /// Content of `m.direct` that the client uploaded last.
     marked: Mutex<Value>,
     /// Transaction IDs of the messages, one per request.
     transactions: Mutex<Vec<String>>,
+    /// Number of encrypted messages; `transactions` holds only the plain ones.
+    encrypted: AtomicUsize,
 }
 
 impl Homeserver {
@@ -63,9 +69,11 @@ impl Homeserver {
             silent: None,
             encrypts: true,
             answer_after: Duration::ZERO,
+            state_after: Duration::ZERO,
             lost_answer: false,
             marked: Mutex::default(),
             transactions: Mutex::default(),
+            encrypted: AtomicUsize::new(0),
         }
     }
 
@@ -117,6 +125,7 @@ impl Homeserver {
             && request.contains("/state/m.room.encryption")
             && self.encrypts
         {
+            std::thread::sleep(self.state_after);
             ("200 OK", json!({"algorithm": "m.megolm.v1.aes-sha2"}))
         } else if request.contains("/members") {
             let mut chunk = vec![
@@ -135,6 +144,14 @@ impl Homeserver {
             let id = sent.split(' ').next().unwrap().to_owned();
             self.transactions.lock().unwrap().push(id);
             ("200 OK", json!({"event_id": "$message"}))
+        } else if request.contains("/send/m.room.encrypted/") {
+            self.encrypted.fetch_add(1, Ordering::SeqCst);
+            ("200 OK", json!({"event_id": "$encrypted"}))
+        } else if request.contains("/keys/upload") {
+            ("200 OK", json!({"one_time_key_counts": {}}))
+        } else if request.contains("/keys/query") {
+            let devices = json!({"@canens:example.org": {}, "@alice:example.org": {}});
+            ("200 OK", json!({"device_keys": devices}))
         } else {
             (
                 "404 Not Found",
@@ -706,6 +723,163 @@ async fn created_chat_without_encryption_gets_no_message() {
         let error = room.unwrap_err().to_string();
         assert!(error.contains("without encryption"), "{error}");
         assert_eq!(server.created.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// Logs in to `server`, whose sliding sync returns the next created room before its encryption
+/// event. The next `sync_once` of the client brings the event.
+async fn synced_too_early(server: Homeserver) -> (Client, Arc<Homeserver>) {
+    let (client, server) = log_in(server).await;
+    let room = direct(1);
+    *server.sync.lock().unwrap() = json!({"pos": "1", "rooms": {&room: {"initial": true}}});
+    let rooms = SlidingSyncList::builder("rooms")
+        .required_state(vec![(StateEventType::RoomEncryption, String::new())]);
+    let sync = client
+        .sliding_sync("test")
+        .unwrap()
+        .version(Version::Native)
+        .add_list(rooms)
+        .build()
+        .await
+        .unwrap();
+    sync.sync_once().await.unwrap();
+    *server.sync.lock().unwrap() = direct_chat("join", &room, true);
+    let id = RoomId::parse(room).unwrap();
+    let state = client.get_room(&id).unwrap().encryption_state();
+    assert!(matches!(state, EncryptionState::NotEncrypted), "{state:?}");
+    (client, server)
+}
+
+#[tokio::test]
+async fn created_chat_that_was_synced_too_early_gets_an_encrypted_message() {
+    let (client, server) = synced_too_early(Homeserver::new("invite", json!({}))).await;
+    let outbox = Outbox::new(client.clone());
+    let alice = alice();
+    let mut call = Box::pin(outbox.direct_room(&alice));
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut call).await;
+    assert!(early.is_err(), "{early:?}");
+
+    let (room, synced) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(5), call),
+        client.sync_once(SyncSettings::new()),
+    );
+    synced.unwrap();
+    let room = room.unwrap().unwrap();
+    assert_eq!(room.as_str(), "!direct1:example.org");
+    // Without a sync that asks for the devices of the members the SDK waits 5 s for them.
+    let id = RoomId::parse(room.as_str()).unwrap();
+    client.get_room(&id).unwrap().sync_members().await.unwrap();
+    client.sync_once(SyncSettings::new()).await.unwrap();
+    let alert = Rendered {
+        plain: Some("sign in again".to_owned()),
+        ..Rendered::default()
+    };
+    outbox.notice(&room, &alert).await.unwrap();
+    assert_eq!(server.encrypted.load(Ordering::SeqCst), 1);
+    assert_eq!(*server.transactions.lock().unwrap(), Vec::<String>::new());
+    assert_eq!(server.created.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn created_chat_is_not_returned_after_a_sync_without_its_encryption() {
+    let (client, server) = synced_too_early(Homeserver::new("invite", json!({}))).await;
+    let outbox = Outbox::new(client.clone());
+    let alice = alice();
+    let mut call = Box::pin(outbox.direct_room(&alice));
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut call).await;
+    assert!(early.is_err(), "{early:?}");
+
+    let room = direct(1);
+    *server.sync.lock().unwrap() = direct_chat("join", &room, false);
+    client.sync_once(SyncSettings::new()).await.unwrap();
+    let id = RoomId::parse(&room).unwrap();
+    let state = client.get_room(&id).unwrap().encryption_state();
+    assert!(!state.is_encrypted(), "{state:?}");
+    let unencrypted = tokio::time::timeout(Duration::from_millis(300), &mut call).await;
+    assert!(unencrypted.is_err(), "{unencrypted:?}");
+
+    let mut sync = direct_chat("join", &room, true);
+    // The SDK skips an answer whose token it already has.
+    sync["next_batch"] = json!("s2");
+    *server.sync.lock().unwrap() = sync;
+    client.sync_once(SyncSettings::new()).await.unwrap();
+    let found = tokio::time::timeout(Duration::from_secs(5), call).await;
+    assert_eq!(found.unwrap().unwrap().as_str(), room);
+    assert_eq!(server.created.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn encryption_synced_while_the_homeserver_is_asked_is_not_missed() {
+    let (client, server) = synced_too_early(Homeserver {
+        state_after: Duration::from_secs(1),
+        ..Homeserver::new("invite", json!({}))
+    })
+    .await;
+    let outbox = Outbox::new(client.clone());
+    let alice = alice();
+    let mut call = Box::pin(outbox.direct_room(&alice));
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut call).await;
+    assert!(early.is_err(), "{early:?}");
+
+    client.sync_once(SyncSettings::new()).await.unwrap();
+    let room = tokio::time::timeout(Duration::from_secs(5), call).await;
+    let room = room.expect("the update was missed").unwrap();
+    assert_eq!(room.as_str(), "!direct1:example.org");
+    assert_eq!(server.created.load(Ordering::SeqCst), 1);
+}
+
+/// Waits for the limit of 10 s in real time.
+#[tokio::test]
+async fn created_chat_whose_encryption_is_not_synced_is_tried_again() {
+    let (client, server) = synced_too_early(Homeserver {
+        state_after: Duration::from_secs(9),
+        ..Homeserver::new("invite", json!({}))
+    })
+    .await;
+    let outbox = Outbox::new(client.clone());
+    // The request takes 9 s of the limit, so a second limit for the wait would end after 19 s.
+    let first = tokio::time::timeout(Duration::from_secs(18), outbox.direct_room(&alice())).await;
+    let error = first.unwrap().unwrap_err().to_string();
+    assert!(error.contains("in time"), "{error}");
+    assert_eq!(server.created.load(Ordering::SeqCst), 1);
+
+    client.sync_once(SyncSettings::new()).await.unwrap();
+    let second = outbox.direct_room(&alice()).await.unwrap();
+    assert_eq!(second.as_str(), "!direct1:example.org");
+    assert_eq!(server.created.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn synced_chat_without_encryption_on_the_homeserver_is_refused_at_once() {
+    let (client, _) = synced_too_early(Homeserver {
+        encrypts: false,
+        ..Homeserver::new("invite", json!({}))
+    })
+    .await;
+    let outbox = Outbox::new(client);
+    let room = tokio::time::timeout(Duration::from_secs(5), outbox.direct_room(&alice())).await;
+    let error = room.unwrap().unwrap_err().to_string();
+    assert!(error.contains("without encryption"), "{error}");
+}
+
+#[tokio::test]
+async fn failed_check_of_the_encryption_is_an_error() {
+    let state = Some("/state/m.room.encryption");
+    for (forbidden, failing) in [(state, None), (None, state)] {
+        let (client, server) = synced_too_early(Homeserver {
+            forbidden,
+            failing,
+            ..Homeserver::new("invite", json!({}))
+        })
+        .await;
+        let outbox = Outbox::new(client);
+        for _ in 0..2 {
+            let alice = alice();
+            let room = tokio::time::timeout(Duration::from_secs(5), outbox.direct_room(&alice));
+            let error = room.await.unwrap().unwrap_err().to_string();
+            assert!(error.contains("canned"), "{error}");
+            assert_eq!(server.created.load(Ordering::SeqCst), 1);
+        }
     }
 }
 
