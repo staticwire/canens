@@ -3,18 +3,21 @@
 //! Private direct chats between the bot and one user.
 
 use std::collections::{HashMap, HashSet};
+use std::future::ready;
 use std::sync::Arc;
 
 use canens_core::{RoomKey, UserId};
+use futures_util::StreamExt;
 use matrix_sdk::config::RequestConfig;
 use matrix_sdk::ruma::api::client::room::create_room::v3::{Request, RoomPreset};
+use matrix_sdk::ruma::api::client::state::get_state_event_for_key;
 use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::history_visibility::{
     HistoryVisibility, RoomHistoryVisibilityEventContent,
 };
 use matrix_sdk::ruma::events::room::member::MembershipState;
-use matrix_sdk::ruma::events::{InitialStateEvent, MessageLikeEventType};
+use matrix_sdk::ruma::events::{InitialStateEvent, MessageLikeEventType, StateEventType};
 use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, UserId as SdkUserId};
 use matrix_sdk::{Client, Room, RoomState};
 use tokio::sync::OwnedMutexGuard;
@@ -123,11 +126,32 @@ async fn candidate(room: &Room, user: &SdkUserId, created: bool) -> matrix_sdk::
 }
 
 /// Refuses a created room that the homeserver left without encryption.
+///
+/// The SDK encrypts messages only in a room that it knows as encrypted, so this waits until it
+/// does.
 async fn require_encryption(room: &Room) -> Result<(), MatrixError> {
-    if in_time(room.latest_encryption_state())
-        .await?
-        .is_encrypted()
-    {
+    let encrypted = in_time(async {
+        // Subscribed before the state is read, so that no update in between is lost.
+        let updates = room.subscribe_info();
+        if room.latest_encryption_state().await?.is_encrypted() {
+            return Ok(true);
+        }
+        // Syncs can return a room without this event while the homeserver still creates it.
+        let event = get_state_event_for_key::v3::Request::new(
+            room.room_id().to_owned(),
+            StateEventType::RoomEncryption,
+            String::new(),
+        );
+        match room.client().send(event).await {
+            Ok(_) => Ok(updates
+                .any(|info| ready(info.encryption_state().is_encrypted()))
+                .await),
+            Err(e) if e.client_api_error_kind() == Some(&ErrorKind::NotFound) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    })
+    .await?;
+    if encrypted {
         Ok(())
     } else {
         Err(sdk_err(
