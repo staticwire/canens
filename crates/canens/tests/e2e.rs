@@ -285,7 +285,7 @@ async fn scenario(homeserver: &str, dir: &Path, bot_slot: &mut Option<Bot>) -> R
     listener.say(&chat, "!login youtube").await?;
     wait_for_notice(
         &chat,
-        "cannot start the YouTube sign-in: starting Chromium: cannot start the browser",
+        "cannot start the YouTube sign-in: starting Chromium: entity not found",
         DIRECT_CHAT,
     )
     .await

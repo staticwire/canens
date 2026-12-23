@@ -285,6 +285,14 @@ async fn chosen(server: Homeserver) -> (Result<RoomKey, MatrixError>, Arc<Homese
     (Outbox::new(client).direct_room(&alice()).await, server)
 }
 
+/// Whether `room` is private after one sync.
+async fn is_private(server: Homeserver, room: &str) -> Result<bool, MatrixError> {
+    let (client, _) = log_in(server).await;
+    client.sync_once(SyncSettings::new()).await.unwrap();
+    let room = RoomKey::parse(room).unwrap();
+    Outbox::new(client).is_private(&room).await
+}
+
 /// Whether the command that Alice sends in `!old:example.org` arrives as private.
 async fn command_is_private(mut server: Homeserver) -> bool {
     let sync = server.sync.get_mut().unwrap();
@@ -555,6 +563,14 @@ async fn request_without_an_answer_ends_after_its_limit() {
         .await;
         assert!(!private);
     };
+    let private_chat = async {
+        let server = Homeserver {
+            silent: Some("/members"),
+            ..Homeserver::new("join", direct_chat("join", old, true))
+        };
+        let private = is_private(server, old).await;
+        assert!(matches!(private, Err(MatrixError::Sdk(_))), "{private:?}");
+    };
     let cases = async {
         tokio::join!(
             another_chat(
@@ -570,6 +586,7 @@ async fn request_without_an_answer_ends_after_its_limit() {
             no_other_chat,
             unknown_encryption,
             command,
+            private_chat,
         )
     };
     // Less than two limits: each room is looked at once.
@@ -762,6 +779,23 @@ async fn command_in_a_chat_with_a_third_person_is_not_private() {
             assert_eq!(found.unwrap(), private, "{third:?}, counted: {counted}");
         }
     }
+}
+
+#[tokio::test]
+async fn chat_with_a_third_person_is_not_private() {
+    let old = "!old:example.org";
+    for (third, private) in [
+        (None, true),
+        (Some(("@mallory:example.net", "invite")), false),
+    ] {
+        let server = Homeserver {
+            third,
+            ..Homeserver::new("join", direct_chat("join", old, true))
+        };
+        assert_eq!(is_private(server, old).await.unwrap(), private, "{third:?}");
+    }
+    let server = Homeserver::new("join", direct_chat("join", old, true));
+    assert!(is_private(server, "!unknown:example.org").await.is_err());
 }
 
 #[tokio::test]

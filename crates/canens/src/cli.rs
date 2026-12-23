@@ -19,6 +19,7 @@ use canens_store::Store;
 use canens_voice::{CallFormat, LiveKitTransport};
 use clap::{Parser, Subcommand};
 use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::task::JoinHandle;
 use tracing_subscriber::EnvFilter;
 
 use canens::config::{self, Config, DEFAULT_CONFIG_PATH, LogFormat, MembershipFormat};
@@ -103,6 +104,11 @@ pub async fn execute(cli: Cli) -> Result<()> {
 
 /// Longest wait for the first sync after the bot logs in.
 const FIRST_SYNC_TIMEOUT: Duration = Duration::from_secs(120);
+/// Longest wait for a sign-in and for a message to an admin when the bot stops. Together with
+/// the other waits it stays below `stop_grace_period` of `compose.example.yaml`.
+const YOUTUBE_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest wait for the HTTP server when the bot stops.
+const HTTP_STOP_TIMEOUT: Duration = Duration::from_secs(1);
 /// Commands waiting between the Matrix handler and the router.
 const INBOUND_CAPACITY: usize = 256;
 
@@ -127,6 +133,8 @@ async fn run(config_path: &Path) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(cfg.http.bind)
         .await
         .with_context(|| format!("binding {}", cfg.http.bind))?;
+    // After the bind: a second bot on the port must not remove the browser of the first.
+    youtube.remove_leftovers().await;
     tracing::info!(
         bind = %cfg.http.bind,
         version = env!("CARGO_PKG_VERSION"),
@@ -154,14 +162,35 @@ async fn run(config_path: &Path) -> Result<()> {
     )
     .await;
     health.set_ready(false);
-    let _ = stop_http.send(());
-    match server.await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => tracing::warn!(error = %e, "the HTTP server failed"),
-        Err(e) => tracing::warn!(error = %e, "the HTTP server task failed"),
-    }
+    end_server(stop_http, server).await;
     tracing::info!("canens stopped");
     result
+}
+
+/// Asks the HTTP server to stop and waits for its end. Clients that leave a request open cannot
+/// hold it.
+async fn end_server(stop: oneshot::Sender<()>, mut server: JoinHandle<std::io::Result<()>>) {
+    let _ = stop.send(());
+    match tokio::time::timeout(HTTP_STOP_TIMEOUT, &mut server).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(e))) => tracing::warn!(error = %e, "the HTTP server failed"),
+        Ok(Err(e)) => tracing::warn!(error = %e, "the HTTP server task failed"),
+        Err(_) => {
+            tracing::warn!("the HTTP server did not stop in time");
+            server.abort();
+        }
+    }
+}
+
+/// Stops the watcher of the `YouTube` session and the sign-in.
+async fn end_youtube(watcher: SessionWatcher, sign_in: &YoutubeSignIn) {
+    let ended = async { tokio::join!(watcher.stop(), sign_in.stop()) };
+    if tokio::time::timeout(YOUTUBE_STOP_TIMEOUT, ended)
+        .await
+        .is_err()
+    {
+        tracing::warn!("the YouTube sign-in or a message to an admin did not end in time");
+    }
 }
 
 /// Connects to Matrix and serves commands until a stop signal arrives.
@@ -200,6 +229,7 @@ async fn run_bot(
     tracing::info!(?recovery, "encryption recovery is ready");
 
     let session = youtube.session_signal();
+    let sign_in = youtube.clone();
     let deps = room_deps(cfg, &client, store, metrics, youtube);
     let mut router = Router::new(RoomDepsFactory::new(deps));
     tokio::select! {
@@ -272,8 +302,8 @@ async fn run_bot(
     .await;
     health.set_ready(false);
     tracing::info!("canens stopping");
-    drop(watcher);
-    router.shutdown().await;
+    // Before the end of the sync, so that the last messages can leave.
+    tokio::join!(end_youtube(watcher, &sign_in), router.shutdown());
     sync.stop().await;
     outcome
 }
@@ -409,7 +439,7 @@ fn room_deps(
         },
         calls: Arc::new(Semaphore::new(cfg.playback.max_active_calls)),
         metrics: RoomMetrics::new(metrics),
-        youtube: Some(youtube),
+        youtube: cfg.youtube.enabled.then_some(youtube),
     }
 }
 
@@ -537,6 +567,91 @@ mod tests {
             default_health_url(Some("garbage")),
             "http://127.0.0.1:23648/healthz"
         );
+    }
+
+    #[tokio::test]
+    async fn unfinished_request_does_not_hold_the_stop() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let app = router(Health::default(), Metrics::new("1.2.3"));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async { stopped.await.unwrap() })
+                .await
+        });
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: x\r\n")
+            .await
+            .unwrap();
+        // The server takes connections in turn, so the answer shows that it has the first one.
+        healthcheck(&format!("http://{addr}/healthz"))
+            .await
+            .unwrap();
+
+        let ended = tokio::time::timeout(Duration::from_secs(5), end_server(stop, server)).await;
+
+        ended.expect("the stop waits for the request");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hanging_message_ends_the_stop_at_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = [
+            ("CANENS_PATHS__DATA", dir.path().to_str().unwrap()),
+            ("CANENS_YOUTUBE__COOKIES", COOKIES),
+        ]
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .into();
+        let cfg = config::load_sources(Some(Path::new("/nonexistent/canens.toml")), &env).unwrap();
+        let (told, mut tells) = mpsc::unbounded_channel();
+        let watcher = SessionWatcher::start_with(
+            cfg,
+            Metrics::new("1.2.3"),
+            SessionSignal::default(),
+            |_, _| async { anyhow::Ok(tesserula::SessionState::SignedOut) },
+            ["@alice:example.org", "@bob:example.org"]
+                .map(|id| UserId::parse(id).unwrap())
+                .into(),
+            move |admin, _, _| {
+                told.send(admin).unwrap();
+                std::future::pending()
+            },
+        );
+        let youtube = YoutubeSignIn::new(
+            &config::YoutubeConfig::default(),
+            dir.path().join("cookies.txt"),
+            DEFAULT_HEALTH_PORT,
+        );
+        assert_eq!(tells.recv().await.unwrap().as_str(), "@alice:example.org");
+
+        let started = tokio::time::Instant::now();
+        end_youtube(watcher, &youtube).await;
+
+        assert_eq!(started.elapsed().as_secs(), 10);
+        assert!(
+            tells.recv().await.is_none(),
+            "the watcher tells the next admin"
+        );
+    }
+
+    #[tokio::test]
+    async fn sign_in_is_off_with_the_source() {
+        let (mut cfg, youtube, deps) =
+            deps_with(Path::new("/nonexistent/yt-dlp"), &Metrics::new("1.2.3")).await;
+        assert!(deps.youtube.is_some());
+        cfg.youtube.enabled = false;
+        let client = canens_matrix::Client::builder()
+            .homeserver_url(cfg.matrix.homeserver.as_str())
+            .build()
+            .await
+            .unwrap();
+        let metrics = Metrics::new("1.2.3");
+        let deps = room_deps(&cfg, &client, deps.store, &metrics, youtube);
+        assert!(deps.youtube.is_none());
     }
 
     /// Dependencies of the rooms, as `run_bot` wires them, with `program` in place of yt-dlp.

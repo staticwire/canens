@@ -27,6 +27,13 @@ impl Chat for MatrixChat {
         }
     }
 
+    async fn is_private(&self, room: &RoomKey) -> bool {
+        self.0.is_private(room).await.unwrap_or_else(|e| {
+            tracing::warn!(room = %room.as_str(), error = %e, "cannot check who can read a room");
+            false
+        })
+    }
+
     async fn set_rules(&self, room: &RoomKey, rules: &RoomRules) -> Result<(), RulesWriteError> {
         match self.0.set_rules(room, rules).await {
             Ok(()) => Ok(()),
@@ -38,5 +45,21 @@ impl Chat for MatrixChat {
                 ))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn room_that_cannot_be_checked_is_not_private() {
+        let client = canens_matrix::Client::builder()
+            .homeserver_url("http://127.0.0.1:9")
+            .build()
+            .await
+            .unwrap();
+        let room = RoomKey::parse("!unknown:example.org").unwrap();
+        assert!(!MatrixChat(Outbox::new(client)).is_private(&room).await);
     }
 }

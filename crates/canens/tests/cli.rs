@@ -322,6 +322,33 @@ fn doctor_fails_without_a_livekit_focus_and_keeps_secrets_out() {
         .stderr(predicate::str::contains("doctor-test-password").not());
 }
 
+/// The homeserver takes no login, so the bot ends right after its start.
+#[test]
+fn cli_run_removes_the_browser_profile_of_a_killed_bot() {
+    let dir = tempfile::tempdir().unwrap();
+    let youtube = dir.path().join("youtube");
+    std::fs::create_dir_all(youtube.join("profile-old")).unwrap();
+    std::fs::write(youtube.join("profile-old/Cookies"), "session").unwrap();
+    std::fs::write(youtube.join("cookies.txt"), "").unwrap();
+    Command::cargo_bin("canens")
+        .unwrap()
+        .env(
+            "CANENS_MATRIX__HOMESERVER",
+            format!("http://127.0.0.1:{}", serve_homeserver()),
+        )
+        .env("CANENS_MATRIX__USER", "@canens:example.org")
+        .env("CANENS_MATRIX__PASSWORD", "x")
+        .env("CANENS_PATHS__DATA", dir.path())
+        .env("CANENS_HTTP__BIND", "127.0.0.1:0")
+        .args(["run", "--config", "/nonexistent/canens.toml"])
+        .timeout(std::time::Duration::from_secs(20))
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("connecting to Matrix"));
+    assert!(!youtube.join("profile-old").exists());
+    assert!(youtube.join("cookies.txt").exists());
+}
+
 #[test]
 fn doctor_reports_an_unreachable_homeserver() {
     let dir = tempfile::tempdir().unwrap();

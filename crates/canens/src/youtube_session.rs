@@ -16,7 +16,7 @@ use canens_api::Metrics;
 use canens_core::UserId;
 use serde::{Deserialize, Serialize};
 use tesserula::{Jar, SessionState};
-use tokio::sync::Notify;
+use tokio::sync::{Mutex, Notify};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -116,7 +116,13 @@ impl SignInAlert {
 /// Running watcher; dropping it stops the task and the request or message it waits for.
 #[derive(Debug)]
 #[must_use]
-pub struct SessionWatcher(AbortHandle);
+pub struct SessionWatcher {
+    task: AbortHandle,
+    sending: Sending,
+}
+
+/// Held while a message goes to an admin and is marked; true once the watcher stops.
+type Sending = Arc<Mutex<bool>>;
 
 impl SessionWatcher {
     /// Starts the watcher with requests to `YouTube`. `tell` writes an alert to one of `admins`
@@ -132,14 +138,14 @@ impl SessionWatcher {
         T: Fn(UserId, SignInAlert, String) -> Sent + Send + Sync + 'static,
         Sent: Future<Output = Result<()>> + Send + 'static,
     {
-        Self::spawn(async move {
+        Self::spawn(|sending| async move {
             match tesserula::check::client() {
                 Ok(client) => {
                     let check = move |jar, user_agent: String| {
                         let client = client.clone();
                         async move { tesserula::check(&client, &jar, &user_agent).await }
                     };
-                    watch(cfg, metrics, signal, check, admins, tell).await;
+                    watch(cfg, metrics, signal, check, admins, tell, sending).await;
                 }
                 Err(e) => tracing::error!(error = %e, "cannot check the YouTube session"),
             }
@@ -163,11 +169,22 @@ impl SessionWatcher {
         T: Fn(UserId, SignInAlert, String) -> Sent + Send + Sync + 'static,
         Sent: Future<Output = Result<()>> + Send + 'static,
     {
-        Self::spawn(watch(cfg, metrics, signal, check, admins, tell))
+        Self::spawn(|sending| watch(cfg, metrics, signal, check, admins, tell, sending))
     }
 
-    fn spawn(watch: impl Future<Output = ()> + Send + 'static) -> Self {
-        let task = tokio::spawn(watch);
+    /// Stops the watcher. A message on its way to an admin gets its end and its marker first,
+    /// and no other message starts.
+    pub async fn stop(self) {
+        // Waiters get the lock in turn, so the next message finds the stop.
+        *self.sending.lock().await = true;
+    }
+
+    fn spawn<Fut>(watch: impl FnOnce(Sending) -> Fut) -> Self
+    where
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let sending = Sending::default();
+        let task = tokio::spawn(watch(Arc::clone(&sending)));
         let abort = task.abort_handle();
         tokio::spawn(async move {
             if let Err(e) = task.await
@@ -176,13 +193,16 @@ impl SessionWatcher {
                 tracing::error!(error = %e, "the watcher of the YouTube session crashed");
             }
         });
-        Self(abort)
+        Self {
+            task: abort,
+            sending,
+        }
     }
 }
 
 impl Drop for SessionWatcher {
     fn drop(&mut self) {
-        self.0.abort();
+        self.task.abort();
     }
 }
 
@@ -193,6 +213,7 @@ async fn watch<F, Fut, E, T, Sent>(
     check: F,
     admins: Vec<UserId>,
     tell: T,
+    sending: Sending,
 ) where
     F: Fn(Jar, String) -> Fut,
     Fut: Future<Output = Result<SessionState, E>>,
@@ -262,7 +283,7 @@ async fn watch<F, Fut, E, T, Sent>(
             told.forget_sign_out().await;
         }
         if let Some(alert) = alert {
-            tell_admins(&admins, &tell, alert, &signal, &mut told).await;
+            tell_admins(&admins, &tell, alert, &signal, &mut told, &sending).await;
         }
         // Checks without a session make no request, so the first sign-in error needs no gap.
         let gap = if has_session || refused {
@@ -276,13 +297,14 @@ async fn watch<F, Fut, E, T, Sent>(
 }
 
 /// Sends `alert` to the admins who have not got it, except those in a pause after a failure. A
-/// session saved meanwhile makes the alert stale and ends the sending.
+/// session saved meanwhile makes the alert stale and ends the sending, and so does a stop.
 async fn tell_admins<T, Sent>(
     admins: &[UserId],
     tell: &T,
     alert: SignInAlert,
     signal: &SessionSignal,
     told: &mut Told,
+    sending: &Mutex<bool>,
 ) where
     T: Fn(UserId, SignInAlert, String) -> Sent,
     Sent: Future<Output = Result<()>>,
@@ -292,6 +314,10 @@ async fn tell_admins<T, Sent>(
         let delivery = told.delivery(alert, admin);
         if !delivery.is_due() {
             continue;
+        }
+        let stopping = sending.lock().await;
+        if *stopping {
+            return;
         }
         let transaction_id = delivery.transaction_id.clone();
         let sent = tokio::select! {
@@ -493,7 +519,7 @@ fn read_user_agent(cookie_file: &Path) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -950,7 +976,7 @@ mod tests {
 
     /// Log lines of the current thread, without the time.
     #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
+    pub(crate) struct Log(Arc<Mutex<Vec<u8>>>);
 
     impl io::Write for Log {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -970,7 +996,7 @@ mod tests {
     }
 
     impl Log {
-        fn capture() -> (Self, impl Sized) {
+        pub(crate) fn capture() -> (Self, impl Sized) {
             // With a single dispatcher, tracing turns off every log line that another test
             // reaches first.
             let second = tracing::Dispatch::new(tracing_subscriber::registry());
@@ -986,7 +1012,7 @@ mod tests {
         }
 
         /// The lines since the last call.
-        fn take(&self) -> Vec<String> {
+        pub(crate) fn take(&self) -> Vec<String> {
             let bytes = std::mem::take(&mut *self.0.lock().unwrap());
             let text = String::from_utf8(bytes).unwrap();
             text.lines().map(|l| l.trim().to_owned()).collect()
@@ -1424,6 +1450,49 @@ mod tests {
         sleep(INTERVAL).await;
         assert_eq!(bench.take_messages(), []);
         assert!(!bench.file(MARKER).exists());
+        assert_eq!(bench.times(), [0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_during_a_message_keeps_its_marker() {
+        let bench = Bench::new().with_admins();
+        bench.answer_of(ALICE, Tell::Late(secs(3)));
+        let watcher = bench.run([signed_out()], secs(1)).await;
+        let stopped = Instant::now();
+        watcher.stop().await;
+        assert_eq!(stopped.elapsed().as_secs(), 2);
+        sleep(INTERVAL).await;
+        assert_eq!(bench.take_messages(), [signed_out_to(0, ALICE, "!")]);
+        assert_eq!(bench.take_attempts(BOB), [0; 0]);
+
+        drop(bench.run([signed_out()], secs(1)).await);
+        assert_eq!(bench.take_messages(), [signed_out_to(0, BOB, "?")]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_during_a_message_starts_no_other() {
+        let bench = Bench::new().with_admins();
+        bench.answer_of(ALICE, Tell::Late(secs(3)));
+        let mut watcher = bench.run([signed_out()], secs(1)).await;
+        // The abort at the end of the stop would hide a message that starts after it.
+        let idle = tokio::spawn(async {}).abort_handle();
+        let task = std::mem::replace(&mut watcher.task, idle);
+        watcher.stop().await;
+        sleep(INTERVAL / 2).await;
+        assert!(!task.is_finished());
+        task.abort();
+        assert_eq!(bench.take_attempts(BOB), [0; 0]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_does_not_wait_for_a_check() {
+        let bench = Bench::new();
+        let watcher = bench.run([Answer::Hang], secs(1)).await;
+        let stopped = Instant::now();
+        watcher.stop().await;
+        assert_eq!(stopped.elapsed().as_secs(), 0);
+        sleep(INTERVAL).await;
+        assert_eq!(bench.series().await, ["signed_in 0"]);
         assert_eq!(bench.times(), [0]);
     }
 

@@ -7,15 +7,18 @@
 
 mod support;
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use canens::config::YoutubeConfig;
 use canens::room::{
     Chat, NOTHING_PLAYABLE, PlaybackSettings, Resume, RoomDeps, RoomDepsFactory, RoomHandle,
     RoomMetrics, RoomMsg, Router, RulesWriteError, SAVE_EVERY, spawn_room,
 };
+use canens::youtube::YoutubeSignIn;
 use canens_audio::{AudioSink, DriverConfig, FfmpegConfig, StreamSource, Timeouts};
 use canens_core::stream::{StreamInput, StreamSpec};
 use canens_core::{
@@ -155,6 +158,8 @@ enum Said {
 struct RecordingChat {
     log: Mutex<Vec<Said>>,
     forbid_rules: AtomicBool,
+    /// Whether somebody else can read the room by now.
+    shared: AtomicBool,
     /// While set, replies to events named `hold...` do not return.
     hold: AtomicBool,
 }
@@ -235,6 +240,10 @@ impl Chat for RecordingChat {
 
     async fn notice(&self, _room: &RoomKey, reply: Reply) {
         self.log.lock().unwrap().push(Said::Notice(reply));
+    }
+
+    async fn is_private(&self, _room: &RoomKey) -> bool {
+        !self.shared.load(Ordering::SeqCst)
     }
 
     async fn set_rules(&self, _room: &RoomKey, rules: &RoomRules) -> Result<(), RulesWriteError> {
@@ -354,6 +363,27 @@ impl TestRoom {
         .await
     }
 
+    /// A room that signs in with the browser `chromium`; the session goes to `youtube`.
+    async fn with_sign_in(chromium: PathBuf, youtube: &Path) -> Self {
+        let config = YoutubeConfig {
+            chromium,
+            ..YoutubeConfig::default()
+        };
+        Self::build_with(
+            Limits::default(),
+            RoomKey::parse("!room:example.org").unwrap(),
+            Arc::new(tokio::sync::Semaphore::new(8)),
+            Arc::new(CountingTransport::default()),
+            true,
+            Some(YoutubeSignIn::new(
+                &config,
+                youtube.join("cookies.txt"),
+                23648,
+            )),
+        )
+        .await
+    }
+
     /// A room whose tracks never finish loading (for timer tests that must
     /// not depend on real audio).
     async fn hanging() -> Self {
@@ -389,6 +419,17 @@ impl TestRoom {
         voice: Arc<CountingTransport>,
         hang: bool,
     ) -> Self {
+        Self::build_with(limits, key, calls, voice, hang, None).await
+    }
+
+    async fn build_with(
+        limits: Limits,
+        key: RoomKey,
+        calls: Arc<tokio::sync::Semaphore>,
+        voice: Arc<CountingTransport>,
+        hang: bool,
+        youtube: Option<YoutubeSignIn>,
+    ) -> Self {
         let server = support::serve().await;
         let (gate, gate_rx) = watch::channel(false);
         let chat = Arc::new(RecordingChat::default());
@@ -421,7 +462,7 @@ impl TestRoom {
             },
             calls,
             metrics: RoomMetrics::detached(),
-            youtube: None,
+            youtube,
         };
         let (handle, _task) = spawn_room(key.clone(), None, deps, Resume::No);
         Self {
@@ -451,6 +492,22 @@ impl TestRoom {
     async fn send(&self, event: &str, actor: &Actor, command: Command) {
         self.send_with(event, actor, RoomRules::default(), command)
             .await;
+    }
+
+    /// Sends `!login youtube` as a bot admin in a private room and waits for the reply.
+    async fn log_in(&self, event: &str) -> Reply {
+        let message = RoomMsg::Command {
+            event_id: event.to_owned(),
+            actor: Actor {
+                is_bot_admin: true,
+                ..member("admin")
+            },
+            rules: RoomRules::default(),
+            command: Command::Login(Some(LoginService::Youtube)),
+            private: true,
+        };
+        self.handle.tx.send(message).await.unwrap();
+        self.chat.reply_to(event).await
     }
 
     /// Sends a command with no room rules and waits for its reply.
@@ -580,6 +637,59 @@ async fn login_in_a_shared_room_points_to_a_direct_chat() {
         reply,
         Reply::Notice("Send this command to me in an encrypted direct chat.".to_owned())
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn login_without_a_sign_in_says_that_it_is_off() {
+    let room = TestRoom::start().await;
+    assert_eq!(
+        room.log_in("e1").await,
+        Reply::Failed("the YouTube sign-in is off".to_owned())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_sign_in_is_told_without_a_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("chromium");
+    let file = dir.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    for (youtube, text) in [
+        // The end-to-end test waits for this text.
+        (
+            dir.path().join("youtube"),
+            "cannot start the YouTube sign-in: starting Chromium: entity not found",
+        ),
+        // Directories cannot be created under a file.
+        (
+            file.join("youtube"),
+            "cannot start the YouTube sign-in: creating the directory of the cookie file: not a directory",
+        ),
+    ] {
+        let room = TestRoom::with_sign_in(missing.clone(), &youtube).await;
+        assert_eq!(room.log_in("e1").await, Reply::Failed(text.to_owned()));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn address_of_the_sign_in_goes_only_to_a_room_that_is_still_private() {
+    let dir = tempfile::tempdir().unwrap();
+    let chromium = dir.path().join("chromium");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-chromium.sh");
+    std::os::unix::fs::symlink(script, &chromium).unwrap();
+    let room = TestRoom::with_sign_in(chromium, &dir.path().join("youtube")).await;
+    // Somebody was invited after the command arrived.
+    room.chat.shared.store(true, Ordering::SeqCst);
+    assert_eq!(
+        room.log_in("e1").await,
+        Reply::Notice("Send this command to me in an encrypted direct chat.".to_owned())
+    );
+    assert!(dir.path().join("started").exists());
+
+    room.chat.shared.store(false, Ordering::SeqCst);
+    let reply = room.log_in("e2").await;
+    assert!(matches!(reply, Reply::SignIn { .. }), "{reply:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
