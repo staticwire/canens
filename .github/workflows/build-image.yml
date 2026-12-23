@@ -71,6 +71,63 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
+      # The versions come from the pins of the commit; those of FFmpeg and Deno stand in the
+      # BuildKit provenance of the pinned yt-dlp-docker image
+      - name: Collect the labels
+        id: labels
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          repo=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY
+          version=edge
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version=${GITHUB_REF_NAME#v}
+          fi
+          args=$(docker buildx imagetools inspect "ghcr.io/staticwire/yt-dlp-docker:$YT_DLP_VERSION" \
+            --format "{{json (index .Provenance \"$PLATFORM\").SLSA}}" |
+            jq -c '.buildDefinition.externalParameters.request.args')
+          built() { jq -r --arg key "build-arg:$1" '.[$key] // ""' <<<"$args"; }
+          # Crates from git get their revision too: the version alone names the last release
+          locked() {
+            awk -v name="\"$1\"" '
+              $1 == "name" { found = $3 == name }
+              found && $1 == "version" { gsub(/"/, "", $3); version = $3 }
+              found && $1 == "source" {
+                rev = ""
+                if ($3 ~ /^"git\+/) { sub(/.*#/, "", $3); rev = "+" substr($3, 1, 12) }
+                print version rev
+              }' Cargo.lock
+          }
+          parts=(
+            "yt-dlp=$(built YT_DLP_VERSION)"
+            "yt-dlp-docker=${YT_DLP_VERSION%@*}"
+            "ffmpeg=$(built FFMPEG_VERSION)"
+            "deno=$(built DENO_VERSION)"
+            "tesserula=$(locked tesserula)"
+            "matrix-sdk=$(locked matrix-sdk)"
+            "livekit=$(locked livekit)"
+          )
+          for part in "${parts[@]}"; do
+            if [[ ! "$part" =~ ^[a-z-]+=[A-Za-z0-9.+-]+$ ]]; then
+              echo "::error::The label needs one version: '$part'"
+              exit 1
+            fi
+          done
+          {
+            echo "labels<<EOF"
+            echo "org.opencontainers.image.title=canens"
+            echo "org.opencontainers.image.description=Self-hosted Matrix music bot"
+            echo "org.opencontainers.image.version=$version"
+            echo "org.opencontainers.image.created=$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ)"
+            echo "org.opencontainers.image.revision=$GITHUB_SHA"
+            echo "org.opencontainers.image.source=$repo"
+            echo "org.opencontainers.image.url=$repo"
+            echo "org.opencontainers.image.documentation=$repo#readme"
+            echo "org.opencontainers.image.licenses=AGPL-3.0-or-later"
+            printf 'io.github.staticwire.canens.%s\n' "${parts[@]}"
+            echo "EOF"
+          } | tee -a "$GITHUB_OUTPUT"
+
       # No build cache: a release build takes nothing that another run wrote. BuildKit provenance
       # in mode=max records the Dockerfile, the build arguments and the base image digests.
       - name: Build and push by digest
@@ -82,11 +139,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: |
             YT_DLP_VERSION=${{ env.YT_DLP_VERSION }}
-          labels: |
-            org.opencontainers.image.title=canens
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
-            org.opencontainers.image.licenses=AGPL-3.0-or-later
+          labels: ${{ steps.labels.outputs.labels }}
           provenance: mode=max
           sbom: false
           no-cache: true
