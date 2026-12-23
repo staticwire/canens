@@ -22,8 +22,10 @@ use matrix_sdk::ruma::events::{
     AnySyncMessageLikeEvent, AnySyncTimelineEvent, StateEventType, SyncMessageLikeEvent,
 };
 use matrix_sdk::ruma::{OwnedEventId, OwnedRoomId, RoomId};
-use matrix_sdk::{Client, Room};
+use matrix_sdk::{Client, Room, RoomMemberships};
 use tokio::sync::mpsc;
+
+use crate::in_time;
 
 /// A parsed command with everything the router needs to authorise it.
 #[derive(Debug, Clone)]
@@ -436,6 +438,11 @@ async fn handle(ev: OriginalSyncRoomMessageEvent, room: Room, st: &HandlerState)
     let rules_raw = state_content(&room, StateEventType::from(PERMS_EVENT_TYPE))
         .await
         .map(|c| c.to_string());
+    // The sync waits for this handler.
+    let private = in_time(is_private(&room)).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "cannot check who can read a room");
+        false
+    });
     let incoming = Incoming {
         room: key,
         event_id: ev.event_id.to_string(),
@@ -445,7 +452,7 @@ async fn handle(ev: OriginalSyncRoomMessageEvent, room: Room, st: &HandlerState)
             power_level: power,
         },
         rules: rules_from_json(rules_raw.as_deref()),
-        private: is_private(&room),
+        private,
         command,
     };
     // A closed channel means shutdown: drop the message. A full one makes
@@ -461,14 +468,16 @@ async fn handle(ev: OriginalSyncRoomMessageEvent, room: Room, st: &HandlerState)
 
 /// Nobody but the bot and the sender can read the room, now or later: no other member,
 /// entry by invitation only, end-to-end encryption, and history hidden from later members.
-pub(crate) fn is_private(room: &Room) -> bool {
-    room.active_members_count() <= 2
+pub(crate) async fn is_private(room: &Room) -> matrix_sdk::Result<bool> {
+    let closed = room.active_members_count() <= 2
         && matches!(room.join_rule(), Some(JoinRule::Invite))
         && room.encryption_state().is_encrypted()
         && matches!(
             room.history_visibility(),
             Some(HistoryVisibility::Joined | HistoryVisibility::Invited)
-        )
+        );
+    // The count comes from the last sync and can be old or missing.
+    Ok(closed && room.members(RoomMemberships::ACTIVE).await?.len() <= 2)
 }
 
 #[cfg(test)]
