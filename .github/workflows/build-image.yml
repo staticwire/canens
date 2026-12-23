@@ -87,9 +87,16 @@ jobs:
             --format "{{json (index .Provenance \"$PLATFORM\").SLSA}}" |
             jq -c '.buildDefinition.externalParameters.request.args')
           built() { jq -r --arg key "build-arg:$1" '.[$key] // ""' <<<"$args"; }
+          # Crates from git get their revision too: the version alone names the last release
           locked() {
-            awk -v name="\"$1\"" '$1 == "name" { found = $3 == name }
-              found && $1 == "version" { gsub(/"/, "", $3); print $3 }' Cargo.lock
+            awk -v name="\"$1\"" '
+              $1 == "name" { found = $3 == name }
+              found && $1 == "version" { gsub(/"/, "", $3); version = $3 }
+              found && $1 == "source" {
+                rev = ""
+                if ($3 ~ /^"git\+/) { sub(/.*#/, "", $3); rev = "+" substr($3, 1, 12) }
+                print version rev
+              }' Cargo.lock
           }
           parts=(
             "yt-dlp=$(built YT_DLP_VERSION)"
