@@ -2,34 +2,36 @@
 
 //! Private direct chats between the bot and one user.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use canens_core::{RoomKey, UserId};
 use matrix_sdk::config::RequestConfig;
 use matrix_sdk::ruma::api::client::room::create_room::v3::{Request, RoomPreset};
-use matrix_sdk::ruma::events::InitialStateEvent;
+use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
 use matrix_sdk::ruma::events::room::history_visibility::{
     HistoryVisibility, RoomHistoryVisibilityEventContent,
 };
 use matrix_sdk::ruma::events::room::member::MembershipState;
-use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId};
-use matrix_sdk::{Client, RoomState};
+use matrix_sdk::ruma::events::{InitialStateEvent, MessageLikeEventType};
+use matrix_sdk::ruma::{OwnedRoomId, OwnedUserId, UserId as SdkUserId};
+use matrix_sdk::{Client, Room, RoomState};
 use tokio::sync::OwnedMutexGuard;
 
 use crate::inbound::is_private;
 use crate::outbound::Outbox;
-use crate::{MatrixError, sdk_err};
+use crate::{MatrixError, in_time, sdk_err};
 
 /// What decides whether a room serves as the direct chat with a user.
 #[derive(Debug)]
 struct Candidate {
     /// The bot created the room and no sync has returned its state yet.
     unsynced: bool,
-    /// Nobody else can read the room, see [`is_private`].
+    /// The bot can write to the user there, see [`is_usable`], and nobody else can read the
+    /// room, see [`is_private`].
     private: bool,
-    /// Membership of the user; `None` when the user was never in the room.
+    /// Membership of the user; `None` when the user was never in the room or it is not private.
     membership: Option<MembershipState>,
 }
 
@@ -75,40 +77,132 @@ async fn create_direct_room(
         .room_id;
     created.insert(user, id.clone());
     drop(created);
-    if let Err(e) = client.account().mark_as_dm(&id, &[user_id]).await {
+    // Without the mark the next run finds the room by its creator.
+    if let Err(e) = in_time(client.account().mark_as_dm(&id, &[user_id])).await {
         tracing::warn!(error = %e, "cannot mark a room as a direct chat");
     }
     Ok(id)
 }
 
+/// Whether the homeserver refuses the bot a room, unlike an error that can pass.
+fn is_refusal(e: &matrix_sdk::Error) -> bool {
+    matches!(
+        e.client_api_error_kind(),
+        Some(ErrorKind::Forbidden | ErrorKind::NotFound)
+    )
+}
+
+/// Whether nobody but the bot and `user` created `room` and the bot can write there.
+async fn is_usable(room: &Room, user: &SdkUserId) -> bool {
+    let me = room.own_user_id();
+    !room.is_tombstoned()
+        && room
+            .creators()
+            .is_some_and(|creators| creators.iter().all(|c| c == me || c == user))
+        && room
+            .power_levels_or_default()
+            .await
+            .user_can_send_message(me, MessageLikeEventType::RoomEncrypted)
+}
+
+/// Reads what [`Candidate`] needs. Only a room that can serve is asked for its members.
+async fn candidate(room: &Room, user: &SdkUserId, created: bool) -> matrix_sdk::Result<Candidate> {
+    let unsynced = created && !room.is_state_partially_or_fully_synced();
+    let private = !unsynced && is_usable(room, user).await && is_private(room).await?;
+    let membership = if unsynced || private {
+        // Fetches the member list when the store does not hold all of it.
+        room.get_member(user).await?.map(|m| m.membership().clone())
+    } else {
+        None
+    };
+    Ok(Candidate {
+        unsynced,
+        private,
+        membership,
+    })
+}
+
+/// Refuses a created room that the homeserver left without encryption.
+async fn require_encryption(room: &Room) -> Result<(), MatrixError> {
+    if in_time(room.latest_encryption_state())
+        .await?
+        .is_encrypted()
+    {
+        Ok(())
+    } else {
+        Err(sdk_err(
+            "the homeserver created a direct chat without encryption",
+        ))
+    }
+}
+
+/// Whether `room` serves as the direct chat with `user`. `created` marks a room of this run.
+async fn serves(room: &Room, user: &SdkUserId, created: bool) -> Result<bool, MatrixError> {
+    if created {
+        require_encryption(room).await?;
+    }
+    in_time(async {
+        match candidate(room, user, created).await {
+            Err(e) if is_refusal(&e) => Ok(false),
+            found => Ok(found?.serves()),
+        }
+    })
+    .await
+}
+
 impl Outbox {
     /// Returns the private direct chat with `user` and creates one when there is none.
     ///
-    /// The user is a member of the room or invited to it.
+    /// The user is a member of the room or invited to it. While a room that could serve cannot be
+    /// checked, or the homeserver creates rooms without encryption, no room is created.
     pub async fn direct_room(&self, user: &UserId) -> Result<RoomKey, MatrixError> {
         let user_id = OwnedUserId::try_from(user.as_str()).map_err(sdk_err)?;
-        let created = Arc::clone(&self.created).lock_owned().await;
+        if self.client.user_id() == Some(&*user_id) {
+            return Err(sdk_err("the bot has no direct chat with itself"));
+        }
+        let mut created = Arc::clone(&self.created).lock_owned().await;
         if let Some(id) = created.get(user)
             && self.client.get_room(id).is_none()
+            && let Err(e) = self.client.join_room_by_id(id).await
         {
-            self.client.join_room_by_id(id).await.map_err(sdk_err)?;
+            if !is_refusal(&e) {
+                return Err(sdk_err(e));
+            }
+            tracing::warn!(error = %e, "a created direct chat is gone");
+            created.remove(user);
         }
         // The SDK lists a created room as a direct chat only after a sync.
         let known = created
             .get(user)
             .and_then(|id| self.client.get_room(id))
             .filter(|room| room.state() == RoomState::Joined);
-        for room in known.into_iter().chain(self.client.get_dm_rooms(&user_id)) {
-            // Fetches the member list when the store does not hold all of it.
-            let member = room.get_member(&user_id).await.map_err(sdk_err)?;
-            let candidate = Candidate {
-                unsynced: !room.is_state_partially_or_fully_synced(),
-                private: is_private(&room),
-                membership: member.map(|m| m.membership().clone()),
-            };
-            if candidate.serves() {
-                return RoomKey::parse(room.room_id().as_str()).map_err(sdk_err);
+        // Finds a chat whose mark in `m.direct` is missing.
+        let own = self.client.joined_rooms().into_iter().filter(|room| {
+            room.creators()
+                .is_some_and(|creators| creators.iter().any(|c| c == room.own_user_id()))
+        });
+        let rooms = known
+            .into_iter()
+            .chain(self.client.get_dm_rooms(&user_id))
+            .chain(own);
+        let mut seen = HashSet::new();
+        let mut failed = None;
+        for room in rooms {
+            let id = room.room_id();
+            if !seen.insert(id.to_owned()) {
+                continue;
             }
+            match serves(&room, &user_id, created.get(user).is_some_and(|c| c == id)).await {
+                Ok(true) => return RoomKey::parse(id.as_str()).map_err(sdk_err),
+                Ok(false) => {}
+                // The first error is the one of the created room, when that fails.
+                Err(e) => {
+                    failed.get_or_insert(e);
+                }
+            }
+        }
+        if let Some(e) = failed {
+            return Err(e);
         }
         // In a task of its own, so that a caller that gives up does not lose the new room.
         let creation = create_direct_room(self.client.clone(), user.clone(), user_id, created);
@@ -116,7 +210,8 @@ impl Outbox {
             .await
             .map_err(|_| MatrixError::Task)??;
         // The bot is in the room already; joining it makes the room known to the SDK.
-        self.client.join_room_by_id(&id).await.map_err(sdk_err)?;
+        let room = self.client.join_room_by_id(&id).await.map_err(sdk_err)?;
+        require_encryption(&room).await?;
         RoomKey::parse(id.as_str()).map_err(sdk_err)
     }
 }

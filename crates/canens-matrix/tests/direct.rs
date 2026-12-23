@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use canens_core::{RoomKey, UserId};
-use canens_matrix::{Client, MatrixError, Outbox, Rendered};
+use canens_matrix::{Client, InboundFilter, InvitePolicy, MatrixError, Outbox, Rendered};
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::ruma::RoomId;
@@ -23,10 +23,22 @@ struct Homeserver {
     created: AtomicUsize,
     /// Membership of Alice in the member list of every room.
     alice: &'static str,
+    /// Another member of every room and their membership.
+    third: Option<(&'static str, &'static str)>,
     /// Answer to `/sync`.
-    sync: Value,
+    sync: Mutex<Value>,
     /// Endpoint that answers `M_FORBIDDEN`.
     forbidden: Option<&'static str>,
+    /// Endpoint that answers `M_NOT_FOUND`.
+    missing: Option<&'static str>,
+    /// Endpoint that answers `M_UNKNOWN`, which the client does not repeat.
+    failing: Option<&'static str>,
+    /// Endpoint that answers `502 Bad Gateway`.
+    unavailable: Option<&'static str>,
+    /// Endpoint that takes requests and never answers.
+    silent: Option<&'static str>,
+    /// Whether created rooms are encrypted as requested.
+    encrypts: bool,
     /// Time between the creation of a room and the answer.
     answer_after: Duration,
     /// Whether a proxy loses the answer to a created room.
@@ -42,8 +54,14 @@ impl Homeserver {
         Self {
             created: AtomicUsize::new(0),
             alice,
-            sync,
+            third: None,
+            sync: Mutex::new(sync),
             forbidden: None,
+            missing: None,
+            failing: None,
+            unavailable: None,
+            silent: None,
+            encrypts: true,
             answer_after: Duration::ZERO,
             lost_answer: false,
             marked: Mutex::default(),
@@ -63,15 +81,26 @@ impl Homeserver {
                 "content": {"membership": membership},
             })
         };
-        if self.forbidden.is_some_and(|path| request.contains(path)) {
-            (
-                "403 Forbidden",
-                json!({"errcode": "M_FORBIDDEN", "error": "forbidden"}),
-            )
+        if self.silent.is_some_and(|path| request.contains(path)) {
+            loop {
+                std::thread::park();
+            }
+        }
+        for (endpoint, status, errcode) in [
+            (self.forbidden, "403 Forbidden", "M_FORBIDDEN"),
+            (self.missing, "404 Not Found", "M_NOT_FOUND"),
+            (self.failing, "400 Bad Request", "M_UNKNOWN"),
+        ] {
+            if endpoint.is_some_and(|path| request.contains(path)) {
+                return (status, json!({"errcode": errcode, "error": "canned"}));
+            }
+        }
+        if self.unavailable.is_some_and(|path| request.contains(path)) {
+            ("502 Bad Gateway", json!({}))
         } else if request.contains("/versions") {
             ("200 OK", json!({"versions": ["v1.11"]}))
         } else if request.contains("/sync") {
-            ("200 OK", self.sync.clone())
+            ("200 OK", self.sync.lock().unwrap().clone())
         } else if request.contains("/createRoom") {
             let n = self.created.fetch_add(1, Ordering::SeqCst) + 1;
             std::thread::sleep(self.answer_after);
@@ -82,13 +111,22 @@ impl Homeserver {
             };
             (status, json!({"room_id": direct(n)}))
         } else if request.contains("/join") {
-            let n = self.created.load(Ordering::SeqCst);
-            ("200 OK", json!({"room_id": direct(n)}))
+            let room = request.split('/').find(|part| part.starts_with('!'));
+            ("200 OK", json!({"room_id": room}))
+        } else if request.contains("/rooms/!direct")
+            && request.contains("/state/m.room.encryption")
+            && self.encrypts
+        {
+            ("200 OK", json!({"algorithm": "m.megolm.v1.aes-sha2"}))
         } else if request.contains("/members") {
-            let chunk = [
+            let mut chunk = vec![
                 member("@canens:example.org", "join"),
                 member("@alice:example.org", self.alice),
             ];
+            chunk.extend(
+                self.third
+                    .map(|(user, membership)| member(user, membership)),
+            );
             ("200 OK", json!({"chunk": chunk}))
         } else if request.starts_with("PUT") && request.contains("/account_data/m.direct") {
             *self.marked.lock().unwrap() = serde_json::from_slice(body).unwrap();
@@ -184,6 +222,7 @@ fn direct_chat(section: &str, room: &str, encrypted: bool) -> Value {
         })
     };
     let mut state = vec![
+        event("m.room.create", json!({"room_version": "11"})),
         event("m.room.join_rules", json!({"join_rule": "invite"})),
         event(
             "m.room.history_visibility",
@@ -209,6 +248,73 @@ fn direct_chat(section: &str, room: &str, encrypted: bool) -> Value {
 
 fn alice() -> UserId {
     UserId::parse("@alice:example.org").unwrap()
+}
+
+/// Sync answer with `first` and `second` as encrypted direct chats with Alice.
+fn two_direct_chats(first: &str, second: &str) -> Value {
+    let mut sync = direct_chat("join", first, true);
+    let mut other = direct_chat("join", second, true);
+    sync["rooms"]["join"][second] = other["rooms"]["join"][second].take();
+    sync["account_data"]["events"][0]["content"] = json!({"@alice:example.org": [first, second]});
+    sync
+}
+
+/// Adds a state event to `room` of a sync answer; a later event replaces an earlier one.
+fn add_state(sync: &mut Value, room: &str, kind: &str, content: &Value) {
+    let events = &mut sync["rooms"]["join"][room]["state"]["events"];
+    events.as_array_mut().unwrap().push(json!({
+        "type": kind,
+        "event_id": format!("$later-{kind}"),
+        "sender": "@alice:example.org",
+        "state_key": "",
+        "origin_server_ts": 2,
+        "content": content,
+    }));
+}
+
+/// Makes the sync answer count two members in `room`.
+fn count_two_members(sync: &mut Value, room: &str) {
+    sync["rooms"]["join"][room]["summary"] =
+        json!({"m.joined_member_count": 2, "m.invited_member_count": 0});
+}
+
+/// Room of the chat with Alice that a new outbox chooses after one sync, and the homeserver.
+async fn chosen(server: Homeserver) -> (Result<RoomKey, MatrixError>, Arc<Homeserver>) {
+    let (client, server) = log_in(server).await;
+    client.sync_once(SyncSettings::new()).await.unwrap();
+    (Outbox::new(client).direct_room(&alice()).await, server)
+}
+
+/// Whether the command that Alice sends in `!old:example.org` arrives as private.
+async fn command_is_private(mut server: Homeserver) -> bool {
+    let sync = server.sync.get_mut().unwrap();
+    sync["rooms"]["join"]["!old:example.org"]["timeline"]["events"] = json!([
+        {
+            "type": "m.room.member",
+            "event_id": "$alice",
+            "sender": "@alice:example.org",
+            "state_key": "@alice:example.org",
+            "origin_server_ts": 3,
+            "content": {"membership": "join"},
+        },
+        {
+            "type": "m.room.message",
+            "event_id": "$login",
+            "sender": "@alice:example.org",
+            "origin_server_ts": 4,
+            "content": {"msgtype": "m.text", "body": "!login youtube"},
+        },
+    ]);
+    let (client, _) = log_in(server).await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let filter = InboundFilter {
+        bot: UserId::parse("@canens:example.org").unwrap(),
+        started_at_ms: 0,
+        admins: vec![alice()],
+    };
+    canens_matrix::spawn_inbound(&client, filter, Arc::new(|_| "!".to_owned()), tx);
+    client.sync_once(SyncSettings::new()).await.unwrap();
+    rx.recv().await.unwrap().private
 }
 
 #[tokio::test]
@@ -283,7 +389,7 @@ async fn created_chat_that_the_bot_left_is_replaced() {
 async fn unknown_members_are_an_error_and_create_nothing() {
     let sync = direct_chat("join", "!old:example.org", true);
     let (client, server) = log_in(Homeserver {
-        forbidden: Some("/members"),
+        unavailable: Some("/members"),
         ..Homeserver::new("join", sync)
     })
     .await;
@@ -363,4 +469,460 @@ async fn repeated_notice_keeps_its_transaction_id() {
         *server.transactions.lock().unwrap(),
         ["first", "first", "second"]
     );
+}
+
+#[tokio::test]
+async fn chat_with_refused_members_is_replaced() {
+    for (forbidden, missing) in [(Some("/members"), None), (None, Some("/members"))] {
+        let (room, _) = chosen(Homeserver {
+            forbidden,
+            missing,
+            ..Homeserver::new("join", direct_chat("join", "!old:example.org", true))
+        })
+        .await;
+        assert_eq!(
+            room.unwrap().as_str(),
+            "!direct1:example.org",
+            "missing: {missing:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn failing_members_of_one_chat_do_not_hide_another_chat() {
+    // Both orders, since the SDK lists the rooms by its own order.
+    for (bad, path, good) in [
+        (
+            "!a:example.org",
+            "/rooms/!a:example.org/members",
+            "!b:example.org",
+        ),
+        (
+            "!b:example.org",
+            "/rooms/!b:example.org/members",
+            "!a:example.org",
+        ),
+    ] {
+        for (forbidden, unavailable) in [(Some(path), None), (None, Some(path))] {
+            let (room, server) = chosen(Homeserver {
+                forbidden,
+                unavailable,
+                ..Homeserver::new("join", two_direct_chats(bad, good))
+            })
+            .await;
+            assert_eq!(room.unwrap().as_str(), good, "refused: {forbidden:?}");
+            assert_eq!(server.created.load(Ordering::SeqCst), 0);
+        }
+    }
+}
+
+/// Waits for the limit of 10 s in real time, once for all cases.
+#[tokio::test]
+async fn request_without_an_answer_ends_after_its_limit() {
+    let old = "!old:example.org";
+    let another_chat = |bad: &'static str, path: &'static str, good: &'static str| async move {
+        let (room, server) = chosen(Homeserver {
+            silent: Some(path),
+            ..Homeserver::new("join", two_direct_chats(bad, good))
+        })
+        .await;
+        assert_eq!(room.unwrap().as_str(), good);
+        assert_eq!(server.created.load(Ordering::SeqCst), 0);
+    };
+    let no_other_chat = async {
+        let (room, server) = chosen(Homeserver {
+            silent: Some("/members"),
+            ..Homeserver::new("join", direct_chat("join", old, true))
+        })
+        .await;
+        assert!(matches!(room, Err(MatrixError::Sdk(_))), "{room:?}");
+        assert_eq!(server.created.load(Ordering::SeqCst), 0);
+    };
+    let unknown_encryption = async {
+        let (room, server) = chosen(Homeserver {
+            silent: Some("/state/m.room.encryption"),
+            ..Homeserver::new("invite", json!({"next_batch": "s1"}))
+        })
+        .await;
+        assert!(matches!(room, Err(MatrixError::Sdk(_))), "{room:?}");
+        assert_eq!(server.created.load(Ordering::SeqCst), 1);
+    };
+    let command = async {
+        let private = command_is_private(Homeserver {
+            silent: Some("/members"),
+            ..Homeserver::new("join", direct_chat("join", old, true))
+        })
+        .await;
+        assert!(!private);
+    };
+    let cases = async {
+        tokio::join!(
+            another_chat(
+                "!a:example.org",
+                "/rooms/!a:example.org/members",
+                "!b:example.org"
+            ),
+            another_chat(
+                "!b:example.org",
+                "/rooms/!b:example.org/members",
+                "!a:example.org"
+            ),
+            no_other_chat,
+            unknown_encryption,
+            command,
+        )
+    };
+    // Less than two limits: each room is looked at once.
+    tokio::time::timeout(Duration::from_secs(18), Box::pin(cases))
+        .await
+        .unwrap();
+}
+
+/// Waits for the limit of 10 s in real time.
+#[tokio::test]
+async fn unavailable_mark_does_not_hold_back_the_chat() {
+    let (client, _) = log_in(Homeserver {
+        unavailable: Some("/account_data/m.direct"),
+        ..Homeserver::new("invite", json!({}))
+    })
+    .await;
+    let outbox = Outbox::new(client);
+    // The watcher gives up on an admin after 60 s, and the message has to go out as well.
+    let room = tokio::time::timeout(Duration::from_secs(30), outbox.direct_room(&alice())).await;
+    assert_eq!(room.unwrap().unwrap().as_str(), "!direct1:example.org");
+}
+
+#[tokio::test]
+async fn refused_join_of_a_created_chat_does_not_hide_another_chat() {
+    let (client, server) = log_in(Homeserver {
+        forbidden: Some("/rooms/!direct1:example.org/join"),
+        ..Homeserver::new("invite", direct_chat("join", "!old:example.org", true))
+    })
+    .await;
+    let outbox = Outbox::new(client.clone());
+    outbox.direct_room(&alice()).await.unwrap_err();
+    client.sync_once(SyncSettings::new()).await.unwrap();
+    let room = outbox.direct_room(&alice()).await.unwrap();
+    assert_eq!(room.as_str(), "!old:example.org");
+    assert_eq!(server.created.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn created_chat_that_refuses_the_join_is_replaced() {
+    let join = Some("/rooms/!direct1:example.org/join");
+    for (forbidden, missing) in [(join, None), (None, join)] {
+        let (client, server) = log_in(Homeserver {
+            forbidden,
+            missing,
+            ..Homeserver::new("invite", json!({}))
+        })
+        .await;
+        let outbox = Outbox::new(client);
+        outbox.direct_room(&alice()).await.unwrap_err();
+        let room = outbox.direct_room(&alice()).await.unwrap();
+        assert_eq!(
+            room.as_str(),
+            "!direct2:example.org",
+            "missing: {missing:?}"
+        );
+        assert_eq!(server.created.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[tokio::test]
+async fn created_chat_whose_join_fails_is_not_replaced() {
+    let (client, server) = log_in(Homeserver {
+        failing: Some("/rooms/!direct1:example.org/join"),
+        ..Homeserver::new("invite", json!({}))
+    })
+    .await;
+    let outbox = Outbox::new(client);
+    for _ in 0..2 {
+        let room = outbox.direct_room(&alice()).await;
+        assert!(matches!(room, Err(MatrixError::Sdk(_))), "{room:?}");
+        assert_eq!(server.created.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn created_chat_without_its_mark_is_found_by_the_next_run() {
+    let mut sync = direct_chat("join", "!direct1:example.org", true);
+    sync["account_data"]["events"] = json!([]);
+    let (client, server) = log_in(Homeserver {
+        forbidden: Some("/account_data/m.direct"),
+        ..Homeserver::new("invite", sync)
+    })
+    .await;
+    let first = Outbox::new(client.clone())
+        .direct_room(&alice())
+        .await
+        .unwrap();
+    client.sync_once(SyncSettings::new()).await.unwrap();
+    // Like the next run of the program, this outbox knows nothing of the created room.
+    let next = Outbox::new(client).direct_room(&alice()).await.unwrap();
+    assert_eq!(next, first);
+    assert_eq!(server.created.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn created_chat_without_encryption_gets_no_message() {
+    let sync = direct_chat("join", "!direct1:example.org", false);
+    let (client, server) = log_in(Homeserver {
+        encrypts: false,
+        ..Homeserver::new("invite", sync)
+    })
+    .await;
+    let outbox = Outbox::new(client.clone());
+    let alert = Rendered {
+        plain: Some("sign in again".to_owned()),
+        ..Rendered::default()
+    };
+    for synced in [false, false, true] {
+        if synced {
+            client.sync_once(SyncSettings::new()).await.unwrap();
+        }
+        let room = outbox.direct_room(&alice()).await;
+        if let Ok(room) = &room {
+            outbox.notice(room, &alert).await.unwrap();
+        }
+        assert_eq!(*server.transactions.lock().unwrap(), Vec::<String>::new());
+        let error = room.unwrap_err().to_string();
+        assert!(error.contains("without encryption"), "{error}");
+        assert_eq!(server.created.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn created_chat_without_encryption_does_not_hide_another_chat() {
+    let (client, server) = log_in(Homeserver {
+        encrypts: false,
+        ..Homeserver::new("invite", direct_chat("join", "!old:example.org", true))
+    })
+    .await;
+    let outbox = Outbox::new(client.clone());
+    outbox.direct_room(&alice()).await.unwrap_err();
+    client.sync_once(SyncSettings::new()).await.unwrap();
+    let room = outbox.direct_room(&alice()).await.unwrap();
+    assert_eq!(room.as_str(), "!old:example.org");
+    assert_eq!(server.created.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn missing_encryption_is_the_error_when_another_chat_fails_too() {
+    let (client, server) = log_in(Homeserver {
+        encrypts: false,
+        failing: Some("/members"),
+        ..Homeserver::new("invite", direct_chat("join", "!old:example.org", true))
+    })
+    .await;
+    let outbox = Outbox::new(client.clone());
+    outbox.direct_room(&alice()).await.unwrap_err();
+    client.sync_once(SyncSettings::new()).await.unwrap();
+    let error = outbox.direct_room(&alice()).await.unwrap_err().to_string();
+    assert!(error.contains("without encryption"), "{error}");
+    assert_eq!(server.created.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn chat_with_a_third_person_in_the_member_list_is_replaced() {
+    for counted in [true, false] {
+        let old = "!old:example.org";
+        let mut sync = direct_chat("join", old, true);
+        if counted {
+            count_two_members(&mut sync, old);
+        }
+        let (room, _) = chosen(Homeserver {
+            third: Some(("@mallory:example.net", "invite")),
+            ..Homeserver::new("join", sync)
+        })
+        .await;
+        assert_eq!(room.unwrap().as_str(), "!direct1:example.org", "{counted}");
+    }
+}
+
+#[tokio::test]
+async fn command_in_a_chat_with_a_third_person_is_not_private() {
+    for (third, private) in [
+        (None, true),
+        (Some(("@mallory:example.net", "leave")), true),
+        (Some(("@mallory:example.net", "join")), false),
+    ] {
+        for counted in [true, false] {
+            let old = "!old:example.org";
+            let mut sync = direct_chat("join", old, true);
+            if counted {
+                count_two_members(&mut sync, old);
+            }
+            let server = Homeserver {
+                third,
+                ..Homeserver::new("join", sync)
+            };
+            let command = command_is_private(server);
+            let found = tokio::time::timeout(Duration::from_secs(10), command).await;
+            assert_eq!(found.unwrap(), private, "{third:?}, counted: {counted}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn command_in_an_ordinary_room_does_not_ask_for_the_members() {
+    let command = command_is_private(Homeserver {
+        silent: Some("/members"),
+        ..Homeserver::new("join", direct_chat("join", "!old:example.org", false))
+    });
+    let private = tokio::time::timeout(Duration::from_secs(5), command).await;
+    assert!(!private.unwrap());
+}
+
+#[tokio::test]
+async fn synced_chat_that_is_unfit_is_replaced() {
+    let old = "!old:example.org";
+    let cases = [
+        ("m.room.join_rules", json!({"join_rule": "public"})),
+        (
+            "m.room.history_visibility",
+            json!({"history_visibility": "shared"}),
+        ),
+        (
+            "m.room.power_levels",
+            json!({"users": {"@alice:example.org": 100}, "events_default": 50}),
+        ),
+        (
+            "m.room.tombstone",
+            json!({"body": "upgraded", "replacement_room": "!new:example.org"}),
+        ),
+    ];
+    for (kind, content) in cases {
+        let mut sync = direct_chat("join", old, true);
+        add_state(&mut sync, old, kind, &content);
+        let (room, _) = chosen(Homeserver::new("join", sync)).await;
+        assert_eq!(room.unwrap().as_str(), "!direct1:example.org", "{kind}");
+    }
+}
+
+#[tokio::test]
+async fn synced_chat_that_counts_a_third_member_is_replaced() {
+    let old = "!old:example.org";
+    let mut sync = direct_chat("join", old, true);
+    sync["rooms"]["join"][old]["summary"] =
+        json!({"m.joined_member_count": 2, "m.invited_member_count": 1});
+    let (room, _) = chosen(Homeserver::new("join", sync)).await;
+    assert_eq!(room.unwrap().as_str(), "!direct1:example.org");
+}
+
+#[tokio::test]
+async fn chat_that_the_user_created_serves_only_with_its_mark() {
+    let old = "!old:example.org";
+    for (marked, expected) in [(true, old), (false, "!direct1:example.org")] {
+        let mut sync = direct_chat("join", old, true);
+        sync["rooms"]["join"][old]["state"]["events"][0]["sender"] = json!("@alice:example.org");
+        let levels = json!({"users": {"@alice:example.org": 100}});
+        add_state(&mut sync, old, "m.room.power_levels", &levels);
+        if !marked {
+            sync["account_data"]["events"] = json!([]);
+        }
+        let (room, _) = chosen(Homeserver::new("join", sync)).await;
+        assert_eq!(room.unwrap().as_str(), expected);
+    }
+}
+
+#[tokio::test]
+async fn unsynced_chat_of_another_run_is_replaced() {
+    let old = "!old:example.org";
+    let mut sync = direct_chat("join", old, true);
+    sync["rooms"] = json!({});
+    let (client, _) = log_in(Homeserver::new("join", sync)).await;
+    let joined = client
+        .join_room_by_id(&RoomId::parse(old).unwrap())
+        .await
+        .unwrap();
+    client.sync_once(SyncSettings::new()).await.unwrap();
+    assert!(!joined.is_state_partially_or_fully_synced());
+    let room = Outbox::new(client).direct_room(&alice()).await.unwrap();
+    assert_eq!(room.as_str(), "!direct1:example.org");
+}
+
+#[tokio::test]
+async fn chat_with_a_second_creator_is_replaced() {
+    let old = "!old:example.org";
+    let mut sync = direct_chat("join", old, true);
+    sync["rooms"]["join"][old]["state"]["events"][0]["content"] =
+        json!({"room_version": "12", "additional_creators": ["@mallory:example.net"]});
+    let (room, _) = chosen(Homeserver::new("join", sync)).await;
+    assert_eq!(room.unwrap().as_str(), "!direct1:example.org");
+}
+
+#[tokio::test]
+async fn chat_that_somebody_else_created_is_replaced() {
+    let trap = "!trap:example.net";
+    let invite = json!({
+        "type": "m.room.member",
+        "sender": "@mallory:example.net",
+        "state_key": "@canens:example.org",
+        "content": {"membership": "invite", "is_direct": true},
+    });
+    let sync = json!({
+        "next_batch": "s0",
+        "rooms": {"invite": {trap: {"invite_state": {"events": [invite]}}}},
+    });
+    let (client, server) = log_in(Homeserver {
+        // Mallory invited Alice and the bot and left before the bot joined.
+        third: Some(("@mallory:example.net", "leave")),
+        ..Homeserver::new("invite", sync)
+    })
+    .await;
+    let policy = InvitePolicy {
+        admins: vec![alice()],
+        allow_users: Vec::new(),
+        allow_servers: vec!["example.net".to_owned()],
+    };
+    canens_matrix::spawn_invite_handler(&client, policy);
+    client.sync_once(SyncSettings::new()).await.unwrap();
+    let marked = async {
+        while server.marked.lock().unwrap().is_null() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), marked)
+        .await
+        .unwrap();
+
+    let mut joined = direct_chat("join", trap, true);
+    joined["account_data"]["events"][0]["content"] = server.marked.lock().unwrap().clone();
+    joined["rooms"]["join"][trap]["state"]["events"][0]["sender"] = json!("@mallory:example.net");
+    *server.sync.lock().unwrap() = joined;
+    client.sync_once(SyncSettings::new()).await.unwrap();
+    let room = Outbox::new(client).direct_room(&alice()).await.unwrap();
+    assert_eq!(room.as_str(), "!direct1:example.org");
+}
+
+#[tokio::test]
+async fn partially_synced_chat_without_encryption_is_replaced() {
+    let old = "!old:example.org";
+    let mut sync = direct_chat("join", old, false);
+    let mut state = sync["rooms"]["join"][old]["state"]["events"].take();
+    state.as_array_mut().unwrap().push(json!({
+        "type": "m.room.member",
+        "sender": "@alice:example.org",
+        "state_key": "@canens:example.org",
+        "content": {"membership": "invite"},
+    }));
+    sync["rooms"] = json!({"invite": {old: {"invite_state": {"events": state}}}});
+    let (client, _) = log_in(Homeserver::new("join", sync)).await;
+    client.sync_once(SyncSettings::new()).await.unwrap();
+    // Joining a known room leaves it partially synced, as the sliding sync of the bot does.
+    let id = RoomId::parse(old).unwrap();
+    let joined = client.join_room_by_id(&id).await.unwrap();
+    assert!(joined.is_state_partially_or_fully_synced() && !joined.is_state_fully_synced());
+    let room = Outbox::new(client).direct_room(&alice()).await.unwrap();
+    assert_eq!(room.as_str(), "!direct1:example.org");
+}
+
+#[tokio::test]
+async fn bot_opens_no_chat_with_itself() {
+    let (client, server) = log_in(Homeserver::new("invite", json!({}))).await;
+    let bot = UserId::parse("@canens:example.org").unwrap();
+    let result = Outbox::new(client).direct_room(&bot).await;
+    assert!(matches!(result, Err(MatrixError::Sdk(_))), "{result:?}");
+    assert_eq!(server.created.load(Ordering::SeqCst), 0);
 }

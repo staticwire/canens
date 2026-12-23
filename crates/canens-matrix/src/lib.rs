@@ -13,6 +13,7 @@ mod sync;
 
 use std::fmt;
 use std::path::PathBuf;
+use std::time::Duration;
 
 pub use matrix_sdk::Client;
 use matrix_sdk::authentication::matrix::MatrixSession;
@@ -95,8 +96,21 @@ impl fmt::Debug for MatrixSettings {
     }
 }
 
+/// How long the homeserver may hold back a command or a message with one answer.
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn sdk_err(e: impl fmt::Display) -> MatrixError {
     MatrixError::Sdk(e.to_string())
+}
+
+/// Waits for `request` at most [`ANSWER_TIMEOUT`].
+async fn in_time<T>(
+    request: impl Future<Output = matrix_sdk::Result<T>>,
+) -> Result<T, MatrixError> {
+    tokio::time::timeout(ANSWER_TIMEOUT, request)
+        .await
+        .map_err(|_| sdk_err("the homeserver did not answer in time"))?
+        .map_err(sdk_err)
 }
 
 /// Builds the client, then restores the saved session or logs in once.
