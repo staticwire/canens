@@ -14,8 +14,9 @@ use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId};
 use matrix_sdk::{Client, Room};
 use tokio::sync::Mutex;
 
+use crate::inbound::is_private;
 use crate::render::Rendered;
-use crate::{MatrixError, sdk_err};
+use crate::{MatrixError, in_time, sdk_err};
 
 /// Sends rendered replies into rooms.
 #[derive(Clone)]
@@ -95,6 +96,11 @@ impl Outbox {
             None => Ok(()),
         };
         text.and(reaction)
+    }
+
+    /// Whether nobody but the bot and one user can read `room`, now or later.
+    pub async fn is_private(&self, room: &RoomKey) -> Result<bool, MatrixError> {
+        in_time(is_private(&self.room(room)?)).await
     }
 
     /// Sends a notice that does not answer a particular event.

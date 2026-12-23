@@ -32,6 +32,8 @@ pub trait Chat: Send + Sync {
     async fn reply(&self, room: &RoomKey, to_event: &str, reply: Reply);
     /// Posts a message that answers no command.
     async fn notice(&self, room: &RoomKey, reply: Reply);
+    /// Whether nobody but the bot and one user can read the room, now or later.
+    async fn is_private(&self, room: &RoomKey) -> bool;
     /// Writes the room's permission rules.
     async fn set_rules(&self, room: &RoomKey, rules: &RoomRules) -> Result<(), RulesWriteError>;
 }

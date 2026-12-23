@@ -206,10 +206,10 @@ impl RoomActor {
     /// Starts the sign-in to `service` and answers with the address of its page. The address
     /// goes only to a room where nobody but the bot and the sender can read it.
     async fn login(&self, service: Option<LoginService>, private: bool) -> Reply {
+        let elsewhere =
+            || Reply::Notice("Send this command to me in an encrypted direct chat.".to_owned());
         if !private {
-            return Reply::Notice(
-                "Send this command to me in an encrypted direct chat.".to_owned(),
-            );
+            return elsewhere();
         }
         let Some(LoginService::Youtube) = service else {
             return Reply::Failed("name the service: youtube".to_owned());
@@ -225,11 +225,13 @@ impl RoomActor {
             )
             .await
         {
+            // Somebody can be invited while the browser starts.
+            Ok(_) if !self.deps.chat.is_private(&self.room).await => elsewhere(),
             Ok(url) => Reply::SignIn {
                 service: "YouTube".to_owned(),
                 url,
             },
-            Err(e) => Reply::Failed(format!("cannot start the YouTube sign-in: {e:#}")),
+            Err(why) => Reply::Failed(format!("cannot start the YouTube sign-in: {why}")),
         }
     }
 

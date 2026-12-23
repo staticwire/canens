@@ -4,12 +4,13 @@
 //! under `/youtube/`, whose cookies go to the file the `YouTube` provider reads.
 
 use std::collections::HashMap;
+use std::fs::DirEntry;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use axum::Router;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
@@ -18,8 +19,11 @@ use axum::routing::any;
 use canens_core::{Reply, RoomKey};
 use canens_matrix::write_secret_file;
 use tesserula::browser::SignInError;
+use tesserula::cdp::CdpError;
 use tesserula::{SignIn, SignInConfig, SignInPage, SignedIn};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinSet;
+use tokio::time::{sleep, timeout};
 use tower::ServiceExt;
 
 use crate::config::YoutubeConfig;
@@ -27,6 +31,8 @@ use crate::room::Chat;
 use crate::youtube_session::SessionSignal;
 
 const PREFIX: &str = "/youtube";
+/// Longest start of the browser. Its X server and its first answer have 30 seconds each.
+const START_TIMEOUT: Duration = Duration::from_secs(90);
 /// Longest time the browser waits for the user to sign in.
 const SIGN_IN_TIMEOUT: Duration = Duration::from_mins(15);
 
@@ -47,7 +53,12 @@ pub struct YoutubeSignIn {
     cookie_file: PathBuf,
     /// Address of the HTTP server as seen from the host, such as `http://127.0.0.1:23648`.
     base: String,
+    /// Every request to the page takes it, so nothing holds it while a browser starts.
     running: Arc<Mutex<Option<Running>>>,
+    /// Tasks that wait for the end of a sign-in. Held while a browser starts.
+    tasks: Arc<Mutex<JoinSet<()>>>,
+    /// Turns true when the bot stops.
+    stopping: watch::Sender<bool>,
     session: SessionSignal,
 }
 
@@ -60,6 +71,8 @@ impl YoutubeSignIn {
             cookie_file,
             base: format!("http://127.0.0.1:{port}"),
             running: Arc::default(),
+            tasks: Arc::default(),
+            stopping: watch::Sender::new(false),
             session: SessionSignal::default(),
         }
     }
@@ -81,45 +94,131 @@ impl YoutubeSignIn {
     /// Starts Chromium and returns the address of the sign-in page, such as
     /// `http://127.0.0.1:23648/youtube/3f9c.../`. While a sign-in runs, returns the address of that one.
     /// `chat` tells every `room` that got the address how the sign-in ended, and names the
-    /// command with the `prefix` of that room.
+    /// command with the `prefix` of that room. The error is safe to show to users.
     pub async fn start(
         &self,
         room: RoomKey,
         prefix: String,
         chat: Arc<dyn Chat>,
-    ) -> Result<String> {
-        let mut running = self.running.lock().await;
-        let current = match running.as_mut() {
-            Some(current) => current,
-            None => running.insert(self.open(chat).await?),
+    ) -> Result<String, String> {
+        let started = tokio::select! {
+            biased;
+            () = self.stopped() => return Err("the bot is stopping".to_owned()),
+            started = self.join_or_open(room, prefix, chat) => started,
         };
-        current.rooms.insert(room, prefix);
-        Ok(current.url.clone())
+        started.map_err(|e| {
+            tracing::warn!(
+                error = %format!("{e:#}"),
+                cookie_file = %self.cookie_file.display(),
+                "cannot start the YouTube sign-in"
+            );
+            start_failure(&e)
+        })
     }
 
-    async fn open(&self, chat: Arc<dyn Chat>) -> Result<Running> {
+    async fn join_or_open(
+        &self,
+        room: RoomKey,
+        prefix: String,
+        chat: Arc<dyn Chat>,
+    ) -> Result<String> {
+        let mut tasks = self.tasks.lock().await;
+        if let Some(current) = self.running.lock().await.as_mut() {
+            current.rooms.insert(room, prefix);
+            return Ok(current.url.clone());
+        }
+        let (mut opened, sign_in) = self.open().await?;
+        opened.rooms.insert(room, prefix);
+        let url = opened.url.clone();
+        // No `.await` after this one: a stop in between would leave a page without its task.
+        let mut running = self.running.lock().await;
+        *running = Some(opened);
+        let this = self.clone();
+        let end = sign_in.finish_until(async move {
+            tokio::select! {
+                () = sleep(SIGN_IN_TIMEOUT) => {}
+                () = this.stopped() => {}
+            }
+        });
+        self.watch_end(&mut tasks, url.clone(), end, chat);
+        Ok(url)
+    }
+
+    /// Completes when the bot stops.
+    async fn stopped(&self) {
+        // `self` holds the sender, so the channel stays open.
+        let _ = self.stopping.subscribe().wait_for(|stop| *stop).await;
+    }
+
+    /// Ends a start and a waiting sign-in, and refuses every later one. Returns when a finished
+    /// sign-in has saved its session and every waiting room is told.
+    pub async fn stop(&self) {
+        self.stopping.send_replace(true);
+        let mut tasks = self.tasks.lock().await;
+        while tasks.join_next().await.is_some() {}
+    }
+
+    /// Removes the browser profiles and X cookies that a killed bot left beside the cookie file.
+    /// They hold a session of the account. No sign-in may run.
+    pub async fn remove_leftovers(&self) {
+        let Some(dir) = self.cookie_file.parent().map(Path::to_owned) else {
+            return;
+        };
+        if let Err(e) = tokio::task::spawn_blocking(move || remove_leftovers(&dir)).await {
+            tracing::warn!(error = %e, "the removal of old browser profiles failed");
+        }
+    }
+
+    /// Starts Chromium and builds its page.
+    async fn open(&self) -> Result<(Running, SignIn)> {
         let dir = self
             .cookie_file
             .parent()
             .context("the cookie file has no parent directory")?;
         tokio::fs::create_dir_all(dir)
             .await
-            .with_context(|| format!("creating {}", dir.display()))?;
+            .context("creating the directory of the cookie file")?;
+        self.remove_leftovers().await;
         let mut config = SignInConfig::new(&self.chromium, dir);
         config.sandbox = self.sandbox;
-        let sign_in = SignIn::start(config).await.context("starting Chromium")?;
-        let page = SignInPage::new()?;
+        let Ok(started) = timeout(START_TIMEOUT, SignIn::start(config)).await else {
+            bail!(
+                "starting Chromium: the browser did not start within {} seconds",
+                START_TIMEOUT.as_secs()
+            );
+        };
+        let sign_in = started.context("starting Chromium")?;
+        let page = SignInPage::new().context("creating the sign-in page")?;
         let running = Running {
             url: format!("{}{PREFIX}{}", self.base, page.path()),
             routes: page.router(&sign_in),
             rooms: HashMap::new(),
         };
+        Ok((running, sign_in))
+    }
+
+    /// Runs [`Self::finish`] for the sign-in at `url` as one of `tasks`.
+    fn watch_end(
+        &self,
+        tasks: &mut JoinSet<()>,
+        url: String,
+        end: impl Future<Output = Result<Option<SignedIn>, SignInError>> + Send + 'static,
+        chat: Arc<dyn Chat>,
+    ) {
+        // Tasks that ended stay in the set until somebody takes them.
+        while tasks.try_join_next().is_some() {}
         let this = self.clone();
-        tokio::spawn(async move {
-            let end = sign_in.finish_until(tokio::time::sleep(SIGN_IN_TIMEOUT));
-            this.finish(end, &*chat).await;
+        let finished = tokio::spawn(async move { this.finish(end, &*chat).await });
+        let running = Arc::clone(&self.running);
+        tasks.spawn(async move {
+            if let Err(e) = finished.await
+                && e.is_panic()
+            {
+                tracing::error!(error = %e, "the YouTube sign-in crashed");
+                // The next login must not get the address of a browser that is gone.
+                running.lock().await.take_if(|r| r.url == url);
+            }
         });
-        Ok(running)
     }
 
     /// Waits for the `end` of the browser, saves the session, if there is one, and tells the
@@ -144,6 +243,10 @@ impl YoutubeSignIn {
                     false,
                 ),
             },
+            Ok(None) if *self.stopping.borrow() => (
+                "The YouTube sign-in ended because the bot is stopping.".to_owned(),
+                true,
+            ),
             Ok(None) => {
                 tracing::warn!("the YouTube sign-in timed out");
                 let minutes = SIGN_IN_TIMEOUT.as_secs() / 60;
@@ -154,7 +257,10 @@ impl YoutubeSignIn {
             }
             Err(e) => {
                 tracing::warn!(error = %e, "the YouTube sign-in failed");
-                (format!("The YouTube sign-in failed: {e}."), true)
+                (
+                    format!("The YouTube sign-in failed: {}.", browser_failure(&e)),
+                    true,
+                )
             }
         };
         for (room, prefix) in ended.into_iter().flat_map(|r| r.rooms) {
@@ -194,6 +300,73 @@ impl YoutubeSignIn {
                 Err("the cookie writer failed".to_owned())
             }
         }
+    }
+}
+
+/// Steps and cause of a failed start, safe to show to users.
+fn start_failure(error: &anyhow::Error) -> String {
+    let mut text = Vec::new();
+    for cause in error.chain() {
+        if let Some(e) = cause.downcast_ref::<SignInError>() {
+            text.push(browser_failure(e));
+            break;
+        }
+        if let Some(e) = cause.downcast_ref::<io::Error>() {
+            text.push(e.kind().to_string());
+            break;
+        }
+        text.push(cause.to_string());
+    }
+    text.join(": ")
+}
+
+/// Text of `error` without what can hold a path of the server: the text of an I/O error and the
+/// message of the browser.
+fn browser_failure(error: &SignInError) -> String {
+    match error {
+        SignInError::Io(e) | SignInError::Cdp(CdpError::Pipe(e)) => e.kind().to_string(),
+        SignInError::Cdp(CdpError::Command { method, .. }) => {
+            format!("browser protocol failed: {method}")
+        }
+        e => e.to_string(),
+    }
+}
+
+/// Removes what a killed bot left in `dir`; an entry that stays costs a warning.
+fn remove_leftovers(dir: &Path) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                tracing::warn!(error = %e, dir = %dir.display(), "cannot look for old browser profiles");
+            }
+            return;
+        }
+    };
+    for entry in entries {
+        let removed = entry.and_then(|entry| {
+            remove_leftover(&entry).map_err(|e| {
+                let name = entry.file_name();
+                io::Error::new(e.kind(), format!("{}: {e}", name.display()))
+            })
+        });
+        if let Err(e) = removed {
+            tracing::warn!(error = %e, "cannot remove what a killed bot left");
+        }
+    }
+}
+
+/// Removes `entry` if tesserula made it for a browser. Symbolic links stay.
+fn remove_leftover(entry: &DirEntry) -> io::Result<()> {
+    let name = entry.file_name();
+    let name = name.to_string_lossy();
+    let kind = entry.file_type()?;
+    if name.starts_with("profile-") && kind.is_dir() {
+        std::fs::remove_dir_all(entry.path())
+    } else if name.starts_with("xauth-") && kind.is_file() {
+        std::fs::remove_file(entry.path())
+    } else {
+        Ok(())
     }
 }
 
@@ -246,6 +419,7 @@ mod tests {
     };
     use crate::sources::{RegistrySource, youtube_cookie_file};
     use crate::youtube_session::SessionWatcher;
+    use crate::youtube_session::tests::Log;
 
     #[tokio::test]
     async fn page_is_not_found_while_no_sign_in_runs() {
@@ -327,6 +501,10 @@ mod tests {
                 panic!("unexpected notice {reply:?}");
             };
             self.notices.lock().unwrap().push((room.clone(), text));
+        }
+
+        async fn is_private(&self, _room: &RoomKey) -> bool {
+            true
         }
 
         async fn set_rules(
@@ -679,5 +857,384 @@ mod tests {
             text.ends_with(" Use ?login youtube to try again."),
             "{text}"
         );
+    }
+
+    const SESSION: &str = r#"{"name":"__Secure-3PSID","value":"v","domain":".youtube.com","path":"/","expires":1900000000,"httpOnly":true,"secure":true,"session":false}"#;
+    const STOPPED: &str = "The YouTube sign-in ended because the bot is stopping. \
+                           Use !login youtube to try again.";
+    /// Longest wait in real time for the fake browser.
+    const WAIT: Duration = Duration::from_secs(30);
+
+    /// Sign-in whose browser is `tests/fake-chromium.sh`, started in `dir` with the lines of
+    /// `env`; its cookies go to `dir/youtube`.
+    fn with_browser(dir: &Path, env: &str) -> YoutubeSignIn {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-chromium.sh");
+        let chromium = dir.join("chromium");
+        std::os::unix::fs::symlink(script, &chromium).unwrap();
+        std::fs::write(dir.join("env"), env).unwrap();
+        let youtube = YoutubeConfig {
+            chromium,
+            ..YoutubeConfig::default()
+        };
+        YoutubeSignIn::new(&youtube, dir.join("youtube/cookies.txt"), 23648)
+    }
+
+    async fn eventually(what: &str, reached: impl Fn() -> bool) {
+        let wait = async {
+            while !reached() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let ended = tokio::time::timeout(WAIT, wait).await;
+        assert!(ended.is_ok(), "{what}");
+    }
+
+    /// Starts a sign-in for the room `name` in a task of its own.
+    fn log_in(
+        sign_in: &YoutubeSignIn,
+        chat: &Arc<RecordingChat>,
+        name: &str,
+    ) -> tokio::task::JoinHandle<Result<String, String>> {
+        let (sign_in, chat) = (sign_in.clone(), Arc::clone(chat) as Arc<dyn Chat>);
+        let room = room(name);
+        tokio::spawn(async move { sign_in.start(room, "!".to_owned(), chat).await })
+    }
+
+    /// Starts a sign-in whose browser goes silent, and waits until it did.
+    async fn log_in_silent(
+        dir: &Path,
+    ) -> (YoutubeSignIn, impl Future<Output = Result<String, String>>) {
+        let sign_in = with_browser(dir, "FAKE_CHROMIUM_SILENT=Target.getTargets\n");
+        let started = log_in(&sign_in, &Arc::default(), "admin");
+        eventually("the browser did not start", || {
+            dir.join("Target.getTargets").exists()
+        })
+        .await;
+        (sign_in, async { started.await.unwrap() })
+    }
+
+    /// Stops `sign_in`. The limit is far below [`SIGN_IN_TIMEOUT`], which also ends a sign-in.
+    async fn stop(sign_in: &YoutubeSignIn) {
+        let ended = tokio::time::timeout(WAIT, sign_in.stop()).await;
+        ended.expect("the stop waits for the sign-in");
+    }
+
+    /// Process IDs of the browsers that ran in `dir`.
+    fn browsers(dir: &Path) -> Vec<String> {
+        let started = std::fs::read_to_string(dir.join("started")).unwrap();
+        started.lines().map(str::to_owned).collect()
+    }
+
+    async fn browsers_are_gone(dir: &Path) {
+        let browsers = browsers(dir);
+        eventually("the browser still runs", || {
+            browsers
+                .iter()
+                .all(|pid| !Path::new("/proc").join(pid).exists())
+        })
+        .await;
+    }
+
+    /// Browser profiles beside the cookie file of `dir`.
+    fn profiles(dir: &Path) -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(dir.join("youtube")).unwrap();
+        let paths = entries.map(|entry| entry.unwrap().path());
+        paths.filter(|path| path.join("Cookies").exists()).collect()
+    }
+
+    #[tokio::test]
+    async fn silent_browser_ends_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sign_in, started) = log_in_silent(dir.path()).await;
+
+        // The browser says nothing more, so only timers are left to run.
+        tokio::time::pause();
+        let ended = tokio::time::timeout(Duration::from_secs(90), started).await;
+        tokio::time::resume();
+        assert_eq!(
+            ended
+                .expect("the start waits for a silent browser")
+                .unwrap_err(),
+            "starting Chromium: the browser did not start within 90 seconds"
+        );
+        browsers_are_gone(dir.path()).await;
+
+        std::fs::write(dir.path().join("env"), "").unwrap();
+        let next = log_in(&sign_in, &Arc::default(), "admin");
+        let next = tokio::time::timeout(WAIT, next).await;
+        next.expect("the next login is held").unwrap().unwrap();
+        assert_eq!(browsers(dir.path()).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn request_during_the_start_does_not_hold_the_server() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (sign_in, _started) = log_in_silent(dir.path()).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        client
+            .write_all(b"GET /youtube/0123/ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, sign_in.router())
+                .with_graceful_shutdown(async { stopped.await.unwrap() })
+                .await
+        });
+        let mut answer = String::new();
+        tokio::time::timeout(WAIT, client.read_to_string(&mut answer))
+            .await
+            .expect("the request waits for the browser")
+            .unwrap();
+        assert!(answer.starts_with("HTTP/1.1 404 "), "{answer}");
+        stop.send(()).unwrap();
+        let ended = tokio::time::timeout(WAIT, server).await;
+        ended.expect("the server does not stop").unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn logins_at_the_same_time_share_one_browser() {
+        let dir = tempfile::tempdir().unwrap();
+        let sign_in = with_browser(dir.path(), "");
+        let chat = Arc::default();
+        let (a, b) = tokio::join!(log_in(&sign_in, &chat, "a"), log_in(&sign_in, &chat, "b"));
+        assert_eq!(a.unwrap().unwrap(), b.unwrap().unwrap());
+        assert_eq!(browsers(dir.path()).len(), 1);
+
+        stop(&sign_in).await;
+        let stopped = STOPPED.to_owned();
+        assert_eq!(
+            chat.notices(),
+            [(room("a"), stopped.clone()), (room("b"), stopped)]
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_while_the_browser_closes_saves_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let sign_in = with_browser(dir.path(), &format!("FAKE_CHROMIUM_COOKIES='{SESSION}'\n"));
+        let chat = Arc::default();
+        log_in(&sign_in, &chat, "admin").await.unwrap().unwrap();
+        // Skips the waits before the browser is told to close, and lets it answer in between.
+        for _ in 0..60 {
+            if dir.path().join("Browser.close").exists() {
+                break;
+            }
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::time::resume();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(dir.path().join("Browser.close").exists());
+        assert_eq!(chat.notices(), []);
+
+        stop(&sign_in).await;
+
+        assert_eq!(chat.text(), "Signed in to YouTube; the session is saved.");
+        assert!(
+            Jar::load(&dir.path().join("youtube/cookies.txt"))
+                .unwrap()
+                .has_session()
+        );
+        browsers_are_gone(dir.path()).await;
+    }
+
+    #[tokio::test]
+    async fn stop_ends_a_waiting_sign_in_and_refuses_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let sign_in = with_browser(dir.path(), "");
+        let chat = Arc::default();
+        log_in(&sign_in, &chat, "admin").await.unwrap().unwrap();
+
+        stop(&sign_in).await;
+
+        assert_eq!(chat.text(), STOPPED);
+        assert_eq!(profiles(dir.path()), [] as [PathBuf; 0]);
+        browsers_are_gone(dir.path()).await;
+        let next = log_in(&sign_in, &chat, "admin").await.unwrap();
+        assert_eq!(next.unwrap_err(), "the bot is stopping");
+        assert_eq!(browsers(dir.path()).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn login_during_the_stop_does_not_join_the_sign_in() {
+        let (sign_in, chat) = running(PathBuf::from("/nonexistent/cookies.txt")).await;
+        stop(&sign_in).await;
+        let next = log_in(&sign_in, &chat, "admin").await.unwrap();
+        assert_eq!(next.unwrap_err(), "the bot is stopping");
+    }
+
+    #[tokio::test]
+    async fn stop_ends_a_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (sign_in, started) = log_in_silent(dir.path()).await;
+
+        let stopped = async { tokio::join!(sign_in.stop(), started) };
+        let ended = tokio::time::timeout(WAIT, stopped).await;
+
+        let ((), started) = ended.expect("the start goes on");
+        assert_eq!(started.unwrap_err(), "the bot is stopping");
+        browsers_are_gone(dir.path()).await;
+    }
+
+    #[tokio::test]
+    async fn crash_is_logged_and_frees_the_sign_in() {
+        let (log, _guard) = Log::capture();
+        let (sign_in, chat) = running(PathBuf::from("/nonexistent/cookies.txt")).await;
+        let mut tasks = sign_in.tasks.lock().await;
+        sign_in.watch_end(&mut tasks, PAGE.to_owned(), async { panic!("boom") }, chat);
+        drop(tasks);
+
+        stop(&sign_in).await;
+
+        let lines = log.take();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("ERROR the YouTube sign-in crashed"),
+            "{lines:?}"
+        );
+        assert!(sign_in.running.lock().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn leftovers_of_a_killed_bot_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let youtube = dir.path().join("youtube");
+        let elsewhere = dir.path().join("elsewhere");
+        for profile in [youtube.join("profile-old"), elsewhere.clone()] {
+            std::fs::create_dir_all(&profile).unwrap();
+            std::fs::write(profile.join("Cookies"), "session").unwrap();
+        }
+        for file in ["xauth-old", "cookies.txt", "profile-notes.txt"] {
+            std::fs::write(youtube.join(file), "").unwrap();
+        }
+        std::fs::create_dir(youtube.join("backup")).unwrap();
+        for (link, target) in [
+            ("profile-link", elsewhere.clone()),
+            ("xauth-link", elsewhere.join("Cookies")),
+        ] {
+            std::os::unix::fs::symlink(target, youtube.join(link)).unwrap();
+        }
+        let sign_in = with_browser(dir.path(), "");
+
+        log_in(&sign_in, &Arc::default(), "admin")
+            .await
+            .unwrap()
+            .unwrap();
+
+        for gone in ["profile-old", "xauth-old"] {
+            assert!(!youtube.join(gone).exists(), "{gone} is left");
+        }
+        for kept in [
+            "cookies.txt",
+            "profile-notes.txt",
+            "backup",
+            "profile-link/Cookies",
+            "xauth-link",
+        ] {
+            assert!(youtube.join(kept).exists(), "{kept} is gone");
+        }
+        // The browser that runs has a name that the next start of the bot removes.
+        let mut running = profiles(dir.path());
+        running.retain(|path| !path.is_symlink());
+        assert_eq!(running.len(), 1, "{running:?}");
+        let name = running[0].file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("profile-"), "{name}");
+    }
+
+    #[tokio::test]
+    async fn leftover_that_stays_does_not_keep_the_others() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (log, _guard) = Log::capture();
+        let dir = tempfile::tempdir().unwrap();
+        let youtube = dir.path().join("youtube");
+        let locked = youtube.join("profile-locked");
+        // The order of a directory is unknown, so entries come before and after the locked one.
+        for n in 0..12 {
+            std::fs::create_dir_all(youtube.join(format!("profile-{n}"))).unwrap();
+            if n == 6 {
+                std::fs::create_dir(&locked).unwrap();
+                std::fs::write(locked.join("Cookies"), "session").unwrap();
+            }
+        }
+        let mode = |mode| {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o500);
+        if std::fs::write(locked.join("probe"), "").is_ok() {
+            // Running with privileges that ignore file modes (root).
+            return;
+        }
+
+        remove_leftovers(&youtube);
+
+        assert_eq!(profiles(dir.path()), [locked.as_path()]);
+        assert_eq!(std::fs::read_dir(youtube).unwrap().count(), 1);
+        let lines = log.take();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("WARN cannot remove what a killed bot left"),
+            "{lines:?}"
+        );
+        assert!(lines[0].contains("profile-locked"), "{lines:?}");
+        let sign_in = with_browser(dir.path(), "");
+        let started = log_in(&sign_in, &Arc::default(), "admin").await.unwrap();
+        mode(0o700);
+        started.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_start_is_logged_with_its_chain() {
+        let (log, _guard) = Log::capture();
+        let dir = tempfile::tempdir().unwrap();
+        let youtube = YoutubeConfig {
+            chromium: dir.path().join("missing"),
+            ..YoutubeConfig::default()
+        };
+        let sign_in = YoutubeSignIn::new(&youtube, dir.path().join("cookies.txt"), 23648);
+        let started = log_in(&sign_in, &Arc::default(), "admin").await.unwrap();
+        assert_eq!(started.unwrap_err(), "starting Chromium: entity not found");
+        let lines = log.take();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].starts_with("WARN cannot start the YouTube sign-in"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[0]
+                .contains("starting Chromium: cannot start the browser: No such file or directory"),
+            "{lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_errors_are_told_without_a_path() {
+        let path = "/data/youtube/profile-1";
+        let io = || io::Error::new(io::ErrorKind::BrokenPipe, path);
+        for (error, text) in [
+            (SignInError::Io(io()), "broken pipe"),
+            (SignInError::Cdp(CdpError::Pipe(io())), "broken pipe"),
+            (
+                SignInError::Cdp(CdpError::Command {
+                    method: "Storage.getCookies".to_owned(),
+                    message: format!("cannot read {path}"),
+                }),
+                "browser protocol failed: Storage.getCookies",
+            ),
+        ] {
+            let (sign_in, chat) = running(PathBuf::from("/nonexistent/cookies.txt")).await;
+            ask(&sign_in, &chat, "admin").await;
+            sign_in.finish(ready(Err(error)), &*chat).await;
+            assert_eq!(
+                chat.text(),
+                format!("The YouTube sign-in failed: {text}. Use !login youtube to try again.")
+            );
+        }
     }
 }
