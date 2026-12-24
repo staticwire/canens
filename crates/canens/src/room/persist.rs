@@ -39,16 +39,19 @@ impl RoomActor {
         }
     }
 
-    /// Whether anything but the position differs from what was saved last.
+    /// Whether anything differs from what was saved last. In a call the position
+    /// does not count, since it moves all the time.
     fn changed(&self) -> bool {
         let saved = &self.saved;
         saved.queue != self.queue
             || saved.volume != self.player.volume()
             || saved.settings != self.settings
             || saved.was_playing != self.call.is_some()
+            || (self.call.is_none() && saved.position != self.player.position())
     }
 
-    /// Saves the room if its queue, volume, settings or call state changed.
+    /// Saves the room if its queue, volume, settings or call state changed, or
+    /// the position outside a call.
     pub(super) async fn persist(&mut self) {
         if self.changed() {
             self.save_room().await;

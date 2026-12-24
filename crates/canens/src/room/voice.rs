@@ -179,6 +179,7 @@ impl RoomActor {
             return;
         };
         self.told = None;
+        self.joined_by = None;
         let Call {
             session,
             driver,
@@ -207,25 +208,24 @@ impl RoomActor {
     /// Leaves the call but keeps the queue; the player pauses where it is,
     /// and joining again continues from there.
     pub(super) async fn exit_call(&mut self) {
+        self.rest();
+        self.leave_call().await;
+    }
+
+    /// Brings the player to a state from which joining a call goes on.
+    pub(super) fn rest(&mut self) {
         // Pause holds the position. A live stream cannot pause (it only
         // mutes), so it starts over later.
         let _ = self.player.handle(&mut self.queue, PlayerInput::Pause);
-        if !matches!(
-            self.player.state(),
-            PlayerState::Paused { .. } | PlayerState::Idle | PlayerState::Halted
-        ) {
+        if self.busy() {
             let _ = self.player.handle(&mut self.queue, PlayerInput::Stop);
         }
-        self.leave_call().await;
     }
 
     /// Starts the idle timer while nothing plays and stops it while
     /// something does.
     pub(super) fn refresh_idle(&mut self) {
-        let busy = matches!(
-            self.player.state(),
-            PlayerState::Loading { .. } | PlayerState::Playing { .. }
-        );
+        let busy = self.busy();
         let timeout = self.deps.playback.idle_timeout;
         if let Some(call) = self.call.as_mut() {
             if busy {

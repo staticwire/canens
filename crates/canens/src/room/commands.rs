@@ -332,8 +332,10 @@ impl RoomActor {
         {
             return Some(Reply::Failed(NOT_A_LINK.to_owned()));
         }
-        if let Err(e) = self.join_for(actor, rules).await {
-            return Some(Reply::Failed(e));
+        match self.join_for(actor, rules).await {
+            Ok(true) => self.joined_by = Some(event_id.to_owned()),
+            Ok(false) => {}
+            Err(e) => return Some(Reply::Failed(e)),
         }
         let effective = self.deps.limits.effective(&self.settings);
         let job = Job {
@@ -356,7 +358,10 @@ impl RoomActor {
         };
         match self.resolver.jobs.try_send(job) {
             Ok(()) => None,
-            Err(TrySendError::Full(_)) => Some(Reply::Failed(TOO_MANY_JOBS.to_owned())),
+            Err(TrySendError::Full(_)) => {
+                self.go_on_after(event_id).await;
+                Some(Reply::Failed(TOO_MANY_JOBS.to_owned()))
+            }
             Err(TrySendError::Closed(_)) => {
                 tracing::error!(room = %self.room.as_str(), "the resolver task is gone");
                 Some(Reply::Failed(
