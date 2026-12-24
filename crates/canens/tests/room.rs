@@ -234,6 +234,8 @@ struct RecordingChat {
     stuck: watch::Sender<Option<String>>,
     /// Reactions with this key are refused.
     refused: Mutex<Option<String>>,
+    /// Reactions with this key crash their task.
+    crashing: Mutex<Option<String>>,
 }
 
 impl RecordingChat {
@@ -414,6 +416,8 @@ impl Chat for RecordingChat {
     async fn react(&self, _room: &RoomKey, event: &str, key: &str) -> Option<String> {
         let reaction = Said::Reaction(event.to_owned(), key.to_owned());
         self.log.lock().unwrap().push(reaction);
+        let crashes = self.crashing.lock().unwrap().as_deref() == Some(key);
+        assert!(!crashes, "test fault");
         let mut stuck = self.stuck.subscribe();
         stuck.wait_for(|k| k.as_deref() != Some(key)).await.unwrap();
         if self.refused.lock().unwrap().as_deref() == Some(key) {
@@ -3105,6 +3109,40 @@ async fn refused_reaction_ends_the_reactions_but_not_the_list() {
     assert_eq!(added(&room.chat.edit_of(&list).await).0, "song-5");
     assert_eq!(room.chat.redacted(2).await, reactions(2));
     assert_eq!(room.chat.keys_on(&list), KEYS[..3]);
+}
+
+#[tokio::test]
+async fn crash_of_the_reactions_is_logged_and_the_list_stays_open() {
+    // With a single dispatcher, tracing turns off every log line that another test
+    // reaches first.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::ERROR)
+        .with_ansi(false)
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    *room.chat.crashing.lock().unwrap() = Some(KEYS[1].to_owned());
+    let list = search_play(&room, "e1", &alice, "song").await;
+    let line = room
+        .chat
+        .wait_for(|_| {
+            let text = std::fs::read_to_string(log.path()).unwrap();
+            text.lines()
+                .find(|l| l.contains("the reactions of a list failed"))
+                .map(str::to_owned)
+        })
+        .await;
+    assert!(line.contains("room=!room:example.org"), "{line}");
+    assert!(line.contains("test fault"), "{line}");
+
+    room.send("e2", &alice, digit(5)).await;
+    assert_eq!(added(&room.chat.edit_of(&list).await).0, "song-5");
+    assert_eq!(room.chat.keys_on(&list), KEYS[..2]);
 }
 
 #[tokio::test]
