@@ -87,6 +87,17 @@ async fn send(
     Ok(sent.map_err(sdk_err)?.response.event_id)
 }
 
+/// Puts the reaction `key` on `event_id` and returns the ID of the reaction.
+async fn annotate(
+    room: &Room,
+    event_id: OwnedEventId,
+    key: &str,
+) -> Result<OwnedEventId, MatrixError> {
+    let annotation = Annotation::new(event_id, key.to_owned());
+    let sent = room.send(ReactionEventContent::new(annotation)).await;
+    Ok(sent.map_err(sdk_err)?.response.event_id)
+}
+
 impl Outbox {
     /// Creates an outbox on top of a logged-in client.
     #[must_use]
@@ -122,13 +133,7 @@ impl Outbox {
             None => Ok(None),
         };
         let reaction = match r.reaction {
-            Some(emoji) => {
-                let annotation = Annotation::new(event_id, emoji.to_owned());
-                room.send(ReactionEventContent::new(annotation))
-                    .await
-                    .map(drop)
-                    .map_err(sdk_err)
-            }
+            Some(emoji) => annotate(&room, event_id, emoji).await.map(drop),
             None => Ok(()),
         };
         let id = text?;
@@ -150,6 +155,25 @@ impl Outbox {
             send(&room, r, edit, TransactionId::new()).await?;
         }
         Ok(())
+    }
+
+    /// Puts the reaction `key` on `event_id`. Returns the event ID of the reaction.
+    pub async fn react(
+        &self,
+        room: &RoomKey,
+        event_id: &str,
+        key: &str,
+    ) -> Result<String, MatrixError> {
+        let event_id = EventId::parse(event_id).map_err(sdk_err)?;
+        let id = annotate(&self.room(room)?, event_id, key).await?;
+        Ok(id.to_string())
+    }
+
+    /// Redacts the event `event_id` of the bot.
+    pub async fn redact(&self, room: &RoomKey, event_id: &str) -> Result<(), MatrixError> {
+        let event_id = EventId::parse(event_id).map_err(sdk_err)?;
+        let redacted = self.room(room)?.redact(&event_id, None, None).await;
+        redacted.map(drop).map_err(sdk_err)
     }
 
     /// Whether nobody but the bot and one user can read `room`, now or later.

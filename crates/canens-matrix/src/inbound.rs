@@ -11,6 +11,7 @@ use canens_core::{
 };
 use futures_util::StreamExt;
 use matrix_sdk::event_handler::Ctx;
+use matrix_sdk::ruma::events::reaction::OriginalSyncReactionEvent;
 use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
 use matrix_sdk::ruma::events::room::history_visibility::HistoryVisibility;
 use matrix_sdk::ruma::events::room::join_rules::JoinRule;
@@ -83,10 +84,22 @@ pub fn addressed(
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| localpart(&f.bot))
     });
-    parse(body, prefix, mention).or_else(|| match body.trim().as_bytes() {
-        [digit @ b'1'..=b'9'] => Some(Ok(Command::Pick(usize::from(digit - b'0')))),
+    parse(body, prefix, mention)
+        .or_else(|| digit(body.trim()).map(|number| Ok(Command::Pick { number, list: None })))
+}
+
+/// The number that `text` is, if it is one digit from 1 to 9.
+fn digit(text: &str) -> Option<usize> {
+    match text.as_bytes() {
+        [digit @ b'1'..=b'9'] => Some(usize::from(digit - b'0')),
         _ => None,
-    })
+    }
+}
+
+/// The number of a keycap emoji from 1 to 9, with or without U+FE0F.
+fn keycap(key: &str) -> Option<usize> {
+    let key = key.strip_suffix('\u{20e3}')?;
+    digit(key.strip_suffix('\u{fe0f}').unwrap_or(key))
 }
 
 fn localpart(user: &UserId) -> &str {
@@ -265,8 +278,9 @@ struct HandlerState {
     tx: mpsc::Sender<Incoming>,
 }
 
-/// Registers the message handler. Commands go to `tx`; when the channel is
-/// full the handler waits, and when it is closed messages are dropped.
+/// Registers the handlers of messages and reactions. Commands go to `tx`;
+/// when the channel is full the handlers wait, and when it is closed commands
+/// are dropped.
 ///
 /// Call this once per client: the handler state is stored as event handler
 /// context keyed by its type, so a second call replaces the first one's state.
@@ -286,6 +300,11 @@ pub fn spawn_inbound(
     client.add_event_handler(
         |ev: OriginalSyncRoomMessageEvent, room: Room, state: Ctx<HandlerState>| async move {
             handle(ev, room, &state.0).await;
+        },
+    );
+    client.add_event_handler(
+        |ev: OriginalSyncReactionEvent, room: Room, state: Ctx<HandlerState>| async move {
+            handle_reaction(ev, room, &state.0).await;
         },
     );
     // The SDK's redecryptor only updates the event cache; event handlers
@@ -412,8 +431,42 @@ async fn handle(ev: OriginalSyncRoomMessageEvent, room: Room, st: &HandlerState)
     ) else {
         return;
     };
+    queue(room, key, ev.event_id.to_string(), sender, command, st).await;
+}
 
-    let joined = match ev.sender.as_str().try_into() {
+/// Reads a keycap reaction as a pick from the message that it is on.
+async fn handle_reaction(ev: OriginalSyncReactionEvent, room: Room, st: &HandlerState) {
+    let Ok(sender) = UserId::parse(ev.sender.as_str()) else {
+        return;
+    };
+    let ts_ms: u64 = ev.origin_server_ts.get().into();
+    if sender == st.filter.bot || ts_ms < st.filter.started_at_ms {
+        return;
+    }
+    let annotation = ev.content.relates_to;
+    let Some(number) = keycap(&annotation.key) else {
+        return;
+    };
+    let Ok(key) = RoomKey::parse(room.room_id().as_str()) else {
+        return;
+    };
+    let command = Command::Pick {
+        number,
+        list: Some(annotation.event_id.to_string()),
+    };
+    queue(room, key, ev.event_id.to_string(), sender, Ok(command), st).await;
+}
+
+/// Queues a command for the router if its sender is a joined member.
+async fn queue(
+    room: Room,
+    key: RoomKey,
+    event_id: String,
+    sender: UserId,
+    command: Result<Command, ParseError>,
+    st: &HandlerState,
+) {
+    let joined = match sender.as_str().try_into() {
         Ok(id) => room
             .get_member_no_sync(id)
             .await
@@ -445,14 +498,14 @@ async fn handle(ev: OriginalSyncRoomMessageEvent, room: Room, st: &HandlerState)
         .map(|c| c.to_string());
     // The sync waits for this handler. Any chat message can be a number, and
     // a pick does not depend on who reads the room.
-    let private = !matches!(command, Ok(Command::Pick(_)))
+    let private = !matches!(command, Ok(Command::Pick { .. }))
         && in_time(is_private(&room)).await.unwrap_or_else(|e| {
             tracing::warn!(error = %e, "cannot check who can read a room");
             false
         });
     let incoming = Incoming {
         room: key,
-        event_id: ev.event_id.to_string(),
+        event_id,
         actor: Actor {
             is_bot_admin: st.filter.admins.contains(&sender),
             user: sender,

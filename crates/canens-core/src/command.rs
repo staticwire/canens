@@ -19,9 +19,14 @@ pub enum Command {
     PlayNext(String),
     /// Start a track or playlist right away.
     PlayNow(String),
-    /// Pick a search result by its number (1-based), sent without the prefix.
-    /// [`parse`] never returns it.
-    Pick(usize),
+    /// Pick a search result by a number sent without the prefix or by a
+    /// reaction. [`parse`] never returns it.
+    Pick {
+        /// Position in the list, counted from 1.
+        number: usize,
+        /// The message that the reaction is on; `None` for a number.
+        list: Option<String>,
+    },
     /// Pause playback.
     Pause,
     /// Resume playback.
@@ -574,7 +579,9 @@ pub fn required(cmd: &Command, queue: &Queue, _actor: &UserId) -> Result<Need, Q
             .ok_or(QueueError::Empty)
     };
     Ok(match cmd {
-        Command::Play(_) | Command::Pick(_) | Command::Load(_) => Need::Perm(Permission::QueueAdd),
+        Command::Play(_) | Command::Pick { .. } | Command::Load(_) => {
+            Need::Perm(Permission::QueueAdd)
+        }
         Command::PlayNext(_)
         | Command::PlayNow(_)
         | Command::Shuffle
@@ -1100,7 +1107,13 @@ mod tests {
             perm(&Command::Load("x".into())),
             Need::Perm(Permission::QueueAdd)
         );
-        assert_eq!(perm(&Command::Pick(1)), Need::Perm(Permission::QueueAdd));
+        assert_eq!(
+            perm(&Command::Pick {
+                number: 1,
+                list: None
+            }),
+            Need::Perm(Permission::QueueAdd)
+        );
         assert_eq!(
             perm(&Command::Repeat(Repeat::Off)),
             Need::Perm(Permission::PlaybackControl)

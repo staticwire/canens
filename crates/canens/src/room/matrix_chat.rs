@@ -37,6 +37,22 @@ impl Chat for MatrixChat {
         }
     }
 
+    async fn react(&self, room: &RoomKey, event: &str, key: &str) -> Option<String> {
+        self.0
+            .react(room, event, key)
+            .await
+            .inspect_err(
+                |e| tracing::warn!(room = %room.as_str(), error = %e, "sending a reaction failed"),
+            )
+            .ok()
+    }
+
+    async fn redact(&self, room: &RoomKey, event: &str) {
+        if let Err(e) = self.0.redact(room, event).await {
+            tracing::warn!(room = %room.as_str(), error = %e, "redacting an event failed");
+        }
+    }
+
     async fn is_private(&self, room: &RoomKey) -> bool {
         self.0.is_private(room).await.unwrap_or_else(|e| {
             tracing::warn!(room = %room.as_str(), error = %e, "cannot check who can read a room");
@@ -80,8 +96,8 @@ mod tests {
         MatrixChat(Outbox::new(client))
     }
 
-    /// Chat of a client that is in `!room:example.org`, and the messages that
-    /// its homeserver took.
+    /// Chat of a client that is in `!room:example.org`, and the messages,
+    /// reactions and redactions that its homeserver took.
     async fn joined_chat() -> (MatrixChat, mpsc::UnboundedReceiver<Value>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let app = Router::new().fallback(move |uri: Uri, body: String| {
@@ -94,6 +110,14 @@ mod tests {
             } else if path.contains("/send/m.room.message/") {
                 tx.send(serde_json::from_str(&body).unwrap()).unwrap();
                 (StatusCode::OK, json!({"event_id": "$sent"}))
+            } else if path.contains("/send/m.reaction/") {
+                tx.send(serde_json::from_str(&body).unwrap()).unwrap();
+                (StatusCode::OK, json!({"event_id": "$reaction"}))
+            } else if let Some((_, redaction)) = path.split_once("/redact/") {
+                let id = redaction.split('/').next().unwrap();
+                let id = id.replace("%24", "$");
+                tx.send(json!({"redacts": id})).unwrap();
+                (StatusCode::OK, json!({"event_id": "$redaction"}))
             } else {
                 let error = json!({"errcode": "M_NOT_FOUND", "error": "not found"});
                 (StatusCode::NOT_FOUND, error)
@@ -140,6 +164,12 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_reaction_has_no_id() {
+        let room = RoomKey::parse("!unknown:example.org").unwrap();
+        assert_eq!(chat().await.react(&room, "$list", "1").await, None);
+    }
+
+    #[tokio::test]
     async fn sent_reply_has_the_id_of_the_homeserver() {
         let (chat, mut sent) = joined_chat().await;
         let room = RoomKey::parse("!room:example.org").unwrap();
@@ -169,6 +199,34 @@ mod tests {
         let room = RoomKey::parse("!unknown:example.org").unwrap();
         let reply = Reply::Notice("new".to_owned());
         chat.edit(&room, "$sent", reply).await;
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn sent_reaction_has_the_id_of_the_homeserver() {
+        let (chat, mut sent) = joined_chat().await;
+        let room = RoomKey::parse("!room:example.org").unwrap();
+        let id = chat.react(&room, "$list", "1").await;
+        assert_eq!(id.as_deref(), Some("$reaction"));
+        assert_eq!(
+            sent.try_recv().unwrap()["m.relates_to"],
+            json!({"rel_type": "m.annotation", "event_id": "$list", "key": "1"})
+        );
+    }
+
+    #[tokio::test]
+    async fn redaction_names_the_event() {
+        let (chat, mut sent) = joined_chat().await;
+        let room = RoomKey::parse("!room:example.org").unwrap();
+        chat.redact(&room, "$reaction").await;
+        assert_eq!(sent.try_recv().unwrap(), json!({"redacts": "$reaction"}));
+    }
+
+    #[tokio::test]
+    async fn failed_redaction_is_dropped() {
+        let (chat, mut sent) = joined_chat().await;
+        let room = RoomKey::parse("!unknown:example.org").unwrap();
+        chat.redact(&room, "$reaction").await;
         assert!(sent.try_recv().is_err());
     }
 }

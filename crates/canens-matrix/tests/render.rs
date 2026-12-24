@@ -171,13 +171,13 @@ fn results_are_numbered_with_their_length() {
     assert_eq!(
         r.plain.as_deref(),
         Some(
-            "Send the number of a track within 2 minutes:\n1. <b>x</b> - A & B <https://example.org/a?x=1&y=\"2\"> [3:45]\n2. radio <https://example.org/a?x=1&y=\"2\"> [live]\n3. c [?]"
+            "Pick a track by reaction or number within 2 minutes:\n1. <b>x</b> - A & B <https://example.org/a?x=1&y=\"2\"> [3:45]\n2. radio <https://example.org/a?x=1&y=\"2\"> [live]\n3. c [?]"
         )
     );
     assert_eq!(
         r.html.as_deref(),
         Some(
-            "<b>Send the number of a track within 2 minutes:</b><br>1. <a href=\"https://example.org/a?x=1&amp;y=&quot;2&quot;\">&lt;b&gt;x&lt;/b&gt;</a> - A &amp; B [3:45]<br>2. <a href=\"https://example.org/a?x=1&amp;y=&quot;2&quot;\">radio</a> [live]<br>3. c [?]"
+            "<b>Pick a track by reaction or number within 2 minutes:</b><br>1. <a href=\"https://example.org/a?x=1&amp;y=&quot;2&quot;\">&lt;b&gt;x&lt;/b&gt;</a> - A &amp; B [3:45]<br>2. <a href=\"https://example.org/a?x=1&amp;y=&quot;2&quot;\">radio</a> [live]<br>3. c [?]"
         )
     );
     assert_eq!(r.reaction, None);

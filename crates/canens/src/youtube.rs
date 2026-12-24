@@ -508,6 +508,14 @@ mod tests {
             self.notices.lock().unwrap().push((room.clone(), text));
         }
 
+        async fn react(&self, _room: &RoomKey, event: &str, key: &str) -> Option<String> {
+            panic!("unexpected reaction {key} on {event}");
+        }
+
+        async fn redact(&self, _room: &RoomKey, event: &str) {
+            panic!("unexpected redaction of {event}");
+        }
+
         async fn is_private(&self, _room: &RoomKey) -> bool {
             true
         }

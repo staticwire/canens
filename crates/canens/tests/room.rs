@@ -61,8 +61,8 @@ fn track(name: &str) -> TrackRef {
 /// `/never/<name>` stays unanswered.
 ///
 /// Searches find tracks named `<query>-<number>`, or fail as the query says. A
-/// query that starts with `slow` waits for the gate, and the first five results
-/// of `long` and all of `epic` last an hour.
+/// query that starts with `slow` waits for the gate, `few` has three results,
+/// and the first five results of `long` and all of `epic` last an hour.
 #[derive(Debug)]
 struct TestProvider {
     gate: watch::Receiver<bool>,
@@ -128,6 +128,7 @@ impl Provider for TestProvider {
             let mut gate = self.gate.clone();
             gate.wait_for(|open| *open).await.unwrap();
         }
+        let limit = if query == "few" { 3 } else { limit };
         let found = (1..=limit).map(|n| {
             let track = track(&format!("{query}-{n}"));
             let duration = match query {
@@ -208,6 +209,10 @@ enum Said {
     Edit(String, Reply),
     Notice(Reply),
     Rules(RoomRules),
+    /// Key of a reaction and the message it goes on.
+    Reaction(String, String),
+    /// ID of an event that is taken away.
+    Redaction(String),
 }
 
 /// Records everything the actor says.
@@ -223,6 +228,14 @@ struct RecordingChat {
     hold: AtomicBool,
     /// Whether such a reply has begun.
     held: AtomicBool,
+    /// Number of reactions so far; each one gets the next number as its ID.
+    reactions: AtomicUsize,
+    /// Reactions with this key do not return.
+    stuck: watch::Sender<Option<String>>,
+    /// Reactions with this key are refused.
+    refused: Mutex<Option<String>>,
+    /// Reactions with this key crash their task.
+    crashing: Mutex<Option<String>>,
 }
 
 impl RecordingChat {
@@ -284,6 +297,38 @@ impl RecordingChat {
                 Said::Edit(event, r) if event == id => Some(r.clone()),
                 _ => None,
             })
+        })
+        .await
+    }
+
+    /// Keys of the reactions on the message `id` so far.
+    fn keys_on(&self, id: &str) -> Vec<String> {
+        self.log()
+            .into_iter()
+            .filter_map(|s| match s {
+                Said::Reaction(event, key) if event == id => Some(key),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Waits until the bot has begun to send `n` reactions to the message `id`.
+    async fn reacted(&self, id: &str, n: usize) {
+        self.wait_for(|_| (self.keys_on(id).len() >= n).then_some(()))
+            .await;
+    }
+
+    /// The first `n` events taken away, once there are so many.
+    async fn redacted(&self, n: usize) -> Vec<String> {
+        self.wait_for(|log| {
+            let gone: Vec<String> = log
+                .iter()
+                .filter_map(|s| match s {
+                    Said::Redaction(id) => Some(id.clone()),
+                    _ => None,
+                })
+                .collect();
+            (gone.len() >= n).then_some(gone)
         })
         .await
     }
@@ -366,6 +411,25 @@ impl Chat for RecordingChat {
 
     async fn notice(&self, _room: &RoomKey, reply: Reply) {
         self.log.lock().unwrap().push(Said::Notice(reply));
+    }
+
+    async fn react(&self, _room: &RoomKey, event: &str, key: &str) -> Option<String> {
+        let reaction = Said::Reaction(event.to_owned(), key.to_owned());
+        self.log.lock().unwrap().push(reaction);
+        let crashes = self.crashing.lock().unwrap().as_deref() == Some(key);
+        assert!(!crashes, "test fault");
+        let mut stuck = self.stuck.subscribe();
+        stuck.wait_for(|k| k.as_deref() != Some(key)).await.unwrap();
+        if self.refused.lock().unwrap().as_deref() == Some(key) {
+            return None;
+        }
+        let n = self.reactions.fetch_add(1, Ordering::SeqCst) + 1;
+        Some(format!("$reaction{n}"))
+    }
+
+    async fn redact(&self, _room: &RoomKey, event: &str) {
+        let redaction = Said::Redaction(event.to_owned());
+        self.log.lock().unwrap().push(redaction);
     }
 
     async fn is_private(&self, _room: &RoomKey) -> bool {
@@ -2409,11 +2473,23 @@ async fn search_play(room: &TestRoom, event: &str, actor: &Actor, words: &str) -
         .0
 }
 
-/// Sends a number that must stay without an answer.
-async fn ignored(room: &TestRoom, event: &str, actor: &Actor, rules: RoomRules, number: usize) {
+/// The number of a result, sent as a message.
+fn digit(number: usize) -> Command {
+    Command::Pick { number, list: None }
+}
+
+/// The number of a result as a reaction to the message `list`.
+fn reaction(list: &str, number: usize) -> Command {
+    Command::Pick {
+        number,
+        list: Some(list.to_owned()),
+    }
+}
+
+/// Sends a pick that must stay without an answer.
+async fn ignored(room: &TestRoom, event: &str, actor: &Actor, rules: RoomRules, pick: Command) {
     let edits = room.chat.edits();
-    room.send_with(event, actor, rules, Command::Pick(number))
-        .await;
+    room.send_with(event, actor, rules, pick).await;
     barrier(room, &format!("{event}-done")).await;
     assert!(!room.chat.has_reply(event), "{event} was answered");
     assert_eq!(room.chat.edits(), edits, "after {event}");
@@ -2453,7 +2529,7 @@ async fn picked_result_brings_the_bot_in_and_plays() {
     assert_eq!(titles, shown);
     assert_eq!(joins(&room), 0);
 
-    room.send("e2", &alice, Command::Pick(2)).await;
+    room.send("e2", &alice, digit(2)).await;
     let answer = room.chat.edit_of(&list).await;
     assert_eq!(added(&answer), ("some words-2".to_owned(), None));
     assert_eq!(joins(&room), 1);
@@ -2471,19 +2547,19 @@ async fn picked_result_goes_where_its_command_puts_it() {
     room.play("e2", &moderator, "b").await;
 
     let (list, _) = search(&room, "e3", &moderator, Command::PlayNext("next".into())).await;
-    room.send("e4", &moderator, Command::Pick(1)).await;
+    room.send("e4", &moderator, digit(1)).await;
     let answer = room.chat.edit_of(&list).await;
     assert_eq!(added(&answer), ("next-1".to_owned(), Some(1)));
 
     let (list, _) = search(&room, "e5", &moderator, Command::PlayNow("now".into())).await;
-    room.send("e6", &moderator, Command::Pick(3)).await;
+    room.send("e6", &moderator, digit(3)).await;
     let answer = room.chat.edit_of(&list).await;
     assert_eq!(added(&answer), ("now-3".to_owned(), None));
     assert_eq!(room.current_title("e7").await.as_deref(), Some("now-3"));
 
     let list = search_play(&room, "e8", &moderator, "last").await;
     let waiting = queue_total(&room, "e9").await;
-    room.send("e10", &moderator, Command::Pick(5)).await;
+    room.send("e10", &moderator, digit(5)).await;
     let answer = room.chat.edit_of(&list).await;
     assert_eq!(added(&answer), ("last-5".to_owned(), Some(waiting + 1)));
 }
@@ -2497,20 +2573,20 @@ async fn number_that_names_no_result_of_its_sender_is_ignored() {
         ..member("admin")
     };
     let open = RoomRules::default();
-    ignored(&room, "n1", &alice, open.clone(), 1).await;
+    ignored(&room, "n1", &alice, open.clone(), digit(1)).await;
 
     let list = search_play(&room, "e1", &alice, "song").await;
-    ignored(&room, "n2", &member("bob"), open.clone(), 1).await;
-    ignored(&room, "n3", &member("bob"), denying("queue.add"), 1).await;
-    ignored(&room, "n4", &moderator("mod"), open.clone(), 1).await;
-    ignored(&room, "n5", &admin, open.clone(), 1).await;
-    ignored(&room, "n6", &alice, open.clone(), 6).await;
-    ignored(&room, "n7", &alice, open.clone(), 0).await;
+    ignored(&room, "n2", &member("bob"), open.clone(), digit(1)).await;
+    ignored(&room, "n3", &member("bob"), denying("queue.add"), digit(1)).await;
+    ignored(&room, "n4", &moderator("mod"), open.clone(), digit(1)).await;
+    ignored(&room, "n5", &admin, open.clone(), digit(1)).await;
+    ignored(&room, "n6", &alice, open.clone(), digit(6)).await;
+    ignored(&room, "n7", &alice, open.clone(), digit(0)).await;
     assert_eq!(joins(&room), 0);
 
-    room.send("e2", &alice, Command::Pick(5)).await;
+    room.send("e2", &alice, digit(5)).await;
     assert_eq!(added(&room.chat.edit_of(&list).await).0, "song-5");
-    ignored(&room, "n8", &alice, open, 1).await;
+    ignored(&room, "n8", &alice, open, digit(1)).await;
     assert_eq!(queue_total(&room, "e3").await, 0);
     assert_eq!(room.current_title("e4").await.as_deref(), Some("song-5"));
 }
@@ -2522,8 +2598,8 @@ async fn second_number_is_ignored_while_the_first_is_queued() {
     let list = search_play(&room, "e1", &alice, "song").await;
     room.send("e2", &alice, Command::Play(link("/slow/a")))
         .await;
-    room.send("e3", &alice, Command::Pick(1)).await;
-    ignored(&room, "n1", &alice, RoomRules::default(), 2).await;
+    room.send("e3", &alice, digit(1)).await;
+    ignored(&room, "n1", &alice, RoomRules::default(), digit(2)).await;
     room.gate.send_replace(true);
     let answer = room.chat.edit_of(&list).await;
     assert_eq!(added(&answer), ("song-1".to_owned(), Some(1)));
@@ -2545,7 +2621,7 @@ async fn new_results_close_the_older_list_of_the_same_person() {
     room.gate.send_replace(true);
     let newer = room.chat.id_of("e3").await;
     assert_eq!(room.chat.edit_of(&older).await, expired());
-    room.send("e4", &alice, Command::Pick(1)).await;
+    room.send("e4", &alice, digit(1)).await;
     assert_eq!(added(&room.chat.edit_of(&newer).await).0, "slow words-1");
     assert_eq!(room.chat.edits().len(), 2);
 }
@@ -2570,7 +2646,7 @@ async fn search_without_results_leaves_the_older_list_open() {
         assert_eq!(reply, Reply::Failed(text.to_owned()));
     }
     assert_eq!(room.chat.edits(), []);
-    room.send("e7", &alice, Command::Pick(1)).await;
+    room.send("e7", &alice, digit(1)).await;
     assert_eq!(added(&room.chat.edit_of(&list).await).0, "song-1");
 }
 
@@ -2582,7 +2658,7 @@ async fn list_that_was_not_posted_is_not_open() {
         .ask("lost-1", &alice, Command::Play("song".into()))
         .await;
     assert!(matches!(reply, Reply::Results(_)), "{reply:?}");
-    ignored(&room, "n1", &alice, RoomRules::default(), 1).await;
+    ignored(&room, "n1", &alice, RoomRules::default(), digit(1)).await;
     assert_eq!(joins(&room), 0);
 }
 
@@ -2598,13 +2674,18 @@ async fn list_that_was_not_posted_leaves_the_older_one_open() {
     barrier(&room, "b1").await;
     assert_eq!(room.chat.edits(), []);
 
-    room.send("n1", &alice, Command::Pick(1)).await;
+    room.send("n1", &alice, digit(1)).await;
     assert_eq!(added(&room.chat.edit_of(&older).await).0, "song-1");
 }
 
-/// Searches with `command` and sends the number 1 before the list is posted.
+/// Searches with `command` and sends `pick` before the list is posted.
 /// Returns the ID of the list.
-async fn number_before_the_list(room: &TestRoom, actor: &Actor, command: Command) -> String {
+async fn pick_before_the_list(
+    room: &TestRoom,
+    actor: &Actor,
+    command: Command,
+    pick: Command,
+) -> String {
     room.chat.hold.store(true, Ordering::SeqCst);
     room.send("hold-1", actor, command).await;
     tokio::time::timeout(WAIT, async {
@@ -2614,7 +2695,7 @@ async fn number_before_the_list(room: &TestRoom, actor: &Actor, command: Command
     })
     .await
     .unwrap();
-    room.send("early", actor, Command::Pick(1)).await;
+    room.send("early", actor, pick).await;
     room.chat.hold.store(false, Ordering::SeqCst);
     barrier(room, "early-done").await;
     room.chat.id_of("hold-1").await
@@ -2625,12 +2706,12 @@ async fn number_sent_before_the_list_picks_nothing() {
     let room = TestRoom::hanging().await;
     let alice = moderator("alice");
     let command = Command::PlayNow("song".into());
-    let list = number_before_the_list(&room, &alice, command).await;
+    let list = pick_before_the_list(&room, &alice, command, digit(1)).await;
     assert!(!room.chat.has_reply("early"));
     assert_eq!(room.chat.edits(), []);
     assert_eq!(joins(&room), 0);
 
-    room.send("n1", &alice, Command::Pick(1)).await;
+    room.send("n1", &alice, digit(1)).await;
     assert_eq!(added(&room.chat.edit_of(&list).await).0, "song-1");
 }
 
@@ -2640,11 +2721,11 @@ async fn number_for_the_older_list_does_not_pick_from_the_newer() {
     let alice = member("alice");
     let older = search_play(&room, "e1", &alice, "older").await;
     let command = Command::Play("newer".into());
-    let newer = number_before_the_list(&room, &alice, command).await;
+    let newer = pick_before_the_list(&room, &alice, command, digit(1)).await;
     assert_eq!(room.chat.edits(), [Said::Edit(older, expired())]);
     assert_eq!(joins(&room), 0);
 
-    room.send("n1", &alice, Command::Pick(1)).await;
+    room.send("n1", &alice, digit(1)).await;
     assert_eq!(added(&room.chat.edit_of(&newer).await).0, "newer-1");
 }
 
@@ -2662,7 +2743,7 @@ async fn list_expires_after_two_minutes() {
 
     tokio::time::advance(Duration::from_secs(3)).await;
     assert_eq!(room.chat.edit_of(&first).await, expired());
-    ignored(&room, "n1", &alice, RoomRules::default(), 1).await;
+    ignored(&room, "n1", &alice, RoomRules::default(), digit(1)).await;
     assert_eq!(room.chat.edits().len(), 1);
 
     tokio::time::advance(Duration::from_secs(60)).await;
@@ -2677,7 +2758,7 @@ async fn number_that_waits_beats_the_deadline() {
     let list = search_play(&room, "e1", &alice, "song").await;
     room.chat.hold.store(true, Ordering::SeqCst);
     room.send("hold-1", &alice, Command::NowPlaying).await;
-    room.send("e2", &alice, Command::Pick(1)).await;
+    room.send("e2", &alice, digit(1)).await;
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(180)).await;
     room.chat.hold.store(false, Ordering::SeqCst);
@@ -2753,18 +2834,18 @@ async fn refused_number_leaves_the_list_open() {
     let alice = member("alice");
     let list = search_play(&room, "e1", &alice, "song").await;
     for (event, permission) in [("e2", "queue.add"), ("e3", "session.join")] {
-        room.send_with(event, &alice, denying(permission), Command::Pick(1))
+        room.send_with(event, &alice, denying(permission), digit(1))
             .await;
         let reply = room.chat.reply_to(event).await;
         assert!(failed_with(&reply, permission), "{reply:?}");
     }
     room.voice.inner.fail_next_join(VoiceError::Forbidden);
-    let reply = room.ask("e4", &alice, Command::Pick(1)).await;
+    let reply = room.ask("e4", &alice, digit(1)).await;
     assert!(failed_with(&reply, "power level"), "{reply:?}");
     assert_eq!(room.chat.edits(), []);
 
     assert_eq!(room.ask("e5", &alice, Command::Join).await, Reply::Done);
-    room.send("e6", &alice, Command::Pick(1)).await;
+    room.send("e6", &alice, digit(1)).await;
     assert_eq!(added(&room.chat.edit_of(&list).await).0, "song-1");
 }
 
@@ -2776,7 +2857,7 @@ async fn refused_number_keeps_the_deadline_of_the_list() {
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(100)).await;
     room.voice.inner.fail_next_join(VoiceError::Forbidden);
-    let reply = room.ask("e2", &alice, Command::Pick(1)).await;
+    let reply = room.ask("e2", &alice, digit(1)).await;
     assert!(matches!(reply, Reply::Failed(_)), "{reply:?}");
     tokio::time::advance(Duration::from_secs(21)).await;
     barrier(&room, "b1").await;
@@ -2789,9 +2870,9 @@ async fn number_for_playnow_needs_its_permission_still() {
     let room = TestRoom::hanging().await;
     let command = Command::PlayNow("song".into());
     let (list, _) = search(&room, "e1", &moderator("alice"), command).await;
-    let reply = room.ask("e2", &member("alice"), Command::Pick(1)).await;
+    let reply = room.ask("e2", &member("alice"), digit(1)).await;
     assert!(failed_with(&reply, "queue.manage_all"), "{reply:?}");
-    room.send("e3", &moderator("alice"), Command::Pick(1)).await;
+    room.send("e3", &moderator("alice"), digit(1)).await;
     assert_eq!(added(&room.chat.edit_of(&list).await).0, "song-1");
 }
 
@@ -2804,12 +2885,12 @@ async fn number_is_refused_while_too_many_links_wait() {
         room.send(&format!("s{i}"), &alice, Command::Play(link("/slow/a")))
             .await;
     }
-    let reply = room.ask("e2", &alice, Command::Pick(1)).await;
+    let reply = room.ask("e2", &alice, digit(1)).await;
     assert!(failed_with(&reply, "too many links"), "{reply:?}");
     room.gate.send_replace(true);
     room.chat.reply_to("s0").await;
     room.play("e3", &alice, "b").await;
-    room.send("e4", &alice, Command::Pick(1)).await;
+    room.send("e4", &alice, digit(1)).await;
     assert_eq!(added(&room.chat.edit_of(&list).await).0, "song-1");
 }
 
@@ -2823,7 +2904,7 @@ async fn full_queue_shows_in_the_edited_list() {
     let alice = member("alice");
     room.play("e1", &alice, "a").await;
     let list = search_play(&room, "e2", &alice, "song").await;
-    room.send("e3", &alice, Command::Pick(1)).await;
+    room.send("e3", &alice, digit(1)).await;
     let answer = room.chat.edit_of(&list).await;
     assert!(
         matches!(
@@ -2856,7 +2937,7 @@ async fn stop_and_leave_keep_searches_and_lists() {
     assert!(matches!(reply, Reply::Results(_)), "{reply:?}");
     assert_eq!(room.chat.edits(), []);
 
-    room.send("e6", &bob, Command::Pick(1)).await;
+    room.send("e6", &bob, digit(1)).await;
     assert_eq!(added(&room.chat.edit_of(&open).await).0, "song-1");
 }
 
@@ -2868,7 +2949,7 @@ async fn number_dropped_by_leave_or_stop_expires_its_list() {
         let list = search_play(&room, "e1", &alice, "song").await;
         room.send("e2", &alice, Command::Play(link("/slow/a")))
             .await;
-        room.send("e3", &alice, Command::Pick(1)).await;
+        room.send("e3", &alice, digit(1)).await;
         assert_eq!(
             room.ask("e4", &moderator("mod"), command).await,
             Reply::Done
@@ -2892,20 +2973,314 @@ async fn number_after_leaving_goes_on_with_the_old_track() {
     assert!(paused);
     assert_eq!(joins(&room), 1);
 
-    room.send("e4", &moderator, Command::Pick(1)).await;
+    room.send("e4", &moderator, digit(1)).await;
     let answer = room.chat.edit_of(&list).await;
     assert_eq!(added(&answer), ("song-1".to_owned(), Some(1)));
     room.plays_on("p2", "a-long", at).await;
     assert_eq!(joins(&room), 2);
 }
 
+/// Keys of the reactions that a full list gets.
+const KEYS: [&str; 5] = [
+    "1\u{fe0f}\u{20e3}",
+    "2\u{fe0f}\u{20e3}",
+    "3\u{fe0f}\u{20e3}",
+    "4\u{fe0f}\u{20e3}",
+    "5\u{fe0f}\u{20e3}",
+];
+
+/// IDs of the first `n` reactions of the bot.
+fn reactions(n: usize) -> Vec<String> {
+    (1..=n).map(|i| format!("$reaction{i}")).collect()
+}
+
+/// Waits for the `n`th answer under the message `list` and returns its text.
+async fn note_under(room: &TestRoom, list: &str, n: usize) -> String {
+    let reply = room
+        .chat
+        .wait_for(|log| {
+            log.iter()
+                .filter_map(|s| match s {
+                    Said::Reply(to, r) if to == list => Some(r.clone()),
+                    _ => None,
+                })
+                .nth(n - 1)
+        })
+        .await;
+    match reply {
+        Reply::Notice(text) => text,
+        other => panic!("unexpected reply {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reaction_picks_a_result_and_the_reactions_go_away() {
+    let room = TestRoom::start().await;
+    let alice = member("alice");
+    let list = search_play(&room, "e1", &alice, "few").await;
+    room.chat.reacted(&list, 3).await;
+    assert_eq!(joins(&room), 0);
+
+    room.send("r1", &alice, reaction(&list, 2)).await;
+    let answer = room.chat.edit_of(&list).await;
+    assert_eq!(added(&answer), ("few-2".to_owned(), None));
+    assert_eq!(joins(&room), 1);
+    room.playing("p1", "few-2").await;
+    assert_eq!(room.chat.announced(), [""; 0]);
+    assert!(!room.chat.has_reply("r1"));
+    assert_eq!(room.chat.edits().len(), 1);
+
+    assert_eq!(room.chat.redacted(3).await, reactions(3));
+    assert_eq!(room.chat.keys_on(&list), KEYS[..3]);
+}
+
+#[tokio::test]
+async fn number_takes_the_reactions_away() {
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    let list = search_play(&room, "e1", &alice, "song").await;
+    room.chat.reacted(&list, 5).await;
+    room.send("e2", &alice, digit(1)).await;
+    assert_eq!(added(&room.chat.edit_of(&list).await).0, "song-1");
+    assert_eq!(room.chat.redacted(5).await, reactions(5));
+    assert_eq!(room.chat.keys_on(&list), KEYS);
+}
+
+#[tokio::test]
+async fn expired_list_loses_its_reactions() {
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    let list = search_play(&room, "e1", &alice, "song").await;
+    room.chat.reacted(&list, 5).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(118)).await;
+    barrier(&room, "b1").await;
+    assert_eq!(room.chat.redacted(0).await, reactions(0));
+
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert_eq!(room.chat.edit_of(&list).await, expired());
+    assert_eq!(room.chat.redacted(5).await, reactions(5));
+    let rules = RoomRules::default();
+    ignored(&room, "r1", &alice, rules, reaction(&list, 1)).await;
+}
+
+#[tokio::test]
+async fn reaction_on_the_older_list_does_not_pick_from_the_newer() {
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    let older = search_play(&room, "e1", &alice, "older").await;
+    room.chat.reacted(&older, 5).await;
+    let newer = search_play(&room, "e2", &alice, "newer").await;
+    assert_eq!(room.chat.redacted(5).await, reactions(5));
+    let rules = RoomRules::default();
+    ignored(&room, "r1", &alice, rules, reaction(&older, 1)).await;
+    assert_eq!(joins(&room), 0);
+
+    room.chat.reacted(&newer, 5).await;
+    room.send("r2", &alice, reaction(&newer, 1)).await;
+    assert_eq!(added(&room.chat.edit_of(&newer).await).0, "newer-1");
+}
+
+#[tokio::test]
+async fn list_takes_a_pick_while_a_reaction_is_sent() {
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    room.chat.stuck.send_replace(Some(KEYS[1].to_owned()));
+    let list = search_play(&room, "e1", &alice, "song").await;
+    room.chat.reacted(&list, 2).await;
+    let reply = room.ask("e2", &alice, Command::Volume(None)).await;
+    assert_eq!(reply, Reply::Volume(100));
+
+    room.send("r1", &alice, reaction(&list, 3)).await;
+    assert_eq!(added(&room.chat.edit_of(&list).await).0, "song-3");
+    room.chat.stuck.send_replace(None);
+    assert_eq!(room.chat.redacted(2).await, reactions(2));
+    assert_eq!(room.chat.keys_on(&list), KEYS[..2]);
+}
+
+#[tokio::test]
+async fn refused_reaction_ends_the_reactions_but_not_the_list() {
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    *room.chat.refused.lock().unwrap() = Some(KEYS[2].to_owned());
+    let list = search_play(&room, "e1", &alice, "song").await;
+    room.chat.reacted(&list, 3).await;
+    room.send("e2", &alice, digit(5)).await;
+    assert_eq!(added(&room.chat.edit_of(&list).await).0, "song-5");
+    assert_eq!(room.chat.redacted(2).await, reactions(2));
+    assert_eq!(room.chat.keys_on(&list), KEYS[..3]);
+}
+
+#[tokio::test]
+async fn crash_of_the_reactions_is_logged_and_the_list_stays_open() {
+    // With a single dispatcher, tracing turns off every log line that another test
+    // reaches first.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::ERROR)
+        .with_ansi(false)
+        .with_writer(log.reopen().unwrap())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    *room.chat.crashing.lock().unwrap() = Some(KEYS[1].to_owned());
+    let list = search_play(&room, "e1", &alice, "song").await;
+    let line = room
+        .chat
+        .wait_for(|_| {
+            let text = std::fs::read_to_string(log.path()).unwrap();
+            text.lines()
+                .find(|l| l.contains("the reactions of a list failed"))
+                .map(str::to_owned)
+        })
+        .await;
+    assert!(line.contains("room=!room:example.org"), "{line}");
+    assert!(line.contains("test fault"), "{line}");
+
+    room.send("e2", &alice, digit(5)).await;
+    assert_eq!(added(&room.chat.edit_of(&list).await).0, "song-5");
+    assert_eq!(room.chat.keys_on(&list), KEYS[..2]);
+}
+
+#[tokio::test]
+async fn reactions_stay_when_the_actor_stops() {
+    let room = TestRoom::hanging().await;
+    room.chat.stuck.send_replace(Some(KEYS[1].to_owned()));
+    let list = search_play(&room, "e1", &member("alice"), "song").await;
+    room.chat.reacted(&list, 2).await;
+    room.handle.tx.send(RoomMsg::Shutdown).await.unwrap();
+    // The reaction on its way ends with the actor.
+    tokio::time::timeout(WAIT, room.chat.stuck.closed())
+        .await
+        .unwrap();
+    assert_eq!(room.chat.keys_on(&list), KEYS[..2]);
+    assert_eq!(room.chat.redacted(0).await, reactions(0));
+    assert_eq!(room.chat.edits(), []);
+}
+
+#[tokio::test]
+async fn reaction_that_picks_nothing_is_ignored() {
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    let admin = Actor {
+        is_bot_admin: true,
+        ..member("admin")
+    };
+    let open = RoomRules::default();
+    let list = search_play(&room, "e1", &alice, "few").await;
+    let others = search_play(&room, "e2", &member("bob"), "other").await;
+    for (event, actor, on, number) in [
+        ("r1", &member("carol"), &list, 1),
+        ("r2", &member("bob"), &list, 1),
+        ("r3", &moderator("mod"), &list, 1),
+        ("r4", &admin, &list, 1),
+        ("r5", &alice, &others, 1),
+        ("r6", &alice, &"$other".to_owned(), 1),
+        ("r7", &alice, &list, 4),
+    ] {
+        ignored(&room, event, actor, open.clone(), reaction(on, number)).await;
+        assert!(!room.chat.has_reply(on), "{event} was answered");
+    }
+    let denied = denying("queue.add");
+    ignored(&room, "r8", &member("bob"), denied, reaction(&list, 1)).await;
+    assert!(!room.chat.has_reply(&list));
+    assert_eq!(joins(&room), 0);
+
+    room.send("r9", &alice, reaction(&list, 3)).await;
+    assert_eq!(added(&room.chat.edit_of(&list).await).0, "few-3");
+    ignored(&room, "r10", &alice, open, reaction(&list, 1)).await;
+    assert!(!room.chat.has_reply(&list));
+    assert_eq!(queue_total(&room, "e3").await, 0);
+}
+
+#[tokio::test]
+async fn reaction_sent_before_the_answer_of_the_homeserver_picks() {
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    let command = Command::Play("song".into());
+    let list = pick_before_the_list(&room, &alice, command, reaction("$reply1", 1)).await;
+    assert_eq!(list, "$reply1");
+    assert_eq!(added(&room.chat.edit_of(&list).await).0, "song-1");
+}
+
+#[tokio::test]
+async fn refused_reaction_is_answered_under_the_list() {
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    let list = search_play(&room, "e1", &alice, "song").await;
+    for (n, permission) in [(1, "queue.add"), (2, "session.join")] {
+        let rules = denying(permission);
+        room.send_with("r1", &alice, rules, reaction(&list, 1))
+            .await;
+        let text = note_under(&room, &list, n).await;
+        assert!(text.contains(permission), "{text}");
+    }
+    room.voice.inner.fail_next_join(VoiceError::Forbidden);
+    room.send("r1", &alice, reaction(&list, 1)).await;
+    let text = note_under(&room, &list, 3).await;
+    assert!(text.contains("power level"), "{text}");
+    assert!(!room.chat.has_reply("r1"));
+    assert_eq!(room.chat.edits(), []);
+    assert_eq!(room.chat.redacted(0).await, reactions(0));
+
+    assert_eq!(room.ask("e2", &alice, Command::Join).await, Reply::Done);
+    room.send("r2", &alice, reaction(&list, 1)).await;
+    assert_eq!(added(&room.chat.edit_of(&list).await).0, "song-1");
+}
+
+#[tokio::test]
+async fn reaction_is_refused_while_too_many_links_wait() {
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    let list = search_play(&room, "e1", &alice, "song").await;
+    for i in 0..40 {
+        room.send(&format!("s{i}"), &alice, Command::Play(link("/slow/a")))
+            .await;
+    }
+    room.send("r1", &alice, reaction(&list, 1)).await;
+    let text = note_under(&room, &list, 1).await;
+    assert!(text.contains("too many links"), "{text}");
+    assert!(!room.chat.has_reply("r1"));
+}
+
+#[tokio::test]
+async fn reaction_puts_the_track_where_its_command_says() {
+    let room = TestRoom::hanging().await;
+    let moderator = moderator("mod");
+    room.play("e1", &moderator, "a").await;
+    room.play("e2", &moderator, "b").await;
+
+    let (list, _) = search(&room, "e3", &moderator, Command::PlayNext("next".into())).await;
+    room.send("r1", &moderator, reaction(&list, 1)).await;
+    let answer = room.chat.edit_of(&list).await;
+    assert_eq!(added(&answer), ("next-1".to_owned(), Some(1)));
+
+    let (list, _) = search(&room, "e4", &moderator, Command::PlayNow("now".into())).await;
+    room.send_with(
+        "r2",
+        &member("mod"),
+        RoomRules::default(),
+        reaction(&list, 3),
+    )
+    .await;
+    let text = note_under(&room, &list, 1).await;
+    assert!(text.contains("queue.manage_all"), "{text}");
+    room.send("r3", &moderator, reaction(&list, 3)).await;
+    let answer = room.chat.edit_of(&list).await;
+    assert_eq!(added(&answer), ("now-3".to_owned(), None));
+    assert_eq!(room.current_title("e5").await.as_deref(), Some("now-3"));
+}
+
 #[tokio::test]
 async fn number_starts_no_actor() {
     let rig = Rig::new().await;
     let mut router = rig.router();
-    router
-        .dispatch(Rig::incoming(ROOM_A, "e1", Command::Pick(1)))
-        .await;
+    for pick in [digit(1), reaction("$list", 1)] {
+        router.dispatch(Rig::incoming(ROOM_A, "e1", pick)).await;
+    }
     assert!(format!("{router:?}").contains("rooms: 0"), "{router:?}");
     // Refusals go out in the order of the messages.
     let mut msg = Rig::incoming(ROOM_A, "e2", Command::Pause);
@@ -2913,6 +3288,7 @@ async fn number_starts_no_actor() {
     router.dispatch(msg).await;
     rig.chat.reply_to("e2").await;
     assert!(!rig.chat.has_reply("e1"));
+    assert!(!rig.chat.has_reply("$list"));
     router.shutdown().await;
 }
 
@@ -2927,14 +3303,15 @@ async fn number_for_a_room_that_is_off_is_ignored() {
             .await;
         supervised(&mut router).await;
     }
-    router
-        .dispatch(Rig::incoming(ROOM_A, "e1", Command::Pick(1)))
-        .await;
+    for pick in [digit(1), reaction("$list", 1)] {
+        router.dispatch(Rig::incoming(ROOM_A, "e1", pick)).await;
+    }
     let reply = rig
         .ask(&mut router, ROOM_A, "e2", Command::NowPlaying)
         .await;
     assert!(failed_with(&reply, "is off until"), "{reply:?}");
     assert!(!rig.chat.has_reply("e1"));
+    assert!(!rig.chat.has_reply("$list"));
     router.shutdown().await;
 }
 
@@ -2953,14 +3330,15 @@ async fn number_for_a_busy_room_is_ignored() {
             .dispatch(Rig::incoming(ROOM_A, &event, Command::NowPlaying))
             .await;
     }
-    router
-        .dispatch(Rig::incoming(ROOM_A, "e1", Command::Pick(1)))
-        .await;
+    for pick in [digit(1), reaction("$list", 1)] {
+        router.dispatch(Rig::incoming(ROOM_A, "e1", pick)).await;
+    }
     let reply = rig
         .ask(&mut router, ROOM_A, "e2", Command::NowPlaying)
         .await;
     assert!(failed_with(&reply, "this room is busy"), "{reply:?}");
     assert!(!rig.chat.has_reply("e1"));
+    assert!(!rig.chat.has_reply("$list"));
     rig.chat.hold.store(false, Ordering::SeqCst);
     router.shutdown().await;
 }
