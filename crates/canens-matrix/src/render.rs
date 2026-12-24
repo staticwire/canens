@@ -382,8 +382,8 @@ fn render_history(tracks: &[TrackView]) -> Rendered {
 fn render_results(tracks: &[TrackView]) -> Rendered {
     let mut d = Doc::default();
     d.line(
-        "Send the number of a track within 2 minutes:".into(),
-        "<b>Send the number of a track within 2 minutes:</b>".into(),
+        "Pick a track by reaction or number within 2 minutes:".into(),
+        "<b>Pick a track by reaction or number within 2 minutes:</b>".into(),
     );
     for (i, t) in tracks.iter().enumerate() {
         d.line(

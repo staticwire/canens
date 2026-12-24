@@ -35,6 +35,11 @@ pub trait Chat: Send + Sync {
     async fn edit(&self, room: &RoomKey, event: &str, reply: Reply);
     /// Posts a message that answers no command.
     async fn notice(&self, room: &RoomKey, reply: Reply);
+    /// Puts the reaction `key` on the message `event`. Returns the ID of the
+    /// reaction, `None` when sending failed.
+    async fn react(&self, room: &RoomKey, event: &str, key: &str) -> Option<String>;
+    /// Redacts the earlier event `event` of the bot.
+    async fn redact(&self, room: &RoomKey, event: &str);
     /// Whether nobody but the bot and one user can read the room, now or later.
     async fn is_private(&self, room: &RoomKey) -> bool;
     /// Writes the room's permission rules.

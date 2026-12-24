@@ -21,6 +21,7 @@ use matrix_sdk::ruma::events::StateEventType;
 use matrix_sdk::sliding_sync::Version;
 use matrix_sdk::{EncryptionState, SessionMeta, SessionTokens, SlidingSyncList};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
 struct Homeserver {
     /// Number of rooms created so far; each new room gets the next number.
@@ -57,6 +58,10 @@ struct Homeserver {
     messages: Mutex<Vec<Value>>,
     /// Number of encrypted messages; `transactions` holds only the plain ones.
     encrypted: AtomicUsize,
+    /// Contents of the reactions.
+    reactions: Mutex<Vec<Value>>,
+    /// IDs of the redacted events.
+    redacted: Mutex<Vec<String>>,
 }
 
 impl Homeserver {
@@ -79,6 +84,8 @@ impl Homeserver {
             transactions: Mutex::default(),
             messages: Mutex::default(),
             encrypted: AtomicUsize::new(0),
+            reactions: Mutex::default(),
+            redacted: Mutex::default(),
         }
     }
 
@@ -152,6 +159,15 @@ impl Homeserver {
             messages.push(serde_json::from_slice(body).unwrap());
             let id = format!("$message{}", messages.len());
             ("200 OK", json!({"event_id": id}))
+        } else if request.contains("/send/m.reaction/") {
+            let content = serde_json::from_slice(body).unwrap();
+            self.reactions.lock().unwrap().push(content);
+            ("200 OK", json!({"event_id": "$reaction"}))
+        } else if let Some((_, redaction)) = request.split_once("/redact/") {
+            let id = redaction.split('/').next().unwrap();
+            let id = id.replace("%24", "$");
+            self.redacted.lock().unwrap().push(id);
+            ("200 OK", json!({"event_id": "$redaction"}))
         } else if request.contains("/send/m.room.encrypted/") {
             self.encrypted.fetch_add(1, Ordering::SeqCst);
             ("200 OK", json!({"event_id": "$encrypted"}))
@@ -324,35 +340,41 @@ async fn command_is_private(server: Homeserver) -> bool {
 }
 
 /// What arrives when Alice sends `body` in `!old:example.org`.
-async fn received(mut server: Homeserver, body: &str) -> Incoming {
+async fn received(server: Homeserver, body: &str) -> Incoming {
+    let message = json!({
+        "type": "m.room.message",
+        "event_id": "$login",
+        "sender": "@alice:example.org",
+        "origin_server_ts": 4,
+        "content": {"msgtype": "m.text", "body": body},
+    });
+    synced(server, &[message]).await.recv().await.unwrap()
+}
+
+/// What arrives from a sync with `events` in `!old:example.org` after Alice joined
+/// it. The bot started at the time 2.
+async fn synced(mut server: Homeserver, events: &[Value]) -> mpsc::Receiver<Incoming> {
+    let mut timeline = vec![json!({
+        "type": "m.room.member",
+        "event_id": "$alice",
+        "sender": "@alice:example.org",
+        "state_key": "@alice:example.org",
+        "origin_server_ts": 3,
+        "content": {"membership": "join"},
+    })];
+    timeline.extend_from_slice(events);
     let sync = server.sync.get_mut().unwrap();
-    sync["rooms"]["join"]["!old:example.org"]["timeline"]["events"] = json!([
-        {
-            "type": "m.room.member",
-            "event_id": "$alice",
-            "sender": "@alice:example.org",
-            "state_key": "@alice:example.org",
-            "origin_server_ts": 3,
-            "content": {"membership": "join"},
-        },
-        {
-            "type": "m.room.message",
-            "event_id": "$login",
-            "sender": "@alice:example.org",
-            "origin_server_ts": 4,
-            "content": {"msgtype": "m.text", "body": body},
-        },
-    ]);
+    sync["rooms"]["join"]["!old:example.org"]["timeline"]["events"] = json!(timeline);
     let (client, _) = log_in(server).await;
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let (tx, rx) = mpsc::channel(events.len());
     let filter = InboundFilter {
         bot: UserId::parse("@canens:example.org").unwrap(),
-        started_at_ms: 0,
+        started_at_ms: 2,
         admins: vec![alice()],
     };
     canens_matrix::spawn_inbound(&client, filter, Arc::new(|_| "!".to_owned()), tx);
     client.sync_once(SyncSettings::new()).await.unwrap();
-    rx.recv().await.unwrap()
+    rx
 }
 
 #[tokio::test]
@@ -1165,8 +1187,125 @@ async fn number_is_not_checked_for_a_private_chat() {
     let chat = || Homeserver::new("join", direct_chat("join", "!old:example.org", true));
     assert!(command_is_private(chat()).await);
     let number = received(chat(), "2").await;
-    assert_eq!(number.command, Ok(Command::Pick(2)));
+    assert_eq!(
+        number.command,
+        Ok(Command::Pick {
+            number: 2,
+            list: None
+        })
+    );
     assert!(!number.private);
+}
+
+/// Reaction with `key` to the message `$list`.
+fn reaction(sender: &str, sent_at: u64, key: &str) -> Value {
+    json!({
+        "type": "m.reaction",
+        "event_id": format!("$reaction{sent_at}"),
+        "sender": sender,
+        "origin_server_ts": sent_at,
+        "content": {"m.relates_to": {
+            "rel_type": "m.annotation",
+            "event_id": "$list",
+            "key": key,
+        }},
+    })
+}
+
+#[tokio::test]
+async fn keycap_reaction_picks_from_the_message_it_is_on() {
+    for (key, number) in [
+        ("2\u{fe0f}\u{20e3}", 2),
+        ("2\u{20e3}", 2),
+        ("9\u{fe0f}\u{20e3}", 9),
+    ] {
+        // The members are not asked for: a pick needs no private room.
+        let server = Homeserver {
+            silent: Some("/members"),
+            ..Homeserver::new("join", direct_chat("join", "!old:example.org", true))
+        };
+        let events = [reaction("@alice:example.org", 4, key)];
+        let mut arrived = synced(server, &events).await;
+        let pick = arrived.try_recv().unwrap();
+        let command = Command::Pick {
+            number,
+            list: Some("$list".to_owned()),
+        };
+        assert_eq!(pick.command, Ok(command), "{key:?}");
+        assert_eq!(pick.event_id, "$reaction4");
+        assert_eq!(pick.room.as_str(), "!old:example.org");
+        assert_eq!(pick.actor.user, alice());
+        assert!(pick.actor.is_bot_admin);
+        assert!(!pick.private);
+    }
+}
+
+#[tokio::test]
+async fn reaction_that_is_no_pick_does_not_arrive() {
+    let alice = "@alice:example.org";
+    let one = "1\u{fe0f}\u{20e3}";
+    let bot = "@canens:example.org";
+    let events = [
+        json!({
+            "type": "m.room.member",
+            "event_id": "$canens",
+            "sender": bot,
+            "state_key": bot,
+            "origin_server_ts": 3,
+            "content": {"membership": "join"},
+        }),
+        reaction(bot, 4, one),
+        reaction(alice, 1, one),
+        reaction("@mallory:example.net", 5, one),
+        reaction(alice, 6, "\u{1f44d}"),
+        reaction(alice, 7, "0\u{fe0f}\u{20e3}"),
+        reaction(alice, 8, "#\u{fe0f}\u{20e3}"),
+        reaction(alice, 9, "10\u{fe0f}\u{20e3}"),
+        reaction(alice, 10, "1"),
+        reaction(alice, 11, "1\u{fe0f}"),
+        reaction(alice, 12, "1\u{20e3}\u{fe0f}"),
+        reaction(alice, 13, ""),
+        reaction(alice, 14, one),
+    ];
+    let server = Homeserver::new("join", direct_chat("join", "!old:example.org", false));
+    let mut arrived = synced(server, &events).await;
+    assert_eq!(arrived.try_recv().unwrap().event_id, "$reaction14");
+    assert!(arrived.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn reaction_goes_out_with_its_key_and_is_redacted_by_its_id() {
+    let (outbox, room, server) = synced_chat(true).await;
+    let key = "1\u{fe0f}\u{20e3}";
+    let id = outbox.react(&room, "$list", key).await.unwrap();
+    assert_eq!(id, "$reaction");
+    let content = json!({"m.relates_to": {
+        "rel_type": "m.annotation",
+        "event_id": "$list",
+        "key": key,
+    }});
+    assert_eq!(*server.reactions.lock().unwrap(), [content]);
+
+    outbox.redact(&room, &id).await.unwrap();
+    assert_eq!(*server.redacted.lock().unwrap(), ["$reaction"]);
+}
+
+#[tokio::test]
+async fn refused_reaction_and_redaction_are_errors() {
+    for endpoint in ["/send/m.reaction/", "/redact/"] {
+        let (client, _server) = log_in(Homeserver {
+            forbidden: Some(endpoint),
+            ..Homeserver::new("join", direct_chat("join", "!old:example.org", false))
+        })
+        .await;
+        client.sync_once(SyncSettings::new()).await.unwrap();
+        let outbox = Outbox::new(client);
+        let room = RoomKey::parse("!old:example.org").unwrap();
+        let sent = outbox.react(&room, "$list", "1").await;
+        assert_eq!(sent.is_err(), endpoint.contains("reaction"));
+        let redacted = outbox.redact(&room, "$reaction").await;
+        assert_eq!(redacted.is_err(), endpoint.contains("redact"));
+    }
 }
 
 #[tokio::test]

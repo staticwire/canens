@@ -198,7 +198,7 @@ impl Router {
 
     /// Hands a command to its room, starting the room's actor from the
     /// saved state on first use. A command that did not parse is answered
-    /// right away, without starting an actor. The number of a search result
+    /// right away, without starting an actor. The pick of a search result
     /// starts no actor either, and gets no answer when its room cannot take it.
     pub async fn dispatch(&mut self, msg: Incoming) {
         let received = Instant::now();
@@ -219,9 +219,9 @@ impl Router {
                 return;
             }
         };
-        let pick = matches!(command, Command::Pick(_));
+        let pick = matches!(command, Command::Pick { .. });
         if pick && !self.slots.contains_key(&room) {
-            tracing::debug!(room = %room.as_str(), "dropped a number for a room without an actor");
+            tracing::debug!(room = %room.as_str(), "dropped a pick for a room without an actor");
             return;
         }
         if self.off.contains(&room) {
@@ -251,7 +251,7 @@ impl Router {
             Err(TrySendError::Closed(_)) => JUST_STOPPED,
         };
         if pick {
-            tracing::debug!(room = %room.as_str(), "dropped a number: {refusal}");
+            tracing::debug!(room = %room.as_str(), "dropped a pick: {refusal}");
         } else {
             self.say_failed(&room, &event_id, refusal);
         }

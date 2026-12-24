@@ -214,7 +214,11 @@ fn number_alone_picks_a_search_result() {
         )
     };
     for (body, number) in [("1", 1), ("9", 9), (" 2\n", 2)] {
-        assert_eq!(read(body, "!"), Some(Ok(Command::Pick(number))), "{body:?}");
+        assert_eq!(
+            read(body, "!"),
+            Some(Ok(Command::Pick { number, list: None })),
+            "{body:?}"
+        );
     }
     for body in [
         "0", "10", "12", "1 2", "2.", "-1", "2 please", "\u{662}", "",

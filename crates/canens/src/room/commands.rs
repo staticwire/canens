@@ -81,30 +81,43 @@ impl RoomActor {
         private: bool,
         received: Instant,
     ) {
-        if let Command::Pick(number) = command
-            && !self.offers(&actor.user, number, received)
-        {
-            tracing::debug!(room = %self.room.as_str(), "ignored a number that picks nothing");
-            return;
+        let mut reacted_to = None;
+        if let Command::Pick { number, list } = &command {
+            if !self.offers(&actor.user, *number, list.as_deref(), received) {
+                tracing::debug!(room = %self.room.as_str(), "ignored a pick of nothing");
+                return;
+            }
+            reacted_to.clone_from(list);
         }
         let need = match required(&command, &self.queue, &actor.user) {
             Ok(need) => need,
             Err(e) => {
-                self.reply(event_id, Reply::Failed(e.to_string())).await;
+                self.answer(event_id, reacted_to, Reply::Failed(e.to_string()))
+                    .await;
                 return;
             }
         };
         if let Err(denied) = check(actor, &need, rules) {
             // Whoever may not sign the bot in gets no answer, so the command stays unseen.
             if !matches!(command, Command::Login(_)) {
-                self.reply(event_id, Reply::Failed(denied.to_string()))
+                self.answer(event_id, reacted_to, Reply::Failed(denied.to_string()))
                     .await;
             }
             return;
         }
         if let Some(reply) = self.execute(event_id, actor, rules, command, private).await {
-            self.reply(event_id, reply).await;
+            self.answer(event_id, reacted_to, reply).await;
         }
+    }
+
+    /// Answers a command. Clients cannot show a reply to a reaction, so the
+    /// answer goes under the message `reacted_to`, which must get no cross.
+    async fn answer(&self, event_id: &str, reacted_to: Option<String>, reply: Reply) {
+        match (reacted_to, reply) {
+            (Some(list), Reply::Failed(text)) => self.reply(&list, Reply::Notice(text)).await,
+            (Some(list), reply) => self.reply(&list, reply).await,
+            (None, reply) => self.reply(event_id, reply).await,
+        };
     }
 
     /// Carries out a permitted command. `None` means the answer comes later.
@@ -132,7 +145,9 @@ impl RoomActor {
                     .play(event_id, actor, rules, Placement::Now, input)
                     .await;
             }
-            Command::Pick(number) => return self.pick(event_id, actor, rules, number).await,
+            Command::Pick { number, .. } => {
+                return self.pick(event_id, actor, rules, number).await;
+            }
             Command::Load(name) => {
                 let request = Request::Playlist {
                     owner: actor.user.clone(),

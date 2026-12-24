@@ -14,6 +14,7 @@ use canens_core::{
 use canens_store::RoomState;
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, watch};
+use tokio::task::{JoinError, JoinSet};
 
 use super::persist::paused_player;
 use super::ports::{GaugeShare, RoomDeps};
@@ -35,6 +36,7 @@ enum Step {
     Timer(Timer),
     Resolved(Option<Done>),
     ListsOver,
+    Reacted(Result<(), JoinError>),
     Save,
 }
 
@@ -59,6 +61,8 @@ pub(super) struct RoomActor {
     pub(super) resolver: Resolver,
     /// The search results that each user can pick from.
     pub(super) lists: HashMap<UserId, OpenList>,
+    /// Tasks that put reactions on the lists and take them away.
+    pub(super) reactions: JoinSet<()>,
     /// Bumped by `stop` and `leave`; tracks of an older generation are
     /// dropped. Automatic exits keep the queue, so they keep results too.
     pub(super) generation: u64,
@@ -111,6 +115,7 @@ impl RoomActor {
             call: None,
             resolver,
             lists: HashMap::new(),
+            reactions: JoinSet::new(),
             generation: 0,
             saved,
             resume,
@@ -141,6 +146,7 @@ impl RoomActor {
                 done = self.resolver.done.recv() => Step::Resolved(done),
                 timer = call_timer(deadlines) => Step::Timer(timer),
                 () = until(lists_over) => Step::ListsOver,
+                Some(ended) = self.reactions.join_next() => Step::Reacted(ended),
                 _ = save_tick.tick() => Step::Save,
             };
             match step {
@@ -170,6 +176,11 @@ impl RoomActor {
                 }
                 Step::Resolved(Some(done)) => self.resolved(done).await,
                 Step::ListsOver => self.expire_lists().await,
+                Step::Reacted(ended) => {
+                    if let Err(e) = ended {
+                        tracing::error!(room = %self.room.as_str(), error = %e, "the reactions of a list failed");
+                    }
+                }
                 Step::Save => self.persist_position().await,
             }
             self.refresh_idle();
