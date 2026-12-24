@@ -178,6 +178,7 @@ impl RoomActor {
         let Some(call) = self.call.take() else {
             return;
         };
+        self.told = None;
         let Call {
             session,
             driver,

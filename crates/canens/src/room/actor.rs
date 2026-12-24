@@ -45,6 +45,8 @@ pub(super) struct RoomActor {
     pub(super) settings_tx: watch::Sender<RoomSettings>,
     /// The latest ICY title and the entry it belongs to.
     pub(super) icy: Option<(EntryId, String)>,
+    /// The entry whose pending start the reply to its command has told already.
+    pub(super) told: Option<EntryId>,
     pub(super) call: Option<Call>,
     pub(super) resolver: Resolver,
     /// Bumped by `stop` and `leave`; resolve results of an older generation
@@ -93,6 +95,7 @@ impl RoomActor {
             settings,
             settings_tx,
             icy: None,
+            told: None,
             call: None,
             resolver,
             generation: 0,
@@ -175,6 +178,12 @@ impl RoomActor {
         let (notices, effects): (Vec<_>, Vec<_>) = effects
             .into_iter()
             .partition(|e| matches!(e, PlayerEffect::Notice(_)));
+        if effects
+            .iter()
+            .any(|e| matches!(e, PlayerEffect::Start { .. }))
+        {
+            self.told = None;
+        }
         if let Some(call) = &self.call {
             call.driver.apply(effects);
         }
@@ -188,15 +197,13 @@ impl RoomActor {
     async fn announce(&mut self, notice: PlayerNotice) {
         let reply = match notice {
             PlayerNotice::NowPlaying(id) => {
+                if self.told.take() == Some(id) {
+                    return;
+                }
                 let Some(entry) = self.queue.current().filter(|e| e.id == id) else {
                     return;
                 };
-                Reply::NowPlaying {
-                    track: TrackView::from_entry(entry),
-                    at: Duration::ZERO,
-                    paused: false,
-                    icy: None,
-                }
+                Reply::Started(TrackView::from_entry(entry))
             }
             PlayerNotice::TrackFailed { entry, reason } => {
                 let title = self
@@ -300,6 +307,11 @@ impl RoomActor {
                 .position(|e| e.id == id)
                 .map(|i| i + 1)
         });
+        // Without a playlist name the reply names the first track, and in a
+        // call a track with no position has just been started.
+        if batch.playlist.is_none() && self.in_call() && first_id.is_some() && position.is_none() {
+            self.told = first_id;
+        }
         let reply = Reply::Added {
             playlist: batch.playlist,
             first,
