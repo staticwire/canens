@@ -47,6 +47,11 @@ pub(super) struct RoomActor {
     pub(super) icy: Option<(EntryId, String)>,
     /// The entry whose pending start the reply to its command has told already.
     pub(super) told: Option<EntryId>,
+    /// The command that made the bot join, until something plays. Its result
+    /// continues the queue.
+    pub(super) joined_by: Option<String>,
+    /// An entry that loaded while `joined_by` was set, announced once it plays.
+    held: Option<EntryId>,
     pub(super) call: Option<Call>,
     pub(super) resolver: Resolver,
     /// Bumped by `stop` and `leave`; resolve results of an older generation
@@ -96,6 +101,8 @@ impl RoomActor {
             settings_tx,
             icy: None,
             told: None,
+            joined_by: None,
+            held: None,
             call: None,
             resolver,
             generation: 0,
@@ -169,7 +176,19 @@ impl RoomActor {
     /// Feeds one input to the player and carries out the effects.
     pub(super) async fn feed(&mut self, input: PlayerInput) -> Result<(), PlayerError> {
         let effects = self.player.handle(&mut self.queue, input)?;
+        if !self.in_call() {
+            // No driver takes the effects, so the next join has to start the track.
+            self.rest();
+        }
+        if self.busy() {
+            self.joined_by = None;
+        }
         self.carry_out(effects).await;
+        if self.busy()
+            && let Some(id) = self.held.take()
+        {
+            self.announce(PlayerNotice::NowPlaying(id)).await;
+        }
         Ok(())
     }
 
@@ -183,6 +202,13 @@ impl RoomActor {
             .any(|e| matches!(e, PlayerEffect::Start { .. }))
         {
             self.told = None;
+            self.held = None;
+        }
+        if effects
+            .iter()
+            .any(|e| matches!(e, PlayerEffect::Restart { .. }))
+        {
+            self.drop_held();
         }
         if let Some(call) = &self.call {
             call.driver.apply(effects);
@@ -194,9 +220,21 @@ impl RoomActor {
         }
     }
 
+    /// Drops the held announcement along with the audio that was loaded for it.
+    /// The track is announced when its new audio starts.
+    pub(super) fn drop_held(&mut self) {
+        if self.held.take().is_some() {
+            self.player.announce_again();
+        }
+    }
+
     async fn announce(&mut self, notice: PlayerNotice) {
         let reply = match notice {
             PlayerNotice::NowPlaying(id) => {
+                if self.joined_by.is_some() {
+                    self.held = Some(id);
+                    return;
+                }
                 if self.told.take() == Some(id) {
                     return;
                 }
@@ -264,6 +302,24 @@ impl RoomActor {
         matches!(self.player.state(), PlayerState::Paused { .. })
     }
 
+    /// Whether the player plays or is about to.
+    pub(super) fn busy(&self) -> bool {
+        matches!(
+            self.player.state(),
+            PlayerState::Loading { .. } | PlayerState::Playing { .. }
+        )
+    }
+
+    /// Continues the queue if the command `event_id` made the bot join and
+    /// nothing has played since.
+    pub(super) async fn go_on_after(&mut self, event_id: &str) {
+        if self.joined_by.as_deref() == Some(event_id) {
+            self.joined_by = None;
+            // Play never fails.
+            let _ = self.feed(PlayerInput::Play).await;
+        }
+    }
+
     /// Queues resolved tracks and answers the command that asked for them.
     async fn resolved(&mut self, done: Done) {
         if done.generation != self.generation {
@@ -273,6 +329,7 @@ impl RoomActor {
         let batch = match done.result {
             Ok(batch) => batch,
             Err(reason) => {
+                self.go_on_after(&done.event_id).await;
                 self.reply(&done.event_id, Reply::Failed(reason)).await;
                 return;
             }
@@ -284,7 +341,7 @@ impl RoomActor {
             Placement::Next => self.queue.push_next(batch.tracks, &done.user, now, &limits),
             Placement::Now => self.queue.play_now(batch.tracks, &done.user, now, &limits),
         };
-        if !outcome.added.is_empty() && self.in_call() {
+        if !outcome.added.is_empty() && (self.in_call() || self.paused()) {
             let input = match self.player.state() {
                 PlayerState::Idle | PlayerState::Halted => PlayerInput::Play,
                 _ => PlayerInput::QueueChanged,
@@ -292,6 +349,7 @@ impl RoomActor {
             // Neither input is refused.
             let _ = self.feed(input).await;
         }
+        self.go_on_after(&done.event_id).await;
         let first_id = outcome.added.first().copied();
         let first = first_id.and_then(|id| {
             self.queue

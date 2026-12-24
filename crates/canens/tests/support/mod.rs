@@ -103,8 +103,17 @@ impl TestServer {
 /// Four 0.5 s chunks go out 250 ms apart: ffmpeg probes a piped WAV for
 /// a little more than 1 s of audio before it writes anything.
 async fn endless() -> Response {
-    let pcm = sine_pcm(2.0);
-    let mut chunks: Vec<Vec<u8>> = pcm.chunks(pcm.len() / 4).map(<[u8]>::to_vec).collect();
+    held_open(&sine_pcm(2.0), 4)
+}
+
+/// The same with audio for 30 s, sent at four times the speed of playback.
+async fn long() -> Response {
+    held_open(&sine_pcm(30.0), 30)
+}
+
+/// Sends `pcm` as a WAV in `parts` chunks 250 ms apart and then nothing.
+fn held_open(pcm: &[u8], parts: usize) -> Response {
+    let mut chunks: Vec<Vec<u8>> = pcm.chunks(pcm.len() / parts).map(<[u8]>::to_vec).collect();
     chunks[0].splice(0..0, wav_header(u32::MAX - 64));
     let paced = stream::iter(chunks.into_iter().enumerate()).then(|(i, chunk)| async move {
         if i > 0 {
@@ -129,11 +138,12 @@ async fn tone() -> Response {
 
 /// Starts the server on an ephemeral loopback port.
 ///
-/// Routes: `/endless` (audio for 1 s, then an open connection without data)
-/// and `/tone.wav` (the sine for 30 s, then the end of the file).
+/// Routes: `/endless` and `/long` (audio for 1 s and for 7.5 s, then an open
+/// connection without data) and `/tone.wav` (the sine for 30 s, then the end of the file).
 pub async fn serve() -> TestServer {
     let app = Router::new()
         .route("/endless", get(endless))
+        .route("/long", get(long))
         .route("/tone.wav", get(tone));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
