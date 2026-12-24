@@ -213,6 +213,11 @@ impl Player {
         self.volume
     }
 
+    /// Makes the next `Started` of the current entry announce it again.
+    pub fn announce_again(&mut self) {
+        self.announced = false;
+    }
+
     /// Applies one input and returns the effects to carry out.
     pub fn handle(
         &mut self,

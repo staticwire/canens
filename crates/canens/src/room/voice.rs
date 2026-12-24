@@ -180,6 +180,7 @@ impl RoomActor {
         };
         self.told = None;
         self.joined_by = None;
+        self.drop_held();
         let Call {
             session,
             driver,

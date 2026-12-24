@@ -204,6 +204,12 @@ impl RoomActor {
             self.told = None;
             self.held = None;
         }
+        if effects
+            .iter()
+            .any(|e| matches!(e, PlayerEffect::Restart { .. }))
+        {
+            self.drop_held();
+        }
         if let Some(call) = &self.call {
             call.driver.apply(effects);
         }
@@ -211,6 +217,14 @@ impl RoomActor {
             if let PlayerEffect::Notice(notice) = notice {
                 self.announce(notice).await;
             }
+        }
+    }
+
+    /// Drops the held announcement along with the audio that was loaded for it.
+    /// The track is announced when its new audio starts.
+    pub(super) fn drop_held(&mut self) {
+        if self.held.take().is_some() {
+            self.player.announce_again();
         }
     }
 

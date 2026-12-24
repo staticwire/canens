@@ -122,16 +122,21 @@ impl Provider for TestProvider {
 
 /// Plays every track from the local server's endless stream, a track named
 /// `...short` from the one that ends and `...long` from the one with more audio.
-/// A track named `late...` loads once the gate opens.
+/// A track named `late...` loads once the gate opens. No track opens while
+/// `broken` is set.
 #[derive(Debug)]
 struct TestSource {
     server: support::TestServer,
     gate: watch::Receiver<bool>,
+    broken: Arc<AtomicBool>,
 }
 
 #[async_trait]
 impl StreamSource for TestSource {
     async fn stream(&self, track: &TrackRef) -> Result<StreamSpec, String> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err("test fault".to_owned());
+        }
         if track.locator.starts_with("late") {
             let mut gate = self.gate.clone();
             gate.wait_for(|open| *open).await.unwrap();
@@ -243,6 +248,17 @@ impl RecordingChat {
         .await;
     }
 
+    /// Waits until the bot says that the queue is finished.
+    async fn finished(&self) {
+        self.wait_for(|log| {
+            log.iter().find_map(|s| match s {
+                Said::Notice(Reply::Notice(text)) if text == "The queue is finished." => Some(()),
+                _ => None,
+            })
+        })
+        .await;
+    }
+
     fn last_rules(&self) -> RoomRules {
         self.log()
             .iter()
@@ -343,6 +359,7 @@ struct TestRoom {
     store: Store,
     handle: RoomHandle,
     gate: watch::Sender<bool>,
+    broken: Arc<AtomicBool>,
 }
 
 fn user(name: &str) -> UserId {
@@ -463,6 +480,7 @@ impl TestRoom {
     ) -> Self {
         let server = support::serve().await;
         let (gate, gate_rx) = watch::channel(false);
+        let broken = Arc::new(AtomicBool::new(false));
         let chat = Arc::new(RecordingChat::default());
         let store = Store::open_in_memory().await.unwrap();
         let deps = RoomDeps {
@@ -477,6 +495,7 @@ impl TestRoom {
                 Arc::new(TestSource {
                     server,
                     gate: gate_rx,
+                    broken: Arc::clone(&broken),
                 })
             },
             store: store.clone(),
@@ -506,6 +525,7 @@ impl TestRoom {
             store,
             handle,
             gate,
+            broken,
         }
     }
 
@@ -1529,6 +1549,42 @@ async fn silent_track_is_announced_when_the_next_join_plays_it() {
         );
     }
     room.playing("p2", "b-short").await;
+    assert_eq!(room.chat.announced(), ["b-short"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_track_that_cannot_open_again_is_not_announced() {
+    let room = TestRoom::start().await;
+    come_back_with(&room, Command::PlayNow(link("/slow/c"))).await;
+    room.broken.store(true, Ordering::SeqCst);
+    for (event, command) in [("e6", Command::Leave), ("e7", Command::Join)] {
+        assert_eq!(
+            room.ask(event, &moderator("mod"), command).await,
+            Reply::Done
+        );
+    }
+    room.chat.finished().await;
+    assert_eq!(room.chat.announced(), [""; 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_track_is_not_announced_after_a_seek_past_its_audio() {
+    let room = TestRoom::start().await;
+    come_back_with(&room, Command::PlayNow(link("/slow/c"))).await;
+    let to = Command::Seek(SeekTo::Absolute(Duration::from_secs(100)));
+    assert_eq!(room.ask("e6", &moderator("mod"), to).await, Reply::Done);
+    room.chat.finished().await;
+    assert_eq!(room.chat.announced(), [""; 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_track_is_announced_once_after_a_seek() {
+    let room = TestRoom::start().await;
+    come_back_with(&room, Command::PlayNow(link("/slow/c"))).await;
+    let to = Duration::from_millis(100);
+    let seek = Command::Seek(SeekTo::Absolute(to));
+    assert_eq!(room.ask("e6", &moderator("mod"), seek).await, Reply::Done);
+    room.plays_on("p2", "b-short", to).await;
     assert_eq!(room.chat.announced(), ["b-short"]);
 }
 
