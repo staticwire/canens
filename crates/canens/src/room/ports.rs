@@ -28,8 +28,11 @@ pub enum RulesWriteError {
 /// The room's chat, as the actor sees it.
 #[async_trait]
 pub trait Chat: Send + Sync {
-    /// Answers the command event `to_event`.
-    async fn reply(&self, room: &RoomKey, to_event: &str, reply: Reply);
+    /// Answers the command event `to_event`. Returns the ID of the sent text
+    /// message, `None` when there is no text or sending failed.
+    async fn reply(&self, room: &RoomKey, to_event: &str, reply: Reply) -> Option<String>;
+    /// Replaces the text of the earlier message `event` of the bot.
+    async fn edit(&self, room: &RoomKey, event: &str, reply: Reply);
     /// Posts a message that answers no command.
     async fn notice(&self, room: &RoomKey, reply: Reply);
     /// Whether nobody but the bot and one user can read the room, now or later.

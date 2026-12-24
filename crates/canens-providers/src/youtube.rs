@@ -42,6 +42,9 @@ const HOSTS: [&str; 6] = [
 /// URLs, and `youtu.be` links that carry a playlist.
 const EXTRACTORS: &str = "youtube,youtube:tab,youtube:playlist,youtubeytbe";
 
+/// Extractor of `ytsearch` targets; only a search may use it.
+const SEARCH_EXTRACTOR: &str = "youtube:search";
+
 /// Protocols ffmpeg can open directly.
 const URL_PROTOCOLS: [&str; 4] = ["https", "http", "m3u8_native", "m3u8"];
 
@@ -313,6 +316,36 @@ impl Provider for Youtube {
         let health = self.check_health().await;
         self.store_health(&health);
         health
+    }
+
+    async fn search(&self, query: &str, limit: usize) -> Result<Vec<TrackRef>, ProviderError> {
+        let words: Vec<&str> = query
+            .split(|c: char| c.is_whitespace() || c.is_control())
+            .filter(|word| !word.is_empty())
+            .collect();
+        if words.is_empty() {
+            return Err(ProviderError::NotFound);
+        }
+        let out = self
+            .run(
+                &[
+                    "--dump-single-json",
+                    "--flat-playlist",
+                    // Adds to the extractors of `common_args`.
+                    "--use-extractors",
+                    SEARCH_EXTRACTOR,
+                ],
+                &format!("ytsearch{limit}:{}", words.join(" ")),
+                self.opts.resolve_timeout,
+            )
+            .await?;
+        let entries = parse(&out)?.entries.unwrap_or_default();
+        Ok(entries
+            .into_iter()
+            .flatten()
+            .filter_map(entry_track)
+            .take(limit)
+            .collect())
     }
 }
 

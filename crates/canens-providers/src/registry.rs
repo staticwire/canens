@@ -47,7 +47,8 @@ impl Registry {
     }
 
     /// Calls `observer` with the provider ID and the error of every failed
-    /// [`Self::resolve`] and [`Self::stream`] that reached a provider.
+    /// [`Self::resolve`], [`Self::stream`] and [`Self::search`] that reached a
+    /// provider. Providers that cannot search report nothing.
     #[must_use]
     pub fn with_observer(
         mut self,
@@ -89,6 +90,20 @@ impl Registry {
         let track = track.clone();
         let result = isolated(async move { provider.stream(&track).await }).await;
         self.settle(id, result)
+    }
+
+    /// Searches with the first provider that supports it.
+    pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<TrackRef>, ProviderError> {
+        for provider in &self.providers {
+            let id = provider.id();
+            let provider = Arc::clone(provider);
+            let query = query.to_owned();
+            let result = isolated(async move { provider.search(&query, limit).await }).await;
+            if !matches!(result, Ok(Err(ProviderError::Unsupported))) {
+                return self.settle(id, result);
+            }
+        }
+        Err(ProviderError::Unsupported)
     }
 
     /// Reports the health of every provider, in priority order.
@@ -339,6 +354,40 @@ mod tests {
         async fn health(&self) -> ProviderHealth {
             ProviderHealth::Healthy
         }
+        async fn search(&self, _: &str, _: usize) -> Result<Vec<TrackRef>, ProviderError> {
+            Err(self.0.clone())
+        }
+    }
+
+    /// Finds one track named after the call, or panics.
+    struct Searching {
+        panic: bool,
+    }
+
+    #[async_trait]
+    impl Provider for Searching {
+        fn id(&self) -> &'static str {
+            "youtube"
+        }
+        fn matches(&self, _: &Url) -> bool {
+            false
+        }
+        async fn resolve(&self, _: &Url, _: &ResolveLimits) -> Result<Resolved, ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+        async fn stream(&self, _: &TrackRef) -> Result<StreamSpec, ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+        async fn health(&self) -> ProviderHealth {
+            ProviderHealth::Healthy
+        }
+        async fn search(&self, query: &str, limit: usize) -> Result<Vec<TrackRef>, ProviderError> {
+            assert!(!self.panic, "boom");
+            Ok(vec![TrackRef {
+                locator: format!("{query} {limit}"),
+                ..track(Source::Youtube)
+            }])
+        }
     }
 
     type Reports = Arc<Mutex<Vec<(&'static str, ProviderError)>>>;
@@ -406,6 +455,67 @@ mod tests {
             .unwrap_err();
         reg.stream(&track(Source::Youtube)).await.unwrap_err();
         assert_eq!(*reports.lock().unwrap(), []);
+    }
+
+    #[tokio::test]
+    async fn search_skips_a_provider_that_cannot_search() {
+        let cannot = Fake::new("http", "bad.example.org");
+        cannot.panic.store(true, Ordering::SeqCst);
+        let (reg, reports) = observed(vec![cannot, Arc::new(Searching { panic: false })]);
+        reg.resolve(&url("https://bad.example.org/"), &limits())
+            .await
+            .unwrap_err();
+        reports.lock().unwrap().clear();
+
+        let found = reg.search("a song", 5).await.unwrap();
+        let locators: Vec<&str> = found.iter().map(|t| t.locator.as_str()).collect();
+        assert_eq!(locators, ["a song 5"]);
+        assert_eq!(*reports.lock().unwrap(), []);
+        let health = reg.health().await;
+        assert!(
+            matches!(health[0], ("http", ProviderHealth::Unhealthy(_))),
+            "{health:?}"
+        );
+        assert_eq!(health[1], ("youtube", ProviderHealth::Healthy));
+    }
+
+    #[tokio::test]
+    async fn search_ends_with_the_error_of_the_first_provider_that_searches() {
+        let (reg, reports) = observed(vec![
+            Arc::new(Failing(ProviderError::SignInRequired)),
+            Arc::new(Searching { panic: false }),
+        ]);
+
+        let err = reg.search("a song", 5).await.unwrap_err();
+        assert_eq!(err, ProviderError::SignInRequired);
+        assert_eq!(*reports.lock().unwrap(), [("http", err)]);
+    }
+
+    #[tokio::test]
+    async fn search_without_a_provider_for_it_is_unsupported() {
+        for providers in [
+            Vec::new(),
+            vec![Fake::new("http", "example.org") as Arc<dyn Provider>],
+        ] {
+            let (reg, reports) = observed(providers);
+            let err = reg.search("a song", 5).await.unwrap_err();
+            assert_eq!(err, ProviderError::Unsupported);
+            assert_eq!(*reports.lock().unwrap(), []);
+        }
+    }
+
+    #[tokio::test]
+    async fn panic_in_a_search_is_contained() {
+        let (reg, reports) = observed(vec![Arc::new(Searching { panic: true })]);
+
+        let err = reg.search("a song", 5).await.unwrap_err();
+        assert_eq!(err, ProviderError::Internal(CRASHED.to_owned()));
+        assert_eq!(*reports.lock().unwrap(), [("youtube", err)]);
+        let health = reg.health().await;
+        assert!(
+            matches!(health[0], ("youtube", ProviderHealth::Unhealthy(_))),
+            "{health:?}"
+        );
     }
 
     /// Never finishes a call; records when one starts and when it is dropped.

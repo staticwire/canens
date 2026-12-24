@@ -19,6 +19,8 @@ pub struct Rendered {
     pub html: Option<String>,
     /// Emoji reaction to put on the command message.
     pub reaction: Option<&'static str>,
+    /// Whether clients show no previews of the links in the text.
+    pub no_previews: bool,
 }
 
 /// Escapes text for an HTML body.
@@ -73,7 +75,7 @@ impl Doc {
         Rendered {
             plain: Some(self.plain.join("\n")),
             html: Some(self.html.join("<br>")),
-            reaction: None,
+            ..Rendered::default()
         }
     }
 }
@@ -93,6 +95,7 @@ pub fn render(reply: &Reply) -> Rendered {
                 html: Some(escape_html(&msg).replace('\n', "<br>")),
                 plain: Some(msg),
                 reaction: Some("❌"),
+                ..Rendered::default()
             }
         }
         Reply::Added {
@@ -119,6 +122,7 @@ pub fn render(reply: &Reply) -> Rendered {
         } => render_now_playing(track, *at, *paused, icy.as_deref()),
         Reply::Queue(page) => render_queue(page),
         Reply::History(tracks) => render_history(tracks),
+        Reply::Results(tracks) => render_results(tracks),
         Reply::Volume(v) => simple(&format!("Volume: {v}%")),
         Reply::Settings(pairs) => render_settings(pairs),
         Reply::Rules(rules) => render_rules(rules),
@@ -134,7 +138,7 @@ pub fn render(reply: &Reply) -> Rendered {
             Rendered {
                 html: Some(escape_html(&text).replace('\n', "<br>")),
                 plain: Some(text),
-                reaction: None,
+                ..Rendered::default()
             }
         }
         Reply::SignIn { service, url } => render_sign_in(service, url),
@@ -375,6 +379,24 @@ fn render_history(tracks: &[TrackView]) -> Rendered {
     d.finish()
 }
 
+fn render_results(tracks: &[TrackView]) -> Rendered {
+    let mut d = Doc::default();
+    d.line(
+        "Send the number of a track within 2 minutes:".into(),
+        "<b>Send the number of a track within 2 minutes:</b>".into(),
+    );
+    for (i, t) in tracks.iter().enumerate() {
+        d.line(
+            format!("{}. {} [{}]", i + 1, track_plain(t), length(t)),
+            format!("{}. {} [{}]", i + 1, track_html(t), escape_html(&length(t))),
+        );
+    }
+    Rendered {
+        no_previews: true,
+        ..d.finish()
+    }
+}
+
 fn render_settings(pairs: &[(String, String)]) -> Rendered {
     let mut d = Doc::default();
     d.line("Room settings:".into(), "<b>Room settings:</b>".into());
@@ -397,7 +419,7 @@ fn render_rules_json(event_type: &str, json: &str) -> Rendered {
             escape_html(event_type),
             escape_html(json)
         )),
-        reaction: None,
+        ..Rendered::default()
     }
 }
 

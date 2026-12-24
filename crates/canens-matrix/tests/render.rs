@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use canens_core::{Reply, TrackView, UserId};
+use canens_core::{Queue, Reply, RoomRules, TrackView, UserId, queue_page};
 use canens_matrix::{notice_content, render};
 
 fn view(title: &str) -> TrackView {
@@ -151,4 +151,76 @@ fn sign_in_puts_the_address_on_its_own_line() {
             "<b>Sign in to YouTube within 15 minutes.</b><br><br><a href=\"http://127.0.0.1:23648/youtube/0123/\">http://127.0.0.1:23648/youtube/0123/</a><br><br>The address is on the bot host."
         )
     );
+}
+
+#[test]
+fn results_are_numbered_with_their_length() {
+    let live = TrackView {
+        artist: None,
+        duration: None,
+        is_live: true,
+        ..view("radio")
+    };
+    let unknown = TrackView {
+        artist: None,
+        link: None,
+        duration: None,
+        ..view("c")
+    };
+    let r = render(&Reply::Results(vec![view("<b>x</b>"), live, unknown]));
+    assert_eq!(
+        r.plain.as_deref(),
+        Some(
+            "Send the number of a track within 2 minutes:\n1. <b>x</b> - A & B <https://example.org/a?x=1&y=\"2\"> [3:45]\n2. radio <https://example.org/a?x=1&y=\"2\"> [live]\n3. c [?]"
+        )
+    );
+    assert_eq!(
+        r.html.as_deref(),
+        Some(
+            "<b>Send the number of a track within 2 minutes:</b><br>1. <a href=\"https://example.org/a?x=1&amp;y=&quot;2&quot;\">&lt;b&gt;x&lt;/b&gt;</a> - A &amp; B [3:45]<br>2. <a href=\"https://example.org/a?x=1&amp;y=&quot;2&quot;\">radio</a> [live]<br>3. c [?]"
+        )
+    );
+    assert_eq!(r.reaction, None);
+}
+
+#[test]
+fn only_results_show_no_link_previews() {
+    assert!(render(&Reply::Results(vec![view("t")])).no_previews);
+    for reply in [
+        Reply::Done,
+        Reply::Failed("f".into()),
+        Reply::Added {
+            playlist: None,
+            first: Some(view("t")),
+            count: 1,
+            dropped: 0,
+            reason: None,
+            position: Some(1),
+        },
+        Reply::Started(view("t")),
+        Reply::NowPlaying {
+            track: view("t"),
+            at: Duration::ZERO,
+            paused: false,
+            icy: None,
+        },
+        Reply::Queue(queue_page(&Queue::new(), Duration::ZERO, 1)),
+        Reply::History(vec![view("t")]),
+        Reply::Volume(50),
+        Reply::Settings(vec![("k".into(), "v".into())]),
+        Reply::Rules(RoomRules { rules: Vec::new() }),
+        Reply::RulesJson {
+            event_type: "org.example",
+            json: "{}".into(),
+        },
+        Reply::Playlists(vec![("p".into(), 1)]),
+        Reply::Help("h".into()),
+        Reply::Notice("n".into()),
+        Reply::SignIn {
+            service: "s".into(),
+            url: "http://127.0.0.1:23648/".into(),
+        },
+    ] {
+        assert!(!render(&reply).no_previews, "{reply:?}");
+    }
 }

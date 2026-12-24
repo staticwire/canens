@@ -492,8 +492,13 @@ mod tests {
 
     #[async_trait]
     impl Chat for RecordingChat {
-        async fn reply(&self, _room: &RoomKey, _to_event: &str, reply: Reply) {
+        async fn reply(&self, _room: &RoomKey, _to_event: &str, reply: Reply) -> Option<String> {
             self.replies.lock().unwrap().push(reply);
+            None
+        }
+
+        async fn edit(&self, _room: &RoomKey, event: &str, reply: Reply) {
+            panic!("unexpected edit of {event} into {reply:?}");
         }
 
         async fn notice(&self, room: &RoomKey, reply: Reply) {

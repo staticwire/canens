@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use canens_core::{RoomKey, UserId};
-use canens_matrix::{Client, InboundFilter, InvitePolicy, MatrixError, Outbox, Rendered};
+use canens_core::{Reply, RoomKey, TrackView, UserId};
+use canens_matrix::{Client, InboundFilter, InvitePolicy, MatrixError, Outbox, Rendered, render};
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::ruma::RoomId;
@@ -51,6 +51,8 @@ struct Homeserver {
     marked: Mutex<Value>,
     /// Transaction IDs of the messages, one per request.
     transactions: Mutex<Vec<String>>,
+    /// Contents of the plain messages.
+    messages: Mutex<Vec<Value>>,
     /// Number of encrypted messages; `transactions` holds only the plain ones.
     encrypted: AtomicUsize,
 }
@@ -73,6 +75,7 @@ impl Homeserver {
             lost_answer: false,
             marked: Mutex::default(),
             transactions: Mutex::default(),
+            messages: Mutex::default(),
             encrypted: AtomicUsize::new(0),
         }
     }
@@ -143,7 +146,10 @@ impl Homeserver {
         } else if let Some((_, sent)) = request.split_once("/send/m.room.message/") {
             let id = sent.split(' ').next().unwrap().to_owned();
             self.transactions.lock().unwrap().push(id);
-            ("200 OK", json!({"event_id": "$message"}))
+            let mut messages = self.messages.lock().unwrap();
+            messages.push(serde_json::from_slice(body).unwrap());
+            let id = format!("$message{}", messages.len());
+            ("200 OK", json!({"event_id": id}))
         } else if request.contains("/send/m.room.encrypted/") {
             self.encrypted.fetch_add(1, Ordering::SeqCst);
             ("200 OK", json!({"event_id": "$encrypted"}))
@@ -494,6 +500,171 @@ async fn repeated_notice_keeps_its_transaction_id() {
         *server.transactions.lock().unwrap(),
         ["first", "first", "second"]
     );
+}
+
+fn view() -> TrackView {
+    TrackView {
+        title: "Example Song".to_owned(),
+        artist: None,
+        link: Some("https://example.org/v".to_owned()),
+        source: "youtube",
+        duration: None,
+        is_live: false,
+        requested_by: alice(),
+    }
+}
+
+fn added() -> Rendered {
+    render(&Reply::Added {
+        playlist: None,
+        first: Some(view()),
+        count: 1,
+        dropped: 0,
+        reason: None,
+        position: None,
+    })
+}
+
+/// Outbox of a client that has synced the chat `!old:example.org`, and the homeserver.
+async fn synced_chat(encrypted: bool) -> (Outbox, RoomKey, Arc<Homeserver>) {
+    let sync = direct_chat("join", "!old:example.org", encrypted);
+    let (client, server) = log_in(Homeserver::new("join", sync)).await;
+    client.sync_once(SyncSettings::new()).await.unwrap();
+    let id = RoomId::parse("!old:example.org").unwrap();
+    client.get_room(&id).unwrap().sync_members().await.unwrap();
+    // Without a sync that asks for the devices of the members the SDK waits 5 s for them.
+    client.sync_once(SyncSettings::new()).await.unwrap();
+    let room = RoomKey::parse("!old:example.org").unwrap();
+    (Outbox::new(client), room, server)
+}
+
+#[tokio::test]
+async fn reply_returns_the_id_of_its_text() {
+    let (outbox, room, server) = synced_chat(false).await;
+    let results = render(&Reply::Results(vec![view()]));
+    for (reply, id) in [(&results, "$message1"), (&added(), "$message2")] {
+        let sent = outbox.reply(&room, "$command", reply).await.unwrap();
+        assert_eq!(sent.as_deref(), Some(id));
+    }
+    let messages = server.messages.lock().unwrap();
+    for message in &*messages {
+        assert_eq!(message["msgtype"], "m.notice");
+        assert_eq!(message["m.mentions"], json!({}));
+        assert_eq!(
+            message["m.relates_to"]["m.in_reply_to"]["event_id"],
+            "$command"
+        );
+    }
+    assert_eq!(messages[0]["m.url_previews"], json!([]));
+    assert_eq!(messages[1].get("m.url_previews"), None);
+}
+
+#[tokio::test]
+async fn reply_without_text_has_no_id() {
+    let (outbox, room, server) = synced_chat(false).await;
+    let sent = outbox.reply(&room, "$command", &Rendered::default()).await;
+    assert_eq!(sent.unwrap(), None);
+    outbox
+        .edit(&room, "$message1", &Rendered::default())
+        .await
+        .unwrap();
+    assert_eq!(*server.messages.lock().unwrap(), Vec::<Value>::new());
+}
+
+#[tokio::test]
+async fn refused_reply_and_edit_are_errors() {
+    let (client, _server) = log_in(Homeserver {
+        forbidden: Some("/send/"),
+        ..Homeserver::new("join", direct_chat("join", "!old:example.org", false))
+    })
+    .await;
+    client.sync_once(SyncSettings::new()).await.unwrap();
+    let outbox = Outbox::new(client);
+    let room = RoomKey::parse("!old:example.org").unwrap();
+    let results = render(&Reply::Results(vec![view()]));
+    for r in [&results, &added()] {
+        let sent = outbox.reply(&room, "$command", r).await;
+        assert!(sent.is_err(), "{sent:?}");
+        let edited = outbox.edit(&room, "$message1", r).await;
+        assert!(edited.is_err(), "{edited:?}");
+    }
+}
+
+#[tokio::test]
+async fn refused_reaction_is_an_error_after_the_text_is_sent() {
+    let (client, server) = log_in(Homeserver {
+        forbidden: Some("/send/m.reaction/"),
+        ..Homeserver::new("join", direct_chat("join", "!old:example.org", false))
+    })
+    .await;
+    client.sync_once(SyncSettings::new()).await.unwrap();
+    let room = RoomKey::parse("!old:example.org").unwrap();
+    let failed = render(&Reply::Failed("no".to_owned()));
+    assert!(failed.reaction.is_some());
+    let sent = Outbox::new(client).reply(&room, "$command", &failed).await;
+    assert!(sent.is_err(), "{sent:?}");
+    let messages = server.messages.lock().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["body"], failed.plain.unwrap());
+}
+
+#[tokio::test]
+async fn notice_with_results_shows_no_previews() {
+    let (outbox, room, server) = synced_chat(false).await;
+    let results = render(&Reply::Results(vec![view()]));
+    outbox.notice(&room, &results).await.unwrap();
+    outbox.notice_once(&room, &results, "once").await.unwrap();
+    let messages = server.messages.lock().unwrap();
+    assert_eq!(messages.len(), 2);
+    for message in &*messages {
+        assert_eq!(message["m.url_previews"], json!([]));
+    }
+    assert_eq!(server.transactions.lock().unwrap()[1], "once");
+}
+
+#[tokio::test]
+async fn edit_replaces_the_text_and_pings_nobody() {
+    let (outbox, room, server) = synced_chat(false).await;
+    outbox.edit(&room, "$message1", &added()).await.unwrap();
+    assert_eq!(
+        *server.messages.lock().unwrap(),
+        [json!({
+            "msgtype": "m.notice",
+            "body": "* Added: Example Song <https://example.org/v>.",
+            "format": "org.matrix.custom.html",
+            "formatted_body": "* Added: <a href=\"https://example.org/v\">Example Song</a>.",
+            "m.mentions": {},
+            "m.relates_to": {"rel_type": "m.replace", "event_id": "$message1"},
+            "m.new_content": {
+                "msgtype": "m.notice",
+                "body": "Added: Example Song <https://example.org/v>.",
+                "format": "org.matrix.custom.html",
+                "formatted_body": "Added: <a href=\"https://example.org/v\">Example Song</a>.",
+                "m.mentions": {},
+            },
+        })]
+    );
+}
+
+#[tokio::test]
+async fn edit_into_results_shows_no_previews() {
+    let (outbox, room, server) = synced_chat(false).await;
+    let results = render(&Reply::Results(vec![view()]));
+    outbox.edit(&room, "$message1", &results).await.unwrap();
+    let messages = server.messages.lock().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["m.url_previews"], json!([]));
+    assert_eq!(messages[0]["m.new_content"]["m.url_previews"], json!([]));
+}
+
+#[tokio::test]
+async fn results_in_an_encrypted_chat_are_encrypted() {
+    let (outbox, room, server) = synced_chat(true).await;
+    let results = render(&Reply::Results(vec![view()]));
+    let sent = outbox.reply(&room, "$command", &results).await.unwrap();
+    assert_eq!(sent.as_deref(), Some("$encrypted"));
+    assert_eq!(server.encrypted.load(Ordering::SeqCst), 1);
+    assert_eq!(*server.messages.lock().unwrap(), Vec::<Value>::new());
 }
 
 #[tokio::test]

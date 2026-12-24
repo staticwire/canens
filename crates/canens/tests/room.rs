@@ -174,6 +174,8 @@ impl StreamSource for HangSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Said {
     Reply(String, Reply),
+    /// New text of an earlier message.
+    Edit(String, Reply),
     Notice(Reply),
     Rules(RoomRules),
 }
@@ -182,6 +184,8 @@ enum Said {
 #[derive(Debug, Default)]
 struct RecordingChat {
     log: Mutex<Vec<Said>>,
+    /// Number of replies so far; each one gets the next number as its ID.
+    replies: AtomicUsize,
     forbid_rules: AtomicBool,
     /// Whether somebody else can read the room by now.
     shared: AtomicBool,
@@ -273,7 +277,7 @@ impl RecordingChat {
 
 #[async_trait]
 impl Chat for RecordingChat {
-    async fn reply(&self, _room: &RoomKey, to_event: &str, reply: Reply) {
+    async fn reply(&self, _room: &RoomKey, to_event: &str, reply: Reply) -> Option<String> {
         // Test fault: a reply to an event named `panic...` crashes the actor.
         assert!(!to_event.starts_with("panic"), "test fault");
         while to_event.starts_with("hold") && self.hold.load(Ordering::SeqCst) {
@@ -283,6 +287,15 @@ impl Chat for RecordingChat {
             .lock()
             .unwrap()
             .push(Said::Reply(to_event.to_owned(), reply));
+        let n = self.replies.fetch_add(1, Ordering::SeqCst) + 1;
+        Some(format!("$reply{n}"))
+    }
+
+    async fn edit(&self, _room: &RoomKey, event: &str, reply: Reply) {
+        self.log
+            .lock()
+            .unwrap()
+            .push(Said::Edit(event.to_owned(), reply));
     }
 
     async fn notice(&self, _room: &RoomKey, reply: Reply) {

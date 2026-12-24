@@ -914,3 +914,124 @@ async fn playlist_urls_keep_the_playlist() {
         );
     }
 }
+
+#[tokio::test]
+async fn search_returns_playable_tracks_up_to_the_limit() {
+    let fake = Fake::print("search.json");
+    let found = fake.provider().search("example song", 3).await.unwrap();
+    let want = |id: &str, title: &str, artist: &str, secs: Option<u64>| TrackRef {
+        title: Some(title.to_owned()),
+        artist: Some(artist.to_owned()),
+        duration: secs.map(Duration::from_secs),
+        is_live: secs.is_none(),
+        original_url: Some(format!("https://www.youtube.com/watch?v={id}")),
+        ..track(id)
+    };
+    assert_eq!(
+        found,
+        [
+            want("exampleId01", "Example Song", "Example Channel", Some(212)),
+            want("exampleLiv1", "Example Radio", "Radio Channel", None),
+            want(
+                "exampleId02",
+                "Example Song (Cover)",
+                "Cover Channel",
+                Some(185)
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn only_a_search_may_use_the_search_extractor() {
+    let fake = Fake::print("search.json");
+    fake.provider().search("example song", 3).await.unwrap();
+    let args = fake.arg_lines();
+    assert_eq!(
+        args[2..],
+        [
+            "--ignore-config",
+            "--no-warnings",
+            "--no-progress",
+            "--no-cache-dir",
+            "--use-extractors",
+            "youtube,youtube:tab,youtube:playlist,youtubeytbe",
+            "--dump-single-json",
+            "--flat-playlist",
+            "--use-extractors",
+            "youtube:search",
+            "--",
+            "ytsearch3:example song",
+        ]
+    );
+
+    let fake = Fake::print("video.json");
+    fake.provider()
+        .resolve(&url("https://youtu.be/exampleId01"), &no_limits())
+        .await
+        .unwrap();
+    assert!(!fake.args().contains("youtube:search"), "{}", fake.args());
+}
+
+#[tokio::test]
+async fn search_query_is_one_line_after_the_flags() {
+    for (query, target) in [
+        ("--exec=evil", "ytsearch5:--exec=evil"),
+        (" a\r\n\tb \u{0}\u{7} c\n", "ytsearch5:a b c"),
+        ("a\u{2028}b\u{a0}c", "ytsearch5:a b c"),
+    ] {
+        let fake = Fake::print("search.json");
+        fake.provider().search(query, 5).await.unwrap();
+        let args = fake.arg_lines();
+        assert_eq!(args[args.len() - 2..], ["--", target], "{query:?}");
+    }
+}
+
+#[tokio::test]
+async fn empty_search_query_runs_nothing() {
+    let fake = Fake::print("search.json");
+    for query in ["", " \n\u{0} "] {
+        let err = fake.provider().search(query, 5).await.unwrap_err();
+        assert_eq!(err, ProviderError::NotFound, "{query:?}");
+    }
+    assert_eq!(fake.args(), "");
+}
+
+#[tokio::test]
+async fn search_without_results_is_an_empty_list() {
+    for json in [
+        serde_json::json!({"_type": "playlist", "title": "x", "entries": []}),
+        serde_json::json!({"_type": "playlist", "title": "x"}),
+    ] {
+        let fake = Fake::print_json(&json);
+        assert_eq!(fake.provider().search("x", 5).await.unwrap(), []);
+    }
+}
+
+#[tokio::test]
+async fn search_errors_are_classified() {
+    for (mode, want) in [
+        ("signin", ProviderError::SignInRequired),
+        (
+            "fail",
+            ProviderError::Unavailable("yt-dlp failed".to_owned()),
+        ),
+        (
+            "garbage",
+            ProviderError::Internal("unexpected yt-dlp output".to_owned()),
+        ),
+    ] {
+        let fake = Fake::new(mode, None);
+        let err = fake.provider().search("x", 5).await.unwrap_err();
+        assert_eq!(err, want, "{mode}");
+    }
+
+    let fake = Fake::new("sleep", None);
+    let p = Youtube::new(YoutubeOptions {
+        resolve_timeout: Duration::from_secs(1),
+        ..fake.options()
+    });
+    let started = Instant::now();
+    assert_eq!(p.search("x", 5).await.unwrap_err(), ProviderError::Timeout);
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
