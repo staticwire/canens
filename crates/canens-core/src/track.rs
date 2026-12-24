@@ -89,9 +89,9 @@ mod duration_millis {
 
     #[allow(clippy::ref_option)] // signature is dictated by `#[serde(with)]`
     pub fn serialize<S: Serializer>(value: &Option<Duration>, ser: S) -> Result<S::Ok, S::Error> {
-        let millis = value
-            .map(|d| u64::try_from(d.as_millis()).map_err(serde::ser::Error::custom))
-            .transpose()?;
+        // Lengths come from other sites. An error here would keep the whole
+        // room from being saved.
+        let millis = value.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         millis.serialize(ser)
     }
 
@@ -188,5 +188,21 @@ mod tests {
         assert_eq!(json["id"], 7);
         let back: QueueEntry = serde_json::from_value(json).unwrap();
         assert_eq!(back, entry);
+    }
+
+    #[test]
+    fn length_past_the_stored_range_is_cut() {
+        let track = TrackRef {
+            source: Source::Bandcamp,
+            locator: "abc".into(),
+            title: None,
+            artist: None,
+            duration: Some(Duration::MAX),
+            is_live: false,
+            original_url: None,
+        };
+        let json = serde_json::to_string(&track).unwrap();
+        let back: TrackRef = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.duration, Some(Duration::from_millis(u64::MAX)));
     }
 }

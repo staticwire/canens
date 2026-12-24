@@ -57,14 +57,21 @@ pub fn registry(cfg: &SourcesConfig) -> Registry {
         })));
     }
     if cfg.bandcamp.enabled {
-        // The site is public, so its links never need a private network.
-        let bandcamp = Bandcamp::new(NetPolicy::default(), HTTP_RESOLVE_TIMEOUT);
-        providers.push(Arc::new(bandcamp));
+        providers.push(Arc::new(bandcamp(cfg)));
     }
     if cfg.http_source.enabled {
         providers.push(Arc::new(Http::new(net_policy(cfg), HTTP_RESOLVE_TIMEOUT)));
     }
     Registry::new(providers)
+}
+
+/// The site is public, so `allow_private_networks` is for other links only.
+fn bandcamp(cfg: &SourcesConfig) -> Bandcamp {
+    let policy = NetPolicy {
+        allow_private_networks: false,
+        ..net_policy(cfg)
+    };
+    Bandcamp::new(policy, HTTP_RESOLVE_TIMEOUT)
 }
 
 /// Builds the [`registry`] whose provider errors count in `metrics` and whose `YouTube` sign-in
@@ -165,6 +172,17 @@ mod tests {
             ("CANENS_HTTP_SOURCE__ENABLED", "false"),
         ]));
         assert!(none.find(&radio).is_none());
+    }
+
+    #[test]
+    fn bandcamp_never_reaches_private_networks() {
+        let cfg = sources(&[("CANENS_HTTP_SOURCE__ALLOW_PRIVATE_NETWORKS", "true")]);
+        assert!(net_policy(&cfg).allow_private_networks);
+        let provider = format!("{:?}", bandcamp(&cfg));
+        assert!(
+            provider.contains("allow_private_networks: false"),
+            "{provider}"
+        );
     }
 
     #[tokio::test]
