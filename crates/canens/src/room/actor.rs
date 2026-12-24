@@ -2,13 +2,14 @@
 
 //! The room actor: its state and its event loop.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use canens_audio::DriverEvent;
 use canens_core::{
     EntryId, Player, PlayerEffect, PlayerError, PlayerInput, PlayerNotice, PlayerState, Queue,
-    Reply, RoomKey, RoomSettings, TrackView, sanitize_title,
+    Reply, RoomKey, RoomSettings, TrackView, UserId, sanitize_title,
 };
 use canens_store::RoomState;
 use time::OffsetDateTime;
@@ -16,9 +17,10 @@ use tokio::sync::{mpsc, watch};
 
 use super::persist::paused_player;
 use super::ports::{GaugeShare, RoomDeps};
-use super::resolver::{Done, Placement, Resolver};
+use super::resolver::{Answer, Done, Placement, Resolver};
 use super::router::SAVE_EVERY;
-use super::voice::{Call, CallStep, Timer, call_event, call_timer};
+use super::search::OpenList;
+use super::voice::{Call, CallStep, Timer, call_event, call_timer, until};
 use super::{Resume, RoomMsg};
 
 /// Entries in the queue, the current one included.
@@ -32,6 +34,7 @@ enum Step {
     Call(CallStep),
     Timer(Timer),
     Resolved(Option<Done>),
+    ListsOver,
     Save,
 }
 
@@ -54,8 +57,10 @@ pub(super) struct RoomActor {
     held: Option<EntryId>,
     pub(super) call: Option<Call>,
     pub(super) resolver: Resolver,
-    /// Bumped by `stop` and `leave`; resolve results of an older generation
-    /// are dropped. Automatic exits keep the queue, so they keep results too.
+    /// The search results that each user can pick from.
+    pub(super) lists: HashMap<UserId, OpenList>,
+    /// Bumped by `stop` and `leave`; tracks of an older generation are
+    /// dropped. Automatic exits keep the queue, so they keep results too.
     pub(super) generation: u64,
     /// What the store holds for this room, as far as the actor knows.
     pub(super) saved: RoomState,
@@ -105,6 +110,7 @@ impl RoomActor {
             held: None,
             call: None,
             resolver,
+            lists: HashMap::new(),
             generation: 0,
             saved,
             resume,
@@ -127,12 +133,14 @@ impl RoomActor {
             // participant who just returned beats the alone deadline. Call
             // events come first so that a barrier command sees them handled.
             let deadlines = self.call.as_ref().map_or((None, None), Call::deadlines);
+            let lists_over = self.lists.values().map(|list| list.deadline).min();
             let step = tokio::select! {
                 biased;
                 step = call_event(self.call.as_mut()) => Step::Call(step),
                 msg = rx.recv() => Step::Msg(msg),
                 done = self.resolver.done.recv() => Step::Resolved(done),
                 timer = call_timer(deadlines) => Step::Timer(timer),
+                () = until(lists_over) => Step::ListsOver,
                 _ = save_tick.tick() => Step::Save,
             };
             match step {
@@ -160,6 +168,7 @@ impl RoomActor {
                     self.exit_call().await;
                 }
                 Step::Resolved(Some(done)) => self.resolved(done).await,
+                Step::ListsOver => self.expire_lists().await,
                 Step::Save => self.persist_position().await,
             }
             self.refresh_idle();
@@ -320,13 +329,30 @@ impl RoomActor {
         }
     }
 
-    /// Queues resolved tracks and answers the command that asked for them.
+    /// Queues resolved tracks or shows search results, and answers the command
+    /// that asked for them.
     async fn resolved(&mut self, done: Done) {
+        let tracks = match done.answer {
+            Answer::Tracks(tracks) => tracks,
+            // `stop` and `leave` drop no search, because it queues nothing.
+            Answer::Results(Ok(tracks)) => {
+                self.show_results(&done.event_id, done.user, done.placement, tracks)
+                    .await;
+                return;
+            }
+            Answer::Results(Err(reason)) => {
+                self.reply(&done.event_id, Reply::Failed(reason)).await;
+                return;
+            }
+        };
         if done.generation != self.generation {
             tracing::debug!(room = %self.room.as_str(), "dropped a stale resolve result");
+            if let Some(list) = &done.list {
+                self.say_expired(list).await;
+            }
             return;
         }
-        let batch = match done.result {
+        let batch = match tracks {
             Ok(batch) => batch,
             Err(reason) => {
                 self.go_on_after(&done.event_id).await;
@@ -378,11 +404,17 @@ impl RoomActor {
             reason: outcome.reason.or(batch.reason),
             position,
         };
-        self.reply(&done.event_id, reply).await;
+        match &done.list {
+            Some(list) => self.deps.chat.edit(&self.room, list, reply).await,
+            None => {
+                self.reply(&done.event_id, reply).await;
+            }
+        }
     }
 
-    /// Answers a command event.
-    pub(super) async fn reply(&self, event_id: &str, reply: Reply) {
-        self.deps.chat.reply(&self.room, event_id, reply).await;
+    /// Answers a command event. Returns the ID of the answer, if it has text
+    /// and was sent.
+    pub(super) async fn reply(&self, event_id: &str, reply: Reply) -> Option<String> {
+        self.deps.chat.reply(&self.room, event_id, reply).await
     }
 }

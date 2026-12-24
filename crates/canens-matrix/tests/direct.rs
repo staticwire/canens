@@ -10,8 +10,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use canens_core::{Reply, RoomKey, TrackView, UserId};
-use canens_matrix::{Client, InboundFilter, InvitePolicy, MatrixError, Outbox, Rendered, render};
+use canens_core::{Command, Reply, RoomKey, TrackView, UserId};
+use canens_matrix::{
+    Client, InboundFilter, Incoming, InvitePolicy, MatrixError, Outbox, Rendered, render,
+};
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::ruma::RoomId;
@@ -317,7 +319,12 @@ async fn is_private(server: Homeserver, room: &str) -> Result<bool, MatrixError>
 }
 
 /// Whether the command that Alice sends in `!old:example.org` arrives as private.
-async fn command_is_private(mut server: Homeserver) -> bool {
+async fn command_is_private(server: Homeserver) -> bool {
+    received(server, "!login youtube").await.private
+}
+
+/// What arrives when Alice sends `body` in `!old:example.org`.
+async fn received(mut server: Homeserver, body: &str) -> Incoming {
     let sync = server.sync.get_mut().unwrap();
     sync["rooms"]["join"]["!old:example.org"]["timeline"]["events"] = json!([
         {
@@ -333,7 +340,7 @@ async fn command_is_private(mut server: Homeserver) -> bool {
             "event_id": "$login",
             "sender": "@alice:example.org",
             "origin_server_ts": 4,
-            "content": {"msgtype": "m.text", "body": "!login youtube"},
+            "content": {"msgtype": "m.text", "body": body},
         },
     ]);
     let (client, _) = log_in(server).await;
@@ -345,7 +352,7 @@ async fn command_is_private(mut server: Homeserver) -> bool {
     };
     canens_matrix::spawn_inbound(&client, filter, Arc::new(|_| "!".to_owned()), tx);
     client.sync_once(SyncSettings::new()).await.unwrap();
-    rx.recv().await.unwrap().private
+    rx.recv().await.unwrap()
 }
 
 #[tokio::test]
@@ -1151,6 +1158,15 @@ async fn command_in_an_ordinary_room_does_not_ask_for_the_members() {
     });
     let private = tokio::time::timeout(Duration::from_secs(5), command).await;
     assert!(!private.unwrap());
+}
+
+#[tokio::test]
+async fn number_is_not_checked_for_a_private_chat() {
+    let chat = || Homeserver::new("join", direct_chat("join", "!old:example.org", true));
+    assert!(command_is_private(chat()).await);
+    let number = received(chat(), "2").await;
+    assert_eq!(number.command, Ok(Command::Pick(2)));
+    assert!(!number.private);
 }
 
 #[tokio::test]

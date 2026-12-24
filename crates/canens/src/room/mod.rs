@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Room actors: one task per room runs its commands, queue, player, link
-//! resolver and audio driver.
+//! resolver, search lists and audio driver.
 
 mod actor;
 mod commands;
@@ -10,6 +10,7 @@ mod persist;
 pub mod ports;
 mod resolver;
 pub mod router;
+mod search;
 mod voice;
 
 use canens_core::{Actor, Command, RoomKey, RoomRules, RoomSettings};

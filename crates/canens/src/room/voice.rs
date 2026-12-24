@@ -60,7 +60,7 @@ const SLOT_FORBIDDEN_HINT: &str = "Give the bot a power level that allows \
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Waits until `deadline`; never finishes without one.
-async fn until(deadline: Option<Instant>) {
+pub(super) async fn until(deadline: Option<Instant>) {
     match deadline {
         Some(at) => tokio::time::sleep_until(at).await,
         None => pending().await,

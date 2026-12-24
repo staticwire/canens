@@ -8,7 +8,7 @@ use std::future::pending;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
-use canens_core::{Reply, RoomKey, RoomSettings};
+use canens_core::{Command, Reply, RoomKey, RoomSettings};
 use canens_matrix::Incoming;
 use canens_store::{RoomState, Store};
 use tokio::sync::mpsc::error::TrySendError;
@@ -198,7 +198,8 @@ impl Router {
 
     /// Hands a command to its room, starting the room's actor from the
     /// saved state on first use. A command that did not parse is answered
-    /// right away, without starting an actor.
+    /// right away, without starting an actor. The number of a search result
+    /// starts no actor either, and gets no answer when its room cannot take it.
     pub async fn dispatch(&mut self, msg: Incoming) {
         self.handle_exits().await;
         let Incoming {
@@ -217,6 +218,11 @@ impl Router {
                 return;
             }
         };
+        let pick = matches!(command, Command::Pick(_));
+        if pick && !self.slots.contains_key(&room) {
+            tracing::debug!(room = %room.as_str(), "dropped a number for a room without an actor");
+            return;
+        }
         if self.off.contains(&room) {
             self.say_failed(&room, &event_id, ROOM_OFF);
             return;
@@ -236,13 +242,16 @@ impl Router {
             command,
             private,
         });
-        match sent {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => self.say_failed(&room, &event_id, BUSY),
+        let refusal = match sent {
+            Ok(()) => return,
+            Err(TrySendError::Full(_)) => BUSY,
             // The actor ended after the lookup; its exit is handled next time.
-            Err(TrySendError::Closed(_)) => {
-                self.say_failed(&room, &event_id, JUST_STOPPED);
-            }
+            Err(TrySendError::Closed(_)) => JUST_STOPPED,
+        };
+        if pick {
+            tracing::debug!(room = %room.as_str(), "dropped a number: {refusal}");
+        } else {
+            self.say_failed(&room, &event_id, refusal);
         }
     }
 
