@@ -93,7 +93,7 @@ impl Http {
     }
 }
 
-fn map_net(err: NetError) -> ProviderError {
+pub(crate) fn map_net(err: NetError) -> ProviderError {
     match err {
         NetError::Forbidden => ProviderError::Unavailable("address not allowed".into()),
         NetError::Scheme => ProviderError::Unsupported,

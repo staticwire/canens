@@ -18,6 +18,8 @@ use crate::ids::UserId;
 pub enum Source {
     /// A `YouTube` video.
     Youtube,
+    /// Track on a Bandcamp page.
+    Bandcamp,
     /// A direct HTTP(S) stream.
     Http,
     /// A track on a configured `OpenSubsonic` server.
@@ -33,6 +35,7 @@ impl Source {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Youtube => "youtube",
+            Self::Bandcamp => "bandcamp",
             Self::Http => "http",
             Self::OpenSubsonic { .. } => "opensubsonic",
         }
@@ -107,6 +110,7 @@ mod tests {
     #[test]
     fn source_as_str() {
         assert_eq!(Source::Youtube.as_str(), "youtube");
+        assert_eq!(Source::Bandcamp.as_str(), "bandcamp");
         assert_eq!(Source::Http.as_str(), "http");
         let s = Source::OpenSubsonic {
             server: "music".into(),
@@ -118,6 +122,7 @@ mod tests {
     fn source_json_is_internally_tagged_snake_case() {
         let cases = [
             (Source::Youtube, r#"{"kind":"youtube"}"#),
+            (Source::Bandcamp, r#"{"kind":"bandcamp"}"#),
             (Source::Http, r#"{"kind":"http"}"#),
             (
                 Source::OpenSubsonic {
