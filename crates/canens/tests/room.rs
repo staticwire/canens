@@ -116,16 +116,30 @@ impl Provider for TestProvider {
     }
 }
 
-/// Plays every track from the local server's endless stream.
+/// Plays every track from the local server's endless stream, a track named
+/// `...short` from the one that ends. A track named `late...` loads once the
+/// gate opens.
 #[derive(Debug)]
-struct TestSource(support::TestServer);
+struct TestSource {
+    server: support::TestServer,
+    gate: watch::Receiver<bool>,
+}
 
 #[async_trait]
 impl StreamSource for TestSource {
-    async fn stream(&self, _track: &TrackRef) -> Result<StreamSpec, String> {
+    async fn stream(&self, track: &TrackRef) -> Result<StreamSpec, String> {
+        if track.locator.starts_with("late") {
+            let mut gate = self.gate.clone();
+            gate.wait_for(|open| *open).await.unwrap();
+        }
+        let path = if track.locator.ends_with("short") {
+            "/tone.wav"
+        } else {
+            "/endless"
+        };
         Ok(StreamSpec {
             input: StreamInput::Fetched {
-                url: self.0.url("/endless"),
+                url: self.server.url(path),
                 icy: false,
             },
             live: false,
@@ -201,11 +215,22 @@ impl RecordingChat {
             .any(|s| matches!(s, Said::Reply(to, _) if to == event))
     }
 
-    /// Waits for a now-playing notice for the track titled `title`.
+    /// Titles of the tracks announced so far.
+    fn announced(&self) -> Vec<String> {
+        self.log()
+            .into_iter()
+            .filter_map(|s| match s {
+                Said::Notice(Reply::Started(track)) => Some(track.title),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Waits for the announcement of the track titled `title`.
     async fn now_playing(&self, title: &str) {
         self.wait_for(|log| {
             log.iter().find_map(|s| match s {
-                Said::Notice(Reply::NowPlaying { track, .. }) if track.title == title => Some(()),
+                Said::Notice(Reply::Started(track)) if track.title == title => Some(()),
                 _ => None,
             })
         })
@@ -438,12 +463,15 @@ impl TestRoom {
             chat: Arc::clone(&chat) as Arc<dyn Chat>,
             voice: Arc::clone(&voice) as Arc<dyn VoiceTransport>,
             registry: Arc::new(Registry::new(vec![Arc::new(TestProvider {
-                gate: gate_rx,
+                gate: gate_rx.clone(),
             })])),
             source: if hang {
                 Arc::new(HangSource)
             } else {
-                Arc::new(TestSource(server))
+                Arc::new(TestSource {
+                    server,
+                    gate: gate_rx,
+                })
             },
             store: store.clone(),
             driver: driver_config(),
@@ -524,6 +552,27 @@ impl TestRoom {
         assert!(matches!(reply, Reply::Added { count: 1, .. }), "{reply:?}");
     }
 
+    /// Waits until the track titled `title` reports a position and returns it.
+    /// The room has handled the start of the track by then.
+    async fn playing(&self, event: &str, title: &str) -> Duration {
+        for n in 0..1000 {
+            if let Reply::NowPlaying { track, at, .. } = self
+                .ask(
+                    &format!("{event}-{n}"),
+                    &member("observer"),
+                    Command::NowPlaying,
+                )
+                .await
+                && track.title == title
+                && at > Duration::ZERO
+            {
+                return at;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("no position of {title} was reported");
+    }
+
     fn session(&self) -> FakeControl {
         self.voice.inner.session(&self.key).expect("no call joined")
     }
@@ -544,12 +593,12 @@ fn failed_with(reply: &Reply, needle: &str) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn play_joins_and_announces() {
+async fn play_joins_and_plays() {
     let room = TestRoom::start().await;
     let alice = member("alice");
     room.play("e1", &alice, "a").await;
     assert_eq!(room.voice.joins.load(Ordering::SeqCst), 1);
-    room.chat.now_playing("a").await;
+    room.playing("p1", "a").await;
     let session = room.session();
     let deadline = tokio::time::Instant::now() + WAIT;
     while session.frames() == 0 {
@@ -559,6 +608,111 @@ async fn play_joins_and_announces() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn track_named_by_its_reply_is_not_announced() {
+    for command in [Command::Play, Command::PlayNext, Command::PlayNow] {
+        let room = TestRoom::start().await;
+        let reply = room
+            .ask("e1", &moderator("mod"), command(link("/t/a")))
+            .await;
+        assert!(matches!(reply, Reply::Added { count: 1, .. }), "{reply:?}");
+        room.playing("p1", "a").await;
+        assert_eq!(room.chat.announced(), [""; 0]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_track_does_not_bring_the_announcement_back() {
+    let room = TestRoom::with_limits(Limits {
+        max_per_user: Some(1),
+        ..Limits::default()
+    })
+    .await;
+    let alice = member("alice");
+    room.play("e1", &alice, "late").await;
+    let reply = room.ask("e2", &alice, Command::Play(link("/t/b"))).await;
+    assert!(matches!(reply, Reply::Added { count: 0, .. }), "{reply:?}");
+    room.gate.send_replace(true);
+    room.playing("p1", "late").await;
+    assert_eq!(room.chat.announced(), [""; 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn playnow_announces_only_the_track_it_put_off() {
+    let room = TestRoom::start().await;
+    let moderator = moderator("mod");
+    room.play("e1", &moderator, "a").await;
+    room.playing("p1", "a").await;
+    let reply = room
+        .ask("e2", &moderator, Command::PlayNow(link("/t/b")))
+        .await;
+    assert!(matches!(reply, Reply::Added { count: 1, .. }), "{reply:?}");
+    room.playing("p2", "b").await;
+    assert_eq!(room.chat.announced(), [""; 0]);
+    assert_eq!(
+        room.ask("e3", &moderator, Command::Skip(None)).await,
+        Reply::Done
+    );
+    room.chat.now_playing("a").await;
+    assert_eq!(room.chat.announced(), ["a"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn first_track_of_a_named_playlist_is_announced() {
+    let room = TestRoom::start().await;
+    room.ask("e1", &member("alice"), Command::Play(link("/list")))
+        .await;
+    room.chat.now_playing("l1").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn next_track_is_announced_when_the_first_ends() {
+    let room = TestRoom::start().await;
+    let alice = member("alice");
+    room.play("e1", &alice, "late-short").await;
+    room.play("e2", &alice, "b").await;
+    room.gate.send_replace(true);
+    room.chat.now_playing("b").await;
+    assert_eq!(room.chat.announced(), ["b"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repeat_of_a_track_is_announced() {
+    let room = TestRoom::start().await;
+    room.play("e1", &member("alice"), "late-short").await;
+    let mode = Command::Repeat(Repeat::Track);
+    assert_eq!(room.ask("e2", &moderator("mod"), mode).await, Reply::Done);
+    room.gate.send_replace(true);
+    room.chat.now_playing("late-short").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn track_started_again_after_leaving_is_announced() {
+    let room = TestRoom::start().await;
+    let moderator = moderator("mod");
+    room.play("e1", &moderator, "late").await;
+    assert_eq!(
+        room.ask("e2", &moderator, Command::Leave).await,
+        Reply::Done
+    );
+    room.gate.send_replace(true);
+    assert_eq!(room.ask("e3", &moderator, Command::Join).await, Reply::Done);
+    room.chat.now_playing("late").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn track_brought_back_by_previous_is_announced() {
+    let room = TestRoom::start().await;
+    let moderator = moderator("mod");
+    room.play("e1", &moderator, "late-a").await;
+    room.play("e2", &moderator, "late-b").await;
+    for (event, command) in [("e3", Command::Skip(None)), ("e4", Command::Previous)] {
+        assert_eq!(room.ask(event, &moderator, command).await, Reply::Done);
+    }
+    room.gate.send_replace(true);
+    room.chat.now_playing("late-a").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -698,7 +852,7 @@ async fn skip_bypasses_repeat_track() {
     let alice = member("alice");
     room.play("e1", &alice, "a").await;
     room.play("e2", &alice, "b").await;
-    room.chat.now_playing("a").await;
+    room.playing("p1", "a").await;
     let reply = room
         .ask("e3", &moderator("mod"), Command::Repeat(Repeat::Track))
         .await;
@@ -717,7 +871,7 @@ async fn stop_clears_and_leaves() {
     let alice = member("alice");
     room.play("e1", &alice, "a").await;
     room.play("e2", &alice, "b").await;
-    room.chat.now_playing("a").await;
+    room.playing("p1", "a").await;
     assert_eq!(
         room.ask("e3", &moderator("mod"), Command::Stop).await,
         Reply::Done
@@ -952,7 +1106,7 @@ async fn skip_under_repeat_queue_keeps_the_track_in_the_loop() {
     let alice = member("alice");
     room.play("e1", &alice, "a").await;
     room.play("e2", &alice, "b").await;
-    room.chat.now_playing("a").await;
+    room.playing("p1", "a").await;
     let mode = Command::Repeat(Repeat::Queue);
     assert_eq!(room.ask("e3", &moderator("mod"), mode).await, Reply::Done);
     assert_eq!(
@@ -1111,24 +1265,8 @@ async fn call_ended_pauses_at_position() {
     let room = TestRoom::start().await;
     let alice = member("alice");
     room.play("e1", &alice, "a").await;
-    room.chat.now_playing("a").await;
+    let at = room.playing("p1", "a").await;
     room.session().set_participants(1);
-    // The driver reports the position every two seconds of audio; the test
-    // stream has two.
-    let mut at = Duration::ZERO;
-    for n in 0..1000 {
-        if let Reply::NowPlaying { at: now, .. } = room
-            .ask(&format!("np{n}"), &alice, Command::NowPlaying)
-            .await
-        {
-            at = now;
-        }
-        if at > Duration::ZERO {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(at > Duration::ZERO, "no position was reported");
     room.session().end("test");
     eventually("the leave", || leaves(&room) == 1).await;
     assert_eq!(room.current_title("e2").await.as_deref(), Some("a"));
@@ -1158,7 +1296,8 @@ async fn stalled_sink_leaves_call() {
     let alice = member("alice");
     room.play("e1", &alice, "a").await;
     room.play("e2", &alice, "b").await;
-    room.chat.now_playing("a").await;
+    let session = room.session();
+    eventually("the first frame", || session.frames() > 0).await;
     room.session().set_participants(1);
     room.session().stall(true);
     let deadline = tokio::time::Instant::now() + WAIT;
@@ -1658,23 +1797,8 @@ async fn periodic_save_keeps_the_position() {
     let room = TestRoom::start().await;
     let alice = member("alice");
     room.play("e1", &alice, "a").await;
-    room.chat.now_playing("a").await;
+    room.playing("p1", "a").await;
     room.session().set_participants(1);
-    // The driver reports the position every two seconds of audio.
-    let mut at = Duration::ZERO;
-    for n in 0..1000 {
-        if let Reply::NowPlaying { at: now, .. } = room
-            .ask(&format!("np{n}"), &alice, Command::NowPlaying)
-            .await
-        {
-            at = now;
-        }
-        if at > Duration::ZERO {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(at > Duration::ZERO, "no position was reported");
     // Only the periodic save writes a position that nothing else changed.
     let saved = room.store.load_room(&room.key).await.unwrap().unwrap();
     assert_eq!(saved.position, Duration::ZERO);

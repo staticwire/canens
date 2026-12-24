@@ -42,6 +42,38 @@ fn render_escapes_hostile_titles() {
 }
 
 #[test]
+fn render_started_is_one_line() {
+    let r = render(&Reply::Started(view("<b>x</b> & @room")));
+    assert_eq!(
+        r.plain.as_deref(),
+        Some("Now playing: <b>x</b> & @room - A & B <https://example.org/a?x=1&y=\"2\">")
+    );
+    assert_eq!(
+        r.html.as_deref(),
+        Some(
+            "<b>Now playing:</b> <a href=\"https://example.org/a?x=1&amp;y=&quot;2&quot;\">&lt;b&gt;x&lt;/b&gt; &amp; @room</a> - A &amp; B"
+        )
+    );
+    assert_eq!(r.reaction, None);
+}
+
+#[test]
+fn render_now_playing_keeps_its_lines() {
+    let r = render(&Reply::NowPlaying {
+        track: view("t"),
+        at: Duration::from_secs(83),
+        paused: false,
+        icy: Some("s".into()),
+    });
+    assert_eq!(
+        r.plain.as_deref(),
+        Some(
+            "Now playing: t - A & B <https://example.org/a?x=1&y=\"2\">\nSource: youtube, requested by @u:example.org\nProgress: 1:23 / 3:45\nStream title: s"
+        )
+    );
+}
+
+#[test]
 fn render_done_is_reaction_only() {
     let r = render(&Reply::Done);
     assert_eq!((r.plain, r.html, r.reaction), (None, None, Some("✅")));

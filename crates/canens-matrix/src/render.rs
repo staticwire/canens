@@ -110,6 +110,7 @@ pub fn render(reply: &Reply) -> Rendered {
             *reason,
             *position,
         ),
+        Reply::Started(track) => render_started(track),
         Reply::NowPlaying {
             track,
             at,
@@ -251,6 +252,15 @@ fn render_added(
         let why = reason.map_or_else(String::new, |r| format!(": {}", reason_text(r)));
         d.text(&format!("{dropped} tracks were not added{why}."));
     }
+    d.finish()
+}
+
+fn render_started(t: &TrackView) -> Rendered {
+    let mut d = Doc::default();
+    d.line(
+        format!("Now playing: {}", track_plain(t)),
+        format!("<b>Now playing:</b> {}", track_html(t)),
+    );
     d.finish()
 }
 

@@ -232,6 +232,8 @@ pub enum Reply {
         /// Queue position of the first added track (1-based).
         position: Option<usize>,
     },
+    /// A track that just started.
+    Started(TrackView),
     /// The current track.
     NowPlaying {
         /// The track.
