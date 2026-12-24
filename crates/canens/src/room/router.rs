@@ -201,6 +201,7 @@ impl Router {
     /// right away, without starting an actor. The number of a search result
     /// starts no actor either, and gets no answer when its room cannot take it.
     pub async fn dispatch(&mut self, msg: Incoming) {
+        let received = Instant::now();
         self.handle_exits().await;
         let Incoming {
             room,
@@ -241,6 +242,7 @@ impl Router {
             rules,
             command,
             private,
+            received,
         });
         let refusal = match sent {
             Ok(()) => return,

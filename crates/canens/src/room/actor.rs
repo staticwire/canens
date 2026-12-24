@@ -150,8 +150,9 @@ impl RoomActor {
                     rules,
                     command,
                     private,
+                    received,
                 })) => {
-                    self.command(&event_id, &actor, &rules, command, private)
+                    self.command(&event_id, &actor, &rules, command, private, received)
                         .await;
                 }
                 // The resolver task lives as long as the actor, so its end

@@ -20,6 +20,7 @@ pub(super) struct OpenList {
     event_id: String,
     placement: Placement,
     tracks: Vec<TrackRef>,
+    posted: Instant,
     pub(super) deadline: Instant,
 }
 
@@ -31,11 +32,12 @@ impl OpenList {
 }
 
 impl RoomActor {
-    /// Whether `user` has an open list with a result of this number.
-    pub(super) fn offers(&self, user: &UserId, number: usize) -> bool {
+    /// Whether `user` has an open list with a result of this number. Messages
+    /// received before the list was posted do not refer to it.
+    pub(super) fn offers(&self, user: &UserId, number: usize, received: Instant) -> bool {
         self.lists
             .get(user)
-            .is_some_and(|list| list.track(number).is_some())
+            .is_some_and(|list| list.posted <= received && list.track(number).is_some())
     }
 
     /// Queues the result `number` of the actor's list. The list stays open
@@ -80,11 +82,13 @@ impl RoomActor {
         let Some(list) = self.reply(event_id, Reply::Results(views)).await else {
             return;
         };
+        let posted = Instant::now();
         let list = OpenList {
             event_id: list,
             placement,
             tracks,
-            deadline: Instant::now() + LIST_LIFETIME,
+            posted,
+            deadline: posted + LIST_LIFETIME,
         };
         if let Some(older) = self.lists.insert(user, list) {
             self.say_expired(&older.event_id).await;

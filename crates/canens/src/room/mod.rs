@@ -17,6 +17,7 @@ use canens_core::{Actor, Command, RoomKey, RoomRules, RoomSettings};
 use canens_store::RoomState;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 pub use matrix_chat::MatrixChat;
 pub use ports::{Chat, PlaybackSettings, RoomDeps, RoomMetrics, RulesWriteError};
@@ -53,6 +54,8 @@ pub enum RoomMsg {
         command: Command,
         /// Nobody but the bot and the sender can read the room, now or later.
         private: bool,
+        /// When the bot got it.
+        received: Instant,
     },
     /// Leave the call and stop the actor.
     Shutdown,

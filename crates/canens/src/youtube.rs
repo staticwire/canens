@@ -834,6 +834,7 @@ mod tests {
                 rules: RoomRules::default(),
                 command,
                 private: true,
+                received: tokio::time::Instant::now(),
             };
             handle.tx.send(message).await.unwrap();
         }

@@ -14,6 +14,7 @@ use canens_core::{
 use canens_providers::ResolveLimits;
 use canens_store::StoreError;
 use tokio::sync::mpsc::error::TrySendError;
+use tokio::time::Instant;
 
 use super::actor::RoomActor;
 use super::ports::RulesWriteError;
@@ -78,9 +79,10 @@ impl RoomActor {
         rules: &RoomRules,
         command: Command,
         private: bool,
+        received: Instant,
     ) {
         if let Command::Pick(number) = command
-            && !self.offers(&actor.user, number)
+            && !self.offers(&actor.user, number, received)
         {
             tracing::debug!(room = %self.room.as_str(), "ignored a number that picks nothing");
             return;

@@ -221,6 +221,8 @@ struct RecordingChat {
     shared: AtomicBool,
     /// While set, replies to events named `hold...` do not return.
     hold: AtomicBool,
+    /// Whether such a reply has begun.
+    held: AtomicBool,
 }
 
 impl RecordingChat {
@@ -343,6 +345,7 @@ impl Chat for RecordingChat {
         // Test fault: a reply to an event named `panic...` crashes the actor.
         assert!(!to_event.starts_with("panic"), "test fault");
         while to_event.starts_with("hold") && self.hold.load(Ordering::SeqCst) {
+            self.held.store(true, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         self.log
@@ -614,6 +617,7 @@ impl TestRoom {
                 rules,
                 command,
                 private: false,
+                received: tokio::time::Instant::now(),
             })
             .await
             .unwrap();
@@ -635,6 +639,7 @@ impl TestRoom {
             rules: RoomRules::default(),
             command: Command::Login(Some(LoginService::Youtube)),
             private: true,
+            received: tokio::time::Instant::now(),
         };
         self.handle.tx.send(message).await.unwrap();
         self.chat.reply_to(event).await
@@ -2595,6 +2600,52 @@ async fn list_that_was_not_posted_leaves_the_older_one_open() {
 
     room.send("n1", &alice, Command::Pick(1)).await;
     assert_eq!(added(&room.chat.edit_of(&older).await).0, "song-1");
+}
+
+/// Searches with `command` and sends the number 1 before the list is posted.
+/// Returns the ID of the list.
+async fn number_before_the_list(room: &TestRoom, actor: &Actor, command: Command) -> String {
+    room.chat.hold.store(true, Ordering::SeqCst);
+    room.send("hold-1", actor, command).await;
+    tokio::time::timeout(WAIT, async {
+        while !room.chat.held.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    room.send("early", actor, Command::Pick(1)).await;
+    room.chat.hold.store(false, Ordering::SeqCst);
+    barrier(room, "early-done").await;
+    room.chat.id_of("hold-1").await
+}
+
+#[tokio::test]
+async fn number_sent_before_the_list_picks_nothing() {
+    let room = TestRoom::hanging().await;
+    let alice = moderator("alice");
+    let command = Command::PlayNow("song".into());
+    let list = number_before_the_list(&room, &alice, command).await;
+    assert!(!room.chat.has_reply("early"));
+    assert_eq!(room.chat.edits(), []);
+    assert_eq!(joins(&room), 0);
+
+    room.send("n1", &alice, Command::Pick(1)).await;
+    assert_eq!(added(&room.chat.edit_of(&list).await).0, "song-1");
+}
+
+#[tokio::test]
+async fn number_for_the_older_list_does_not_pick_from_the_newer() {
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    let older = search_play(&room, "e1", &alice, "older").await;
+    let command = Command::Play("newer".into());
+    let newer = number_before_the_list(&room, &alice, command).await;
+    assert_eq!(room.chat.edits(), [Said::Edit(older, expired())]);
+    assert_eq!(joins(&room), 0);
+
+    room.send("n1", &alice, Command::Pick(1)).await;
+    assert_eq!(added(&room.chat.edit_of(&newer).await).0, "newer-1");
 }
 
 #[tokio::test]
