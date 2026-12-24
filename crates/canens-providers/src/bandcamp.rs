@@ -22,6 +22,15 @@ use crate::{Item, Provider, ProviderError, ProviderHealth, ResolveLimits, Resolv
 /// Upper bound of a page.
 const MAX_PAGE: usize = 4 * 1024 * 1024;
 
+/// Upper bound of the page data, before decoding.
+const MAX_DATA: usize = 1024 * 1024;
+
+/// Entries of an album that are looked at; the rest counts as truncated.
+const MAX_ENTRIES: usize = 1000;
+
+/// Characters kept of the artist of a page, which every entry can copy.
+const MAX_ARTIST: usize = 500;
+
 /// Upper bound of a character reference, from after `&` to its `;`.
 const MAX_REFERENCE: usize = 10;
 
@@ -96,6 +105,7 @@ impl Bandcamp {
         }
         let text = String::from_utf8_lossy(&body);
         match attribute(&text) {
+            Some(data) if data.len() > MAX_DATA => Err(unavailable(UNREADABLE)),
             Some(data) => serde_json::from_str(&decode(data)).map_err(|_| unavailable(UNREADABLE)),
             None if text.contains(BOT_CHECK_TITLE) => Err(unavailable(NOT_LET_IN)),
             None => Err(unavailable(UNREADABLE)),
@@ -111,13 +121,20 @@ impl Bandcamp {
         let release = self.read(&page).await?;
         let (title, silent, count) = match release.item_type {
             ItemType::Track => (None, SILENT_TRACK, 1),
-            ItemType::Album => (release.current.title, SILENT_ALBUM, usize::MAX),
+            ItemType::Album => (release.current.title, SILENT_ALBUM, MAX_ENTRIES),
+        };
+        let page_artist: Option<String> = release
+            .artist
+            .map(|artist| artist.chars().take(MAX_ARTIST).collect());
+        let unseen = match release.item_type {
+            ItemType::Track => 0,
+            ItemType::Album => release.trackinfo.len().saturating_sub(MAX_ENTRIES),
         };
         let mut resolved = Resolved {
             title,
             items: Vec::new(),
             skipped_too_long: 0,
-            truncated: 0,
+            truncated: unseen,
         };
         let mut playable = false;
         let mut ready = 0;
@@ -126,7 +143,7 @@ impl Bandcamp {
             capped |= entry.is_capped();
             let duration = entry.duration();
             let id = entry.id().filter(|_| entry.audio().is_some());
-            let artist = entry.artist.or_else(|| release.artist.clone());
+            let artist = entry.artist.or_else(|| page_artist.clone());
             let Some(id) = id else {
                 resolved.items.push(Item::Unresolved {
                     title: entry.title.unwrap_or_default(),

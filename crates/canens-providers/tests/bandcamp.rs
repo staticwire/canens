@@ -24,6 +24,7 @@ use url::Url;
 const TRACK: &str = "https://artist.bandcamp.com/track/intro";
 const ALBUM: &str = "https://artist.bandcamp.com/album/first";
 const MAX_PAGE: usize = 4 * 1024 * 1024;
+const MAX_DATA: usize = 1024 * 1024;
 
 const REFUSED: &str = "only tracks and albums can be played from Bandcamp";
 const SILENT_TRACK: &str = "this track cannot be streamed on Bandcamp";
@@ -736,6 +737,35 @@ async fn pages_are_read_up_to_the_limit() {
     assert_eq!(only_track(full, TRACK).await, track(7, TRACK));
     body.push(b' ');
     assert_failure((code, headers, body), &unavailable(UNREADABLE)).await;
+}
+
+#[tokio::test]
+async fn page_data_is_read_up_to_its_own_limit() {
+    let data = release("track", &[entry(7, "intro")])
+        .to_string()
+        .replace('"', "&quot;");
+    let reply = |size: usize| {
+        let padding = " ".repeat(size - data.len());
+        html(format!("<p data-tralbum=\"{data}{padding}\">"))
+    };
+    assert_eq!(only_track(reply(MAX_DATA), TRACK).await, track(7, TRACK));
+    assert_failure(reply(MAX_DATA + 1), &unavailable(UNREADABLE)).await;
+}
+
+#[tokio::test]
+async fn huge_albums_and_artist_names_are_cut() {
+    let mut entries = vec![entry(1, "first")];
+    entries.resize(1002, json!({ "title": "x" }));
+    let mut album = release("album", &entries);
+    album["artist"] = json!("\u{e9}".repeat(501));
+    let resolved = resolve_one(page(&album), ALBUM).await.unwrap();
+    assert_eq!((resolved.items.len(), resolved.truncated), (1000, 2));
+    let artist = Some("\u{e9}".repeat(500));
+    let Item::Ready(first) = &resolved.items[0] else {
+        panic!("expected a ready track");
+    };
+    assert_eq!(first.artist, artist);
+    assert!(matches!(&resolved.items[999], Item::Unresolved { artist: a, .. } if *a == artist));
 }
 
 #[tokio::test]
