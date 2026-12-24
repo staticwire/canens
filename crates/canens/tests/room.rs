@@ -1461,28 +1461,94 @@ async fn play_after_leaving_goes_on_with_the_old_track() {
     assert_eq!(queue_total(&room, "e4").await, 1);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn playnow_after_leaving_does_not_sound_the_old_track() {
-    let room = TestRoom::start().await;
+/// Skips to `b-short` outside a call and sends `command`, whose link waits at
+/// the gate, as `e5`. Returns with the skipped-to track loaded and silent.
+async fn come_back_with(room: &TestRoom, command: Command) {
     let moderator = moderator("mod");
     room.play("e1", &moderator, "a").await;
-    room.play("e2", &moderator, "b").await;
+    room.play("e2", &moderator, "b-short").await;
     room.playing("p1", "a").await;
-    leave_at(&room, "e3").await;
+    leave_at(room, "e3").await;
     assert_eq!(
         room.ask("e4", &moderator, Command::Skip(None)).await,
         Reply::Done
     );
-    room.send("e5", &moderator, Command::PlayNow(link("/slow/c")))
-        .await;
-    // The announcement proves that the driver holds the first frame of the
-    // old track.
-    room.chat.now_playing("b").await;
+    room.send("e5", &moderator, command).await;
+    // Nothing tells that the driver holds the first frame. This track is
+    // served whole, so the frame is there long before.
+    tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(room.session().frames(), 0);
+    assert!(!room.chat.has_reply("e5"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn playnow_after_leaving_does_not_sound_the_old_track() {
+    let room = TestRoom::start().await;
+    come_back_with(&room, Command::PlayNow(link("/slow/c"))).await;
     room.gate.send_replace(true);
     let reply = room.chat.reply_to("e5").await;
     assert!(matches!(reply, Reply::Added { count: 1, .. }), "{reply:?}");
     room.playing("p2", "c").await;
+    // The reply names c, and the track it replaced never played.
+    assert_eq!(room.chat.announced(), [""; 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn old_track_is_announced_once_it_goes_on() {
+    let room = TestRoom::start().await;
+    come_back_with(&room, Command::Play(link("/slow/c"))).await;
+    assert_eq!(room.chat.announced(), [""; 0]);
+    room.gate.send_replace(true);
+    room.playing("p2", "b-short").await;
+    assert_eq!(room.chat.announced(), ["b-short"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_track_is_not_announced_outside_the_call() {
+    let room = TestRoom::start().await;
+    come_back_with(&room, Command::PlayNow(link("/slow/c"))).await;
+    let moderator = moderator("mod");
+    for (event, command) in [
+        ("e6", Command::Volume(Some(50))),
+        ("e7", Command::Leave),
+        ("e8", Command::Volume(Some(60))),
+    ] {
+        assert_eq!(room.ask(event, &moderator, command).await, Reply::Done);
+        assert_eq!(room.chat.announced(), [""; 0], "after {event}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn silent_track_is_announced_when_the_next_join_plays_it() {
+    let room = TestRoom::start().await;
+    come_back_with(&room, Command::PlayNow(link("/slow/c"))).await;
+    for (event, command) in [("e6", Command::Leave), ("e7", Command::Join)] {
+        assert_eq!(
+            room.ask(event, &moderator("mod"), command).await,
+            Reply::Done
+        );
+    }
+    room.playing("p2", "b-short").await;
+    assert_eq!(room.chat.announced(), ["b-short"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn old_track_started_again_is_announced_once() {
+    let room = TestRoom::start().await;
+    come_back_with(&room, Command::PlayNow(link("/slow/c"))).await;
+    for (event, command) in [
+        ("e6", Command::Leave),
+        ("e7", Command::Previous),
+        ("e8", Command::Skip(None)),
+        ("e9", Command::Join),
+    ] {
+        assert_eq!(
+            room.ask(event, &moderator("mod"), command).await,
+            Reply::Done
+        );
+    }
+    room.playing("p2", "b-short").await;
+    assert_eq!(room.chat.announced(), ["b-short"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

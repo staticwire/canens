@@ -50,6 +50,8 @@ pub(super) struct RoomActor {
     /// The command that made the bot join, until something plays. Its result
     /// continues the queue.
     pub(super) joined_by: Option<String>,
+    /// An entry that loaded while `joined_by` was set, announced once it plays.
+    held: Option<EntryId>,
     pub(super) call: Option<Call>,
     pub(super) resolver: Resolver,
     /// Bumped by `stop` and `leave`; resolve results of an older generation
@@ -100,6 +102,7 @@ impl RoomActor {
             icy: None,
             told: None,
             joined_by: None,
+            held: None,
             call: None,
             resolver,
             generation: 0,
@@ -181,6 +184,11 @@ impl RoomActor {
             self.joined_by = None;
         }
         self.carry_out(effects).await;
+        if self.busy()
+            && let Some(id) = self.held.take()
+        {
+            self.announce(PlayerNotice::NowPlaying(id)).await;
+        }
         Ok(())
     }
 
@@ -194,6 +202,7 @@ impl RoomActor {
             .any(|e| matches!(e, PlayerEffect::Start { .. }))
         {
             self.told = None;
+            self.held = None;
         }
         if let Some(call) = &self.call {
             call.driver.apply(effects);
@@ -208,6 +217,10 @@ impl RoomActor {
     async fn announce(&mut self, notice: PlayerNotice) {
         let reply = match notice {
             PlayerNotice::NowPlaying(id) => {
+                if self.joined_by.is_some() {
+                    self.held = Some(id);
+                    return;
+                }
                 if self.told.take() == Some(id) {
                     return;
                 }
