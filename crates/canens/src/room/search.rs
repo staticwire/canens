@@ -247,14 +247,16 @@ mod tests {
                 closed_rx,
             ));
             for key in [ONE, TWO] {
-                assert_eq!(seen.recv().await.unwrap(), key);
+                let next = tokio::time::timeout(Duration::from_secs(5), seen.recv());
+                assert_eq!(next.await.unwrap().unwrap(), key);
             }
             if list_closes {
                 closed.send(()).unwrap();
             } else {
                 drop(closed);
             }
-            task.await.unwrap();
+            let ended = tokio::time::timeout(Duration::from_secs(5), task);
+            ended.await.unwrap().unwrap();
             let mut ids = Vec::new();
             while let Some(id) = seen.recv().await {
                 ids.push(id);
