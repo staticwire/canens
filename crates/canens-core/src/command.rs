@@ -19,6 +19,9 @@ pub enum Command {
     PlayNext(String),
     /// Start a track or playlist right away.
     PlayNow(String),
+    /// Pick a search result by its number (1-based), sent without the prefix.
+    /// [`parse`] never returns it.
+    Pick(usize),
     /// Pause playback.
     Pause,
     /// Resume playback.
@@ -256,7 +259,7 @@ pub struct CommandInfo {
     pub name: &'static str,
     /// Accepted short forms.
     pub aliases: &'static [&'static str],
-    /// Arguments, for example `<url or query>`.
+    /// Arguments, for example `<link or search>`.
     pub usage: &'static str,
     /// One-line description.
     pub summary: &'static str,
@@ -285,21 +288,21 @@ pub const COMMANDS: &[CommandInfo] = &[
     info(
         "play",
         &["p"],
-        "<url or query>",
+        "<link or search>",
         "add to the end of the queue",
         "queue.add",
     ),
     info(
         "playnext",
         &["insert"],
-        "<url or query>",
+        "<link or search>",
         "add to the front of the queue",
         "queue.manage_all",
     ),
     info(
         "playnow",
         &[],
-        "<url or query>",
+        "<link or search>",
         "start right away",
         "queue.manage_all",
     ),
@@ -571,7 +574,7 @@ pub fn required(cmd: &Command, queue: &Queue, _actor: &UserId) -> Result<Need, Q
             .ok_or(QueueError::Empty)
     };
     Ok(match cmd {
-        Command::Play(_) | Command::Load(_) => Need::Perm(Permission::QueueAdd),
+        Command::Play(_) | Command::Pick(_) | Command::Load(_) => Need::Perm(Permission::QueueAdd),
         Command::PlayNext(_)
         | Command::PlayNow(_)
         | Command::Shuffle
@@ -1097,6 +1100,7 @@ mod tests {
             perm(&Command::Load("x".into())),
             Need::Perm(Permission::QueueAdd)
         );
+        assert_eq!(perm(&Command::Pick(1)), Need::Perm(Permission::QueueAdd));
         assert_eq!(
             perm(&Command::Repeat(Repeat::Off)),
             Need::Perm(Permission::PlaybackControl)

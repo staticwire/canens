@@ -14,10 +14,14 @@ use canens_core::{
 use canens_providers::ResolveLimits;
 use canens_store::StoreError;
 use tokio::sync::mpsc::error::TrySendError;
+use tokio::time::Instant;
 
 use super::actor::RoomActor;
 use super::ports::RulesWriteError;
-use super::resolver::{Job, NOT_A_LINK, Placement, Request, TOO_MANY_JOBS, parse_link};
+use super::resolver::{Job, Placement, Request, TOO_MANY_JOBS, parse_link};
+
+/// Longest text of a search, in characters.
+const MAX_SEARCH_CHARS: usize = 200;
 
 /// The commands that show or change the queue.
 enum QueueOp {
@@ -75,7 +79,14 @@ impl RoomActor {
         rules: &RoomRules,
         command: Command,
         private: bool,
+        received: Instant,
     ) {
+        if let Command::Pick(number) = command
+            && !self.offers(&actor.user, number, received)
+        {
+            tracing::debug!(room = %self.room.as_str(), "ignored a number that picks nothing");
+            return;
+        }
         let need = match required(&command, &self.queue, &actor.user) {
             Ok(need) => need,
             Err(e) => {
@@ -121,6 +132,7 @@ impl RoomActor {
                     .play(event_id, actor, rules, Placement::Now, input)
                     .await;
             }
+            Command::Pick(number) => return self.pick(event_id, actor, rules, number).await,
             Command::Load(name) => {
                 let request = Request::Playlist {
                     owner: actor.user.clone(),
@@ -293,7 +305,7 @@ impl RoomActor {
         }
     }
 
-    /// Queues one link.
+    /// Queues one link, or searches when the input is no link.
     async fn play(
         &mut self,
         event_id: &str,
@@ -302,23 +314,38 @@ impl RoomActor {
         placement: Placement,
         input: String,
     ) -> Option<Reply> {
-        self.enqueue(event_id, actor, rules, placement, Request::Link(input))
+        let request = if let Some(url) = parse_link(&input) {
+            Request::Link(url)
+        } else if input.contains("://") {
+            let text = "only http and https links can be played";
+            return Some(Reply::Failed(text.to_owned()));
+        } else if input.chars().count() > MAX_SEARCH_CHARS {
+            return Some(Reply::Failed("the search text is too long".to_owned()));
+        } else {
+            Request::Search(input)
+        };
+        self.enqueue(event_id, actor, rules, placement, request)
             .await
     }
 
-    /// Joins the call for a command that needs one. The bot is in the call
-    /// already or the actor may make it join.
-    async fn join_for(&mut self, actor: &Actor, rules: &RoomRules) -> Result<bool, String> {
-        if !self.in_call() {
-            check(actor, &Need::Perm(Permission::SessionJoin), rules)
-                .map_err(|denied| denied.to_string())?;
+    /// Checks that the bot is in the call already or the actor may make it join.
+    fn may_join(&self, actor: &Actor, rules: &RoomRules) -> Result<(), String> {
+        if self.in_call() {
+            return Ok(());
         }
+        check(actor, &Need::Perm(Permission::SessionJoin), rules)
+            .map_err(|denied| denied.to_string())
+    }
+
+    /// Joins the call for a command that needs one.
+    async fn join_for(&mut self, actor: &Actor, rules: &RoomRules) -> Result<bool, String> {
+        self.may_join(actor, rules)?;
         self.ensure_call().await
     }
 
-    /// Hands a link or playlist to the resolver; the reply follows when it
-    /// is resolved.
-    async fn enqueue(
+    /// Hands a request to the resolver; the answer follows when it is done.
+    /// Everything but a search brings the bot into the call.
+    pub(super) async fn enqueue(
         &mut self,
         event_id: &str,
         actor: &Actor,
@@ -326,13 +353,12 @@ impl RoomActor {
         placement: Placement,
         request: Request,
     ) -> Option<Reply> {
-        // Refuse what is no link before joining a call for it.
-        if let Request::Link(input) = &request
-            && parse_link(input).is_none()
-        {
-            return Some(Reply::Failed(NOT_A_LINK.to_owned()));
-        }
-        match self.join_for(actor, rules).await {
+        let joined = if matches!(request, Request::Search(_)) {
+            self.may_join(actor, rules).map(|()| false)
+        } else {
+            self.join_for(actor, rules).await
+        };
+        match joined {
             Ok(true) => self.joined_by = Some(event_id.to_owned()),
             Ok(false) => {}
             Err(e) => return Some(Reply::Failed(e)),

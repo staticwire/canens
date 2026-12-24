@@ -9,9 +9,14 @@ use canens_core::{PERMS_EVENT_TYPE, RoomKey, RoomRules, UserId};
 use matrix_sdk::ruma::events::Mentions;
 use matrix_sdk::ruma::events::reaction::ReactionEventContent;
 use matrix_sdk::ruma::events::relation::{Annotation, InReplyTo, Reply};
-use matrix_sdk::ruma::events::room::message::{Relation, RoomMessageEventContent};
-use matrix_sdk::ruma::{EventId, OwnedEventId, OwnedRoomId, RoomId};
+use matrix_sdk::ruma::events::room::message::{
+    Relation, ReplacementMetadata, RoomMessageEventContent,
+};
+use matrix_sdk::ruma::{
+    EventId, OwnedEventId, OwnedRoomId, OwnedTransactionId, RoomId, TransactionId,
+};
 use matrix_sdk::{Client, Room};
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::inbound::is_private;
@@ -54,6 +59,34 @@ pub fn notice_content(
     Some(content)
 }
 
+/// Adds an empty list of link previews (MSC4095), so clients show none.
+fn without_previews(content: &RoomMessageEventContent) -> Result<Value, MatrixError> {
+    let mut content = serde_json::to_value(content).map_err(sdk_err)?;
+    // Clients read an edited message from its new content.
+    if let Some(new_content) = content.get_mut("m.new_content") {
+        new_content["m.url_previews"] = json!([]);
+    }
+    content["m.url_previews"] = json!([]);
+    Ok(content)
+}
+
+/// Sends `content`, built from `r`, and returns the ID of the event.
+async fn send(
+    room: &Room,
+    r: &Rendered,
+    content: RoomMessageEventContent,
+    transaction_id: OwnedTransactionId,
+) -> Result<OwnedEventId, MatrixError> {
+    let sent = if r.no_previews {
+        room.send_raw("m.room.message", without_previews(&content)?)
+            .with_transaction_id(&transaction_id)
+            .await
+    } else {
+        room.send(content).with_transaction_id(transaction_id).await
+    };
+    Ok(sent.map_err(sdk_err)?.response.event_id)
+}
+
 impl Outbox {
     /// Creates an outbox on top of a logged-in client.
     #[must_use]
@@ -72,18 +105,21 @@ impl Outbox {
     }
 
     /// Answers the command event `to_event`: a reaction and/or a notice reply.
+    /// Returns the event ID of the notice, `None` when the reply has no text.
     pub async fn reply(
         &self,
         room: &RoomKey,
         to_event: &str,
         r: &Rendered,
-    ) -> Result<(), MatrixError> {
+    ) -> Result<Option<String>, MatrixError> {
         let room = self.room(room)?;
         let event_id = EventId::parse(to_event).map_err(sdk_err)?;
         // Attempt both; a failed reaction must not suppress the text.
         let text = match notice_content(r, Some(event_id.clone())) {
-            Some(content) => room.send(content).await.map(drop).map_err(sdk_err),
-            None => Ok(()),
+            Some(content) => send(&room, r, content, TransactionId::new())
+                .await
+                .map(|id| Some(id.to_string())),
+            None => Ok(None),
         };
         let reaction = match r.reaction {
             Some(emoji) => {
@@ -95,7 +131,25 @@ impl Outbox {
             }
             None => Ok(()),
         };
-        text.and(reaction)
+        let id = text?;
+        reaction.map(|()| id)
+    }
+
+    /// Replaces the text of the earlier message `event_id` of the bot; a
+    /// reaction in `r` is not sent.
+    pub async fn edit(
+        &self,
+        room: &RoomKey,
+        event_id: &str,
+        r: &Rendered,
+    ) -> Result<(), MatrixError> {
+        let room = self.room(room)?;
+        let event_id = EventId::parse(event_id).map_err(sdk_err)?;
+        if let Some(content) = notice_content(r, None) {
+            let edit = content.make_replacement(ReplacementMetadata::new(event_id, None));
+            send(&room, r, edit, TransactionId::new()).await?;
+        }
+        Ok(())
     }
 
     /// Whether nobody but the bot and one user can read `room`, now or later.
@@ -107,7 +161,7 @@ impl Outbox {
     pub async fn notice(&self, room: &RoomKey, r: &Rendered) -> Result<(), MatrixError> {
         let room = self.room(room)?;
         if let Some(content) = notice_content(r, None) {
-            room.send(content).await.map_err(sdk_err)?;
+            send(&room, r, content, TransactionId::new()).await?;
         }
         Ok(())
     }
@@ -122,10 +176,7 @@ impl Outbox {
     ) -> Result<(), MatrixError> {
         let room = self.room(room)?;
         if let Some(content) = notice_content(r, None) {
-            room.send(content)
-                .with_transaction_id(transaction_id.into())
-                .await
-                .map_err(sdk_err)?;
+            send(&room, r, content, transaction_id.into()).await?;
         }
         Ok(())
     }
@@ -165,7 +216,7 @@ mod tests {
         let r = Rendered {
             plain: Some("@room hi".into()),
             html: Some("@room hi".into()),
-            reaction: None,
+            ..Rendered::default()
         };
         let id = EventId::parse("$abc:example.org").unwrap();
         let c = notice_content(&r, Some(id)).unwrap();

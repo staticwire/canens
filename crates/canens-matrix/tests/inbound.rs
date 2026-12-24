@@ -4,6 +4,7 @@
 
 #![allow(clippy::expect_used)]
 
+use canens_core::command::ParseError;
 use canens_core::{Command, RoomRules, UserId};
 use canens_matrix::{
     InboundFilter, addressed, power_level, power_level_with_creators, rules_from_json,
@@ -194,4 +195,42 @@ fn creator_of_v11_room_without_power_levels_has_100() {
         power_level_with_creators(Some(&pl), Some(&create), Some(&owner), &owner),
         75
     );
+}
+
+#[test]
+fn number_alone_picks_a_search_result() {
+    let read = |body: &str, prefix: &str| {
+        let alice = uid("@alice:example.org");
+        addressed(
+            body,
+            true,
+            false,
+            &alice,
+            2_000,
+            false,
+            None,
+            prefix,
+            &filter(),
+        )
+    };
+    for (body, number) in [("1", 1), ("9", 9), (" 2\n", 2)] {
+        assert_eq!(read(body, "!"), Some(Ok(Command::Pick(number))), "{body:?}");
+    }
+    for body in [
+        "0", "10", "12", "1 2", "2.", "-1", "2 please", "\u{662}", "",
+    ] {
+        assert_eq!(read(body, "!"), None, "{body:?}");
+    }
+    assert_eq!(read("2", "2"), Some(Err(ParseError::Empty)));
+    assert!(matches!(read("!2", "!"), Some(Err(ParseError::Unknown(_)))));
+}
+
+#[test]
+fn number_is_ignored_where_a_command_is() {
+    let alice = "@alice:example.org";
+    assert!(run("2", true, false, alice, 2_000, false));
+    assert!(!run("2", false, false, alice, 2_000, false));
+    assert!(!run("2", true, true, alice, 2_000, false));
+    assert!(!run("2", true, false, alice, 999, false));
+    assert!(!run("2", true, false, "@canens:example.org", 2_000, false));
 }

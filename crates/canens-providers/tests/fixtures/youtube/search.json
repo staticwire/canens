@@ -1,0 +1,67 @@
+{
+  "_type": "playlist",
+  "id": "example song",
+  "title": "example song",
+  "webpage_url": "ytsearch3:example song",
+  "original_url": "ytsearch3:example song",
+  "extractor": "youtube:search",
+  "extractor_key": "YoutubeSearch",
+  "playlist_count": 5,
+  "entries": [
+    {
+      "_type": "url",
+      "ie_key": "Youtube",
+      "id": "exampleId01",
+      "url": "https://www.youtube.com/watch?v=exampleId01",
+      "title": "Example Song",
+      "duration": 212.0,
+      "channel": "Example Channel",
+      "uploader": "Example Channel",
+      "live_status": null
+    },
+    {
+      "_type": "url",
+      "ie_key": "Youtube",
+      "id": "exampleLiv1",
+      "url": "https://www.youtube.com/watch?v=exampleLiv1",
+      "title": "Example Radio",
+      "duration": null,
+      "channel": "Radio Channel",
+      "uploader": "Radio Channel",
+      "live_status": "is_live"
+    },
+    {
+      "_type": "url",
+      "ie_key": "Youtube",
+      "id": "exampleUpc1",
+      "url": "https://www.youtube.com/watch?v=exampleUpc1",
+      "title": "Example Premiere",
+      "duration": null,
+      "channel": "Example Channel",
+      "uploader": "Example Channel",
+      "live_status": "is_upcoming"
+    },
+    {
+      "_type": "url",
+      "ie_key": "Youtube",
+      "id": "exampleId02",
+      "url": "https://www.youtube.com/watch?v=exampleId02",
+      "title": "Example Song (Cover)",
+      "duration": 185.0,
+      "channel": "Cover Channel",
+      "uploader": "Cover Channel",
+      "live_status": null
+    },
+    {
+      "_type": "url",
+      "ie_key": "Youtube",
+      "id": "exampleId03",
+      "url": "https://www.youtube.com/watch?v=exampleId03",
+      "title": "Example Song (Live 1999)",
+      "duration": 301.0,
+      "channel": "Example Channel",
+      "uploader": "Example Channel",
+      "live_status": "was_live"
+    }
+  ]
+}

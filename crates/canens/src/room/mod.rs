@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Room actors: one task per room runs its commands, queue, player, link
-//! resolver and audio driver.
+//! resolver, search lists and audio driver.
 
 mod actor;
 mod commands;
@@ -10,12 +10,14 @@ mod persist;
 pub mod ports;
 mod resolver;
 pub mod router;
+mod search;
 mod voice;
 
 use canens_core::{Actor, Command, RoomKey, RoomRules, RoomSettings};
 use canens_store::RoomState;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 pub use matrix_chat::MatrixChat;
 pub use ports::{Chat, PlaybackSettings, RoomDeps, RoomMetrics, RulesWriteError};
@@ -52,6 +54,8 @@ pub enum RoomMsg {
         command: Command,
         /// Nobody but the bot and the sender can read the room, now or later.
         private: bool,
+        /// When the bot got it.
+        received: Instant,
     },
     /// Leave the call and stop the actor.
     Shutdown,

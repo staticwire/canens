@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The resolver of one room: turns links and saved playlists into tracks.
+//! The resolver of one room: turns links and saved playlists into tracks and
+//! runs searches.
 //!
 //! One task per room takes requests in order and answers them in the same
 //! order, so tracks land in the queue in the order of the commands, while
@@ -16,11 +17,15 @@ use url::Url;
 
 /// Shown when a link yields no playable track.
 pub const NOTHING_PLAYABLE: &str = "nothing playable was found at this link";
-/// Shown when the input is not a link.
-pub(super) const NOT_A_LINK: &str = "send a link to play; search is not supported yet";
 
 /// Jobs waiting for the resolver of one room before new ones are refused.
 pub(super) const JOB_QUEUE_CAPACITY: usize = 32;
+
+/// Results that a list shows at most.
+const RESULTS_SHOWN: usize = 5;
+
+/// Results asked for, so that enough are left without those that are too long.
+const RESULTS_ASKED: usize = 10;
 
 /// Shown when the resolver has too many jobs waiting.
 pub(super) const TOO_MANY_JOBS: &str = "too many links are waiting; try again shortly";
@@ -46,8 +51,12 @@ pub(crate) enum Placement {
 /// What to resolve.
 #[derive(Debug, Clone)]
 pub(crate) enum Request {
-    /// A user-supplied link or text.
-    Link(String),
+    /// A user-supplied link.
+    Link(Url),
+    /// The text of a search.
+    Search(String),
+    /// A result picked from the message `list`.
+    Found { list: String, track: TrackRef },
     /// A saved playlist of `owner`.
     Playlist { owner: UserId, name: String },
 }
@@ -76,6 +85,15 @@ pub(crate) struct Batch {
     pub reason: Option<DropReason>,
 }
 
+/// What a [`Job`] gave, or a reason safe to show to users.
+#[derive(Debug)]
+pub(crate) enum Answer {
+    /// Tracks to queue.
+    Tracks(Result<Batch, String>),
+    /// Search results to show.
+    Results(Result<Vec<TrackRef>, String>),
+}
+
 /// The answer to a [`Job`].
 #[derive(Debug)]
 pub(crate) struct Done {
@@ -84,8 +102,9 @@ pub(crate) struct Done {
     pub event_id: String,
     pub user: UserId,
     pub placement: Placement,
-    /// The tracks, or a reason safe to show to users.
-    pub result: Result<Batch, String>,
+    /// The list that the answer replaces; `None` for a reply to the command.
+    pub list: Option<String>,
+    pub answer: Answer,
 }
 
 /// The resolver task; dropping this aborts it.
@@ -109,18 +128,36 @@ impl Resolver {
         let (done_tx, done) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
             while let Some(job) = job_rx.recv().await {
-                let result = match &job.request {
-                    Request::Link(input) => resolve_link(&registry, input, &job.limits).await,
-                    Request::Playlist { owner, name } => load_playlist(&store, owner, name).await,
+                let mut picked_from = None;
+                let answer = match job.request {
+                    Request::Link(url) => {
+                        Answer::Tracks(resolve_link(&registry, &url, &job.limits).await)
+                    }
+                    Request::Search(text) => {
+                        Answer::Results(search(&registry, &text, &job.limits).await)
+                    }
+                    Request::Found { list, track } => {
+                        picked_from = Some(list);
+                        Answer::Tracks(Ok(Batch {
+                            playlist: None,
+                            tracks: vec![track],
+                            dropped: 0,
+                            reason: None,
+                        }))
+                    }
+                    Request::Playlist { owner, name } => {
+                        Answer::Tracks(load_playlist(&store, &owner, &name).await)
+                    }
                 };
-                let answer = Done {
+                let done = Done {
                     generation: job.generation,
                     event_id: job.event_id,
                     user: job.user,
                     placement: job.placement,
-                    result,
+                    list: picked_from,
+                    answer,
                 };
-                if done_tx.send(answer).is_err() {
+                if done_tx.send(done).is_err() {
                     break;
                 }
             }
@@ -142,12 +179,11 @@ fn provider_failure(e: &ProviderError) -> String {
 
 async fn resolve_link(
     registry: &Registry,
-    input: &str,
+    url: &Url,
     limits: &ResolveLimits,
 ) -> Result<Batch, String> {
-    let url = parse_link(input).ok_or_else(|| NOT_A_LINK.to_owned())?;
     let resolved = registry
-        .resolve(&url, limits)
+        .resolve(url, limits)
         .await
         .map_err(|e| provider_failure(&e))?;
     let mut tracks = Vec::with_capacity(resolved.items.len());
@@ -174,6 +210,39 @@ async fn resolve_link(
         dropped: unresolved + resolved.skipped_too_long + resolved.truncated,
         reason,
     })
+}
+
+/// Finds the first tracks for `text` that are not too long.
+async fn search(
+    registry: &Registry,
+    text: &str,
+    limits: &ResolveLimits,
+) -> Result<Vec<TrackRef>, String> {
+    let mut tracks = registry
+        .search(text, RESULTS_ASKED)
+        .await
+        .or_else(|e| match e {
+            ProviderError::NotFound => Ok(Vec::new()),
+            ProviderError::Unsupported => {
+                Err("search is not available here; send a link".to_owned())
+            }
+            ProviderError::Internal(_) => {
+                tracing::warn!(error = %e, "a search failed");
+                Err("the search failed; try again later".to_owned())
+            }
+            _ => Err(e.to_string()),
+        })?;
+    if tracks.is_empty() {
+        return Err("nothing was found".to_owned());
+    }
+    if let Some(max) = limits.max_track_duration {
+        tracks.retain(|t| t.duration.is_none_or(|d| d <= max));
+    }
+    if tracks.is_empty() {
+        return Err("every result is longer than this room allows".to_owned());
+    }
+    tracks.truncate(RESULTS_SHOWN);
+    Ok(tracks)
 }
 
 async fn load_playlist(store: &Store, owner: &UserId, name: &str) -> Result<Batch, String> {

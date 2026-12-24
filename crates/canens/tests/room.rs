@@ -59,6 +59,10 @@ fn track(name: &str) -> TrackRef {
 /// Resolves `/t/<name>` to one track, `/slow/<name>` to one track once the
 /// gate opens, `/empty` to nothing and `/unresolved` to metadata only.
 /// `/never/<name>` stays unanswered.
+///
+/// Searches find tracks named `<query>-<number>`, or fail as the query says. A
+/// query that starts with `slow` waits for the gate, and the first five results
+/// of `long` and all of `epic` last an hour.
 #[derive(Debug)]
 struct TestProvider {
     gate: watch::Receiver<bool>,
@@ -109,6 +113,32 @@ impl Provider for TestProvider {
             skipped_too_long: 0,
             truncated: 0,
         })
+    }
+
+    async fn search(&self, query: &str, limit: usize) -> Result<Vec<TrackRef>, ProviderError> {
+        match query {
+            "nothing" => return Ok(Vec::new()),
+            "missing" => return Err(ProviderError::NotFound),
+            "unsupported" => return Err(ProviderError::Unsupported),
+            "broken" => return Err(ProviderError::Internal("secret".to_owned())),
+            "offline" => return Err(ProviderError::Unavailable("test fault".to_owned())),
+            _ => {}
+        }
+        if query.starts_with("slow") {
+            let mut gate = self.gate.clone();
+            gate.wait_for(|open| *open).await.unwrap();
+        }
+        let found = (1..=limit).map(|n| {
+            let track = track(&format!("{query}-{n}"));
+            let duration = match query {
+                "live" => None,
+                "epic" => Some(Duration::from_secs(3600)),
+                "long" if n <= 5 => Some(Duration::from_secs(3600)),
+                _ => track.duration,
+            };
+            TrackRef { duration, ..track }
+        });
+        Ok(found.collect())
     }
 
     async fn stream(&self, _track: &TrackRef) -> Result<StreamSpec, ProviderError> {
@@ -174,6 +204,8 @@ impl StreamSource for HangSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Said {
     Reply(String, Reply),
+    /// New text of an earlier message.
+    Edit(String, Reply),
     Notice(Reply),
     Rules(RoomRules),
 }
@@ -182,11 +214,15 @@ enum Said {
 #[derive(Debug, Default)]
 struct RecordingChat {
     log: Mutex<Vec<Said>>,
+    /// Number of replies so far; each one gets the next number as its ID.
+    replies: AtomicUsize,
     forbid_rules: AtomicBool,
     /// Whether somebody else can read the room by now.
     shared: AtomicBool,
     /// While set, replies to events named `hold...` do not return.
     hold: AtomicBool,
+    /// Whether such a reply has begun.
+    held: AtomicBool,
 }
 
 impl RecordingChat {
@@ -224,6 +260,38 @@ impl RecordingChat {
         self.log()
             .iter()
             .any(|s| matches!(s, Said::Reply(to, _) if to == event))
+    }
+
+    /// The ID of the reply to `event`, once it arrives.
+    async fn id_of(&self, event: &str) -> String {
+        let n = self
+            .wait_for(|log| {
+                log.iter()
+                    .filter_map(|s| match s {
+                        Said::Reply(to, _) => Some(to),
+                        _ => None,
+                    })
+                    .position(|to| to == event)
+            })
+            .await;
+        format!("$reply{}", n + 1)
+    }
+
+    /// The new text of the message `id`, once it is edited.
+    async fn edit_of(&self, id: &str) -> Reply {
+        self.wait_for(|log| {
+            log.iter().find_map(|s| match s {
+                Said::Edit(event, r) if event == id => Some(r.clone()),
+                _ => None,
+            })
+        })
+        .await
+    }
+
+    fn edits(&self) -> Vec<Said> {
+        let mut log = self.log();
+        log.retain(|s| matches!(s, Said::Edit(..)));
+        log
     }
 
     /// Titles of the tracks announced so far.
@@ -273,16 +341,27 @@ impl RecordingChat {
 
 #[async_trait]
 impl Chat for RecordingChat {
-    async fn reply(&self, _room: &RoomKey, to_event: &str, reply: Reply) {
+    async fn reply(&self, _room: &RoomKey, to_event: &str, reply: Reply) -> Option<String> {
         // Test fault: a reply to an event named `panic...` crashes the actor.
         assert!(!to_event.starts_with("panic"), "test fault");
         while to_event.starts_with("hold") && self.hold.load(Ordering::SeqCst) {
+            self.held.store(true, Ordering::SeqCst);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         self.log
             .lock()
             .unwrap()
             .push(Said::Reply(to_event.to_owned(), reply));
+        let n = self.replies.fetch_add(1, Ordering::SeqCst) + 1;
+        // Replies to events named `lost...` do not reach the homeserver.
+        (!to_event.starts_with("lost")).then(|| format!("$reply{n}"))
+    }
+
+    async fn edit(&self, _room: &RoomKey, event: &str, reply: Reply) {
+        self.log
+            .lock()
+            .unwrap()
+            .push(Said::Edit(event.to_owned(), reply));
     }
 
     async fn notice(&self, _room: &RoomKey, reply: Reply) {
@@ -538,6 +617,7 @@ impl TestRoom {
                 rules,
                 command,
                 private: false,
+                received: tokio::time::Instant::now(),
             })
             .await
             .unwrap();
@@ -559,6 +639,7 @@ impl TestRoom {
             rules: RoomRules::default(),
             command: Command::Login(Some(LoginService::Youtube)),
             private: true,
+            received: tokio::time::Instant::now(),
         };
         self.handle.tx.send(message).await.unwrap();
         self.chat.reply_to(event).await
@@ -1088,9 +1169,9 @@ async fn play_without_join_permission_does_not_join() {
 async fn not_a_link_is_refused_before_joining() {
     let room = TestRoom::start().await;
     let reply = room
-        .ask("e1", &member("alice"), Command::Play("some words".into()))
+        .ask("e1", &member("alice"), Command::Play("file:///a".into()))
         .await;
-    assert!(failed_with(&reply, "send a link"), "{reply:?}");
+    assert!(failed_with(&reply, "only http and https"), "{reply:?}");
     assert_eq!(room.voice.joins.load(Ordering::SeqCst), 0);
 }
 
@@ -2304,4 +2385,582 @@ async fn leaving_clears_was_playing() {
     tokio::task::yield_now().await;
     tokio::time::resume();
     saved_in(&room, "timed out", |s| !s.was_playing).await;
+}
+
+/// Searches for `words` as `event`; returns the ID of the list and its titles.
+async fn search(
+    room: &TestRoom,
+    event: &str,
+    actor: &Actor,
+    command: Command,
+) -> (String, Vec<String>) {
+    let reply = room.ask(event, actor, command).await;
+    let Reply::Results(tracks) = reply else {
+        panic!("unexpected reply {reply:?}");
+    };
+    let titles = tracks.into_iter().map(|t| t.title).collect();
+    (room.chat.id_of(event).await, titles)
+}
+
+/// Searches with `play` as `actor` and returns the ID of the list.
+async fn search_play(room: &TestRoom, event: &str, actor: &Actor, words: &str) -> String {
+    search(room, event, actor, Command::Play(words.to_owned()))
+        .await
+        .0
+}
+
+/// Sends a number that must stay without an answer.
+async fn ignored(room: &TestRoom, event: &str, actor: &Actor, rules: RoomRules, number: usize) {
+    let edits = room.chat.edits();
+    room.send_with(event, actor, rules, Command::Pick(number))
+        .await;
+    barrier(room, &format!("{event}-done")).await;
+    assert!(!room.chat.has_reply(event), "{event} was answered");
+    assert_eq!(room.chat.edits(), edits, "after {event}");
+}
+
+/// Room rules that deny `permission` to everyone.
+fn denying(permission: &str) -> RoomRules {
+    let args = ["deny", permission, "everyone"].map(str::to_owned);
+    let mut rules = RoomRules::default();
+    rules.apply(&canens_core::parse_perm_args(&args).unwrap());
+    rules
+}
+
+fn expired() -> Reply {
+    Reply::Notice("The search expired.".to_owned())
+}
+
+/// Title and position in an `Added` reply for one track.
+fn added(reply: &Reply) -> (String, Option<usize>) {
+    match reply {
+        Reply::Added {
+            first: Some(track),
+            count: 1,
+            position,
+            ..
+        } => (track.title.clone(), *position),
+        other => panic!("unexpected reply {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn picked_result_brings_the_bot_in_and_plays() {
+    let room = TestRoom::start().await;
+    let alice = member("alice");
+    let (list, titles) = search(&room, "e1", &alice, Command::Play("some words".into())).await;
+    let shown = [1, 2, 3, 4, 5].map(|n| format!("some words-{n}"));
+    assert_eq!(titles, shown);
+    assert_eq!(joins(&room), 0);
+
+    room.send("e2", &alice, Command::Pick(2)).await;
+    let answer = room.chat.edit_of(&list).await;
+    assert_eq!(added(&answer), ("some words-2".to_owned(), None));
+    assert_eq!(joins(&room), 1);
+    room.playing("p1", "some words-2").await;
+    assert_eq!(room.chat.announced(), [""; 0]);
+    assert!(!room.chat.has_reply("e2"));
+    assert_eq!(room.chat.edits().len(), 1);
+}
+
+#[tokio::test]
+async fn picked_result_goes_where_its_command_puts_it() {
+    let room = TestRoom::hanging().await;
+    let moderator = moderator("mod");
+    room.play("e1", &moderator, "a").await;
+    room.play("e2", &moderator, "b").await;
+
+    let (list, _) = search(&room, "e3", &moderator, Command::PlayNext("next".into())).await;
+    room.send("e4", &moderator, Command::Pick(1)).await;
+    let answer = room.chat.edit_of(&list).await;
+    assert_eq!(added(&answer), ("next-1".to_owned(), Some(1)));
+
+    let (list, _) = search(&room, "e5", &moderator, Command::PlayNow("now".into())).await;
+    room.send("e6", &moderator, Command::Pick(3)).await;
+    let answer = room.chat.edit_of(&list).await;
+    assert_eq!(added(&answer), ("now-3".to_owned(), None));
+    assert_eq!(room.current_title("e7").await.as_deref(), Some("now-3"));
+
+    let list = search_play(&room, "e8", &moderator, "last").await;
+    let waiting = queue_total(&room, "e9").await;
+    room.send("e10", &moderator, Command::Pick(5)).await;
+    let answer = room.chat.edit_of(&list).await;
+    assert_eq!(added(&answer), ("last-5".to_owned(), Some(waiting + 1)));
+}
+
+#[tokio::test]
+async fn number_that_names_no_result_of_its_sender_is_ignored() {
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    let admin = Actor {
+        is_bot_admin: true,
+        ..member("admin")
+    };
+    let open = RoomRules::default();
+    ignored(&room, "n1", &alice, open.clone(), 1).await;
+
+    let list = search_play(&room, "e1", &alice, "song").await;
+    ignored(&room, "n2", &member("bob"), open.clone(), 1).await;
+    ignored(&room, "n3", &member("bob"), denying("queue.add"), 1).await;
+    ignored(&room, "n4", &moderator("mod"), open.clone(), 1).await;
+    ignored(&room, "n5", &admin, open.clone(), 1).await;
+    ignored(&room, "n6", &alice, open.clone(), 6).await;
+    ignored(&room, "n7", &alice, open.clone(), 0).await;
+    assert_eq!(joins(&room), 0);
+
+    room.send("e2", &alice, Command::Pick(5)).await;
+    assert_eq!(added(&room.chat.edit_of(&list).await).0, "song-5");
+    ignored(&room, "n8", &alice, open, 1).await;
+    assert_eq!(queue_total(&room, "e3").await, 0);
+    assert_eq!(room.current_title("e4").await.as_deref(), Some("song-5"));
+}
+
+#[tokio::test]
+async fn second_number_is_ignored_while_the_first_is_queued() {
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    let list = search_play(&room, "e1", &alice, "song").await;
+    room.send("e2", &alice, Command::Play(link("/slow/a")))
+        .await;
+    room.send("e3", &alice, Command::Pick(1)).await;
+    ignored(&room, "n1", &alice, RoomRules::default(), 2).await;
+    room.gate.send_replace(true);
+    let answer = room.chat.edit_of(&list).await;
+    assert_eq!(added(&answer), ("song-1".to_owned(), Some(1)));
+    assert_eq!(queue_total(&room, "e4").await, 1);
+}
+
+#[tokio::test]
+async fn new_results_close_the_older_list_of_the_same_person() {
+    let room = TestRoom::hanging().await;
+    let (alice, bob) = (member("alice"), member("bob"));
+    let older = search_play(&room, "e1", &alice, "older").await;
+    search_play(&room, "e2", &bob, "other").await;
+
+    room.send("e3", &alice, Command::Play("slow words".into()))
+        .await;
+    barrier(&room, "b1").await;
+    assert_eq!(room.chat.edits(), []);
+
+    room.gate.send_replace(true);
+    let newer = room.chat.id_of("e3").await;
+    assert_eq!(room.chat.edit_of(&older).await, expired());
+    room.send("e4", &alice, Command::Pick(1)).await;
+    assert_eq!(added(&room.chat.edit_of(&newer).await).0, "slow words-1");
+    assert_eq!(room.chat.edits().len(), 2);
+}
+
+#[tokio::test]
+async fn search_without_results_leaves_the_older_list_open() {
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    let list = search_play(&room, "e1", &alice, "song").await;
+    for (event, words, text) in [
+        ("e2", "nothing", "nothing was found"),
+        ("e3", "missing", "nothing was found"),
+        (
+            "e4",
+            "unsupported",
+            "search is not available here; send a link",
+        ),
+        ("e5", "broken", "the search failed; try again later"),
+        ("e6", "offline", "the source is unavailable: test fault"),
+    ] {
+        let reply = room.ask(event, &alice, Command::Play(words.into())).await;
+        assert_eq!(reply, Reply::Failed(text.to_owned()));
+    }
+    assert_eq!(room.chat.edits(), []);
+    room.send("e7", &alice, Command::Pick(1)).await;
+    assert_eq!(added(&room.chat.edit_of(&list).await).0, "song-1");
+}
+
+#[tokio::test]
+async fn list_that_was_not_posted_is_not_open() {
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    let reply = room
+        .ask("lost-1", &alice, Command::Play("song".into()))
+        .await;
+    assert!(matches!(reply, Reply::Results(_)), "{reply:?}");
+    ignored(&room, "n1", &alice, RoomRules::default(), 1).await;
+    assert_eq!(joins(&room), 0);
+}
+
+#[tokio::test]
+async fn list_that_was_not_posted_leaves_the_older_one_open() {
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    let older = search_play(&room, "e1", &alice, "song").await;
+    let reply = room
+        .ask("lost-1", &alice, Command::Play("other".into()))
+        .await;
+    assert!(matches!(reply, Reply::Results(_)), "{reply:?}");
+    barrier(&room, "b1").await;
+    assert_eq!(room.chat.edits(), []);
+
+    room.send("n1", &alice, Command::Pick(1)).await;
+    assert_eq!(added(&room.chat.edit_of(&older).await).0, "song-1");
+}
+
+/// Searches with `command` and sends the number 1 before the list is posted.
+/// Returns the ID of the list.
+async fn number_before_the_list(room: &TestRoom, actor: &Actor, command: Command) -> String {
+    room.chat.hold.store(true, Ordering::SeqCst);
+    room.send("hold-1", actor, command).await;
+    tokio::time::timeout(WAIT, async {
+        while !room.chat.held.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    room.send("early", actor, Command::Pick(1)).await;
+    room.chat.hold.store(false, Ordering::SeqCst);
+    barrier(room, "early-done").await;
+    room.chat.id_of("hold-1").await
+}
+
+#[tokio::test]
+async fn number_sent_before_the_list_picks_nothing() {
+    let room = TestRoom::hanging().await;
+    let alice = moderator("alice");
+    let command = Command::PlayNow("song".into());
+    let list = number_before_the_list(&room, &alice, command).await;
+    assert!(!room.chat.has_reply("early"));
+    assert_eq!(room.chat.edits(), []);
+    assert_eq!(joins(&room), 0);
+
+    room.send("n1", &alice, Command::Pick(1)).await;
+    assert_eq!(added(&room.chat.edit_of(&list).await).0, "song-1");
+}
+
+#[tokio::test]
+async fn number_for_the_older_list_does_not_pick_from_the_newer() {
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    let older = search_play(&room, "e1", &alice, "older").await;
+    let command = Command::Play("newer".into());
+    let newer = number_before_the_list(&room, &alice, command).await;
+    assert_eq!(room.chat.edits(), [Said::Edit(older, expired())]);
+    assert_eq!(joins(&room), 0);
+
+    room.send("n1", &alice, Command::Pick(1)).await;
+    assert_eq!(added(&room.chat.edit_of(&newer).await).0, "newer-1");
+}
+
+#[tokio::test]
+async fn list_expires_after_two_minutes() {
+    let room = TestRoom::hanging().await;
+    let (alice, bob) = (member("alice"), member("bob"));
+    let first = search_play(&room, "e1", &alice, "song").await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let second = search_play(&room, "e2", &bob, "other").await;
+    tokio::time::advance(Duration::from_secs(58)).await;
+    barrier(&room, "b1").await;
+    assert_eq!(room.chat.edits(), []);
+
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert_eq!(room.chat.edit_of(&first).await, expired());
+    ignored(&room, "n1", &alice, RoomRules::default(), 1).await;
+    assert_eq!(room.chat.edits().len(), 1);
+
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert_eq!(room.chat.edit_of(&second).await, expired());
+    assert_eq!(room.chat.edits().len(), 2);
+}
+
+#[tokio::test]
+async fn number_that_waits_beats_the_deadline() {
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    let list = search_play(&room, "e1", &alice, "song").await;
+    room.chat.hold.store(true, Ordering::SeqCst);
+    room.send("hold-1", &alice, Command::NowPlaying).await;
+    room.send("e2", &alice, Command::Pick(1)).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(180)).await;
+    room.chat.hold.store(false, Ordering::SeqCst);
+    assert_eq!(added(&room.chat.edit_of(&list).await).0, "song-1");
+}
+
+#[tokio::test]
+async fn results_longer_than_the_room_allows_are_left_out() {
+    let room = TestRoom::with_limits(Limits {
+        max_track_duration: Some(Duration::from_secs(7200)),
+        ..Limits::default()
+    })
+    .await;
+    let alice = member("alice");
+    let (_, titles) = search(&room, "e1", &alice, Command::Play("long".into())).await;
+    assert_eq!(titles, [1, 2, 3, 4, 5].map(|n| format!("long-{n}")));
+
+    let limit = Command::Settings(Some("max_track_duration".into()), Some("10:00".into()));
+    assert_eq!(room.ask("e2", &moderator("mod"), limit).await, Reply::Done);
+    let (_, titles) = search(&room, "e3", &alice, Command::Play("long".into())).await;
+    assert_eq!(titles, [6, 7, 8, 9, 10].map(|n| format!("long-{n}")));
+    let reply = room.ask("e4", &alice, Command::Play("epic".into())).await;
+    let text = "every result is longer than this room allows";
+    assert_eq!(reply, Reply::Failed(text.to_owned()));
+
+    let limit = Command::Settings(Some("max_track_duration".into()), Some("60".into()));
+    assert_eq!(room.ask("e5", &moderator("mod"), limit).await, Reply::Done);
+    let (_, titles) = search(&room, "e6", &alice, Command::Play("live".into())).await;
+    assert_eq!(titles.len(), 5);
+}
+
+#[tokio::test]
+async fn text_that_cannot_be_searched_is_refused() {
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    let long = "é".repeat(201);
+    for (event, input, text) in [
+        (
+            "e1",
+            "ftp://example.org/a",
+            "only http and https links can be played",
+        ),
+        ("e2", "http://", "only http and https links can be played"),
+        ("e3", &long, "the search text is too long"),
+    ] {
+        let reply = room.ask(event, &alice, Command::Play(input.into())).await;
+        assert_eq!(reply, Reply::Failed(text.to_owned()));
+    }
+    search_play(&room, "e4", &alice, &"é".repeat(200)).await;
+    assert_eq!(joins(&room), 0);
+}
+
+#[tokio::test]
+async fn search_outside_a_call_needs_the_permission_to_join() {
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    let command = Command::Play("song".into());
+    room.send_with("e1", &alice, denying("session.join"), command.clone())
+        .await;
+    let reply = room.chat.reply_to("e1").await;
+    assert!(failed_with(&reply, "session.join"), "{reply:?}");
+
+    assert_eq!(room.ask("e2", &alice, Command::Join).await, Reply::Done);
+    room.send_with("e3", &alice, denying("session.join"), command)
+        .await;
+    let reply = room.chat.reply_to("e3").await;
+    assert!(matches!(reply, Reply::Results(_)), "{reply:?}");
+}
+
+#[tokio::test]
+async fn refused_number_leaves_the_list_open() {
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    let list = search_play(&room, "e1", &alice, "song").await;
+    for (event, permission) in [("e2", "queue.add"), ("e3", "session.join")] {
+        room.send_with(event, &alice, denying(permission), Command::Pick(1))
+            .await;
+        let reply = room.chat.reply_to(event).await;
+        assert!(failed_with(&reply, permission), "{reply:?}");
+    }
+    room.voice.inner.fail_next_join(VoiceError::Forbidden);
+    let reply = room.ask("e4", &alice, Command::Pick(1)).await;
+    assert!(failed_with(&reply, "power level"), "{reply:?}");
+    assert_eq!(room.chat.edits(), []);
+
+    assert_eq!(room.ask("e5", &alice, Command::Join).await, Reply::Done);
+    room.send("e6", &alice, Command::Pick(1)).await;
+    assert_eq!(added(&room.chat.edit_of(&list).await).0, "song-1");
+}
+
+#[tokio::test]
+async fn refused_number_keeps_the_deadline_of_the_list() {
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    let list = search_play(&room, "e1", &alice, "song").await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(100)).await;
+    room.voice.inner.fail_next_join(VoiceError::Forbidden);
+    let reply = room.ask("e2", &alice, Command::Pick(1)).await;
+    assert!(matches!(reply, Reply::Failed(_)), "{reply:?}");
+    tokio::time::advance(Duration::from_secs(21)).await;
+    barrier(&room, "b1").await;
+    assert_eq!(room.chat.edit_of(&list).await, expired());
+    assert_eq!(room.chat.edits().len(), 1);
+}
+
+#[tokio::test]
+async fn number_for_playnow_needs_its_permission_still() {
+    let room = TestRoom::hanging().await;
+    let command = Command::PlayNow("song".into());
+    let (list, _) = search(&room, "e1", &moderator("alice"), command).await;
+    let reply = room.ask("e2", &member("alice"), Command::Pick(1)).await;
+    assert!(failed_with(&reply, "queue.manage_all"), "{reply:?}");
+    room.send("e3", &moderator("alice"), Command::Pick(1)).await;
+    assert_eq!(added(&room.chat.edit_of(&list).await).0, "song-1");
+}
+
+#[tokio::test]
+async fn number_is_refused_while_too_many_links_wait() {
+    let room = TestRoom::hanging().await;
+    let alice = member("alice");
+    let list = search_play(&room, "e1", &alice, "song").await;
+    for i in 0..40 {
+        room.send(&format!("s{i}"), &alice, Command::Play(link("/slow/a")))
+            .await;
+    }
+    let reply = room.ask("e2", &alice, Command::Pick(1)).await;
+    assert!(failed_with(&reply, "too many links"), "{reply:?}");
+    room.gate.send_replace(true);
+    room.chat.reply_to("s0").await;
+    room.play("e3", &alice, "b").await;
+    room.send("e4", &alice, Command::Pick(1)).await;
+    assert_eq!(added(&room.chat.edit_of(&list).await).0, "song-1");
+}
+
+#[tokio::test]
+async fn full_queue_shows_in_the_edited_list() {
+    let room = TestRoom::with_limits(Limits {
+        max_per_user: Some(1),
+        ..Limits::default()
+    })
+    .await;
+    let alice = member("alice");
+    room.play("e1", &alice, "a").await;
+    let list = search_play(&room, "e2", &alice, "song").await;
+    room.send("e3", &alice, Command::Pick(1)).await;
+    let answer = room.chat.edit_of(&list).await;
+    assert!(
+        matches!(
+            answer,
+            Reply::Added {
+                count: 0,
+                dropped: 1,
+                reason: Some(DropReason::PerUserLimit),
+                ..
+            }
+        ),
+        "{answer:?}"
+    );
+}
+
+#[tokio::test]
+async fn stop_and_leave_keep_searches_and_lists() {
+    let room = TestRoom::hanging().await;
+    let (alice, bob, moderator) = (member("alice"), member("bob"), moderator("mod"));
+    room.play("e1", &alice, "a").await;
+    let open = search_play(&room, "e2", &bob, "song").await;
+    room.send("e3", &alice, Command::Play("slow words".into()))
+        .await;
+    for (event, command) in [("e4", Command::Leave), ("e5", Command::Stop)] {
+        assert_eq!(room.ask(event, &moderator, command).await, Reply::Done);
+    }
+    assert!(!room.chat.has_reply("e3"));
+    room.gate.send_replace(true);
+    let reply = room.chat.reply_to("e3").await;
+    assert!(matches!(reply, Reply::Results(_)), "{reply:?}");
+    assert_eq!(room.chat.edits(), []);
+
+    room.send("e6", &bob, Command::Pick(1)).await;
+    assert_eq!(added(&room.chat.edit_of(&open).await).0, "song-1");
+}
+
+#[tokio::test]
+async fn number_dropped_by_leave_or_stop_expires_its_list() {
+    for command in [Command::Leave, Command::Stop] {
+        let room = TestRoom::hanging().await;
+        let alice = member("alice");
+        let list = search_play(&room, "e1", &alice, "song").await;
+        room.send("e2", &alice, Command::Play(link("/slow/a")))
+            .await;
+        room.send("e3", &alice, Command::Pick(1)).await;
+        assert_eq!(
+            room.ask("e4", &moderator("mod"), command).await,
+            Reply::Done
+        );
+        room.gate.send_replace(true);
+        assert_eq!(room.chat.edit_of(&list).await, expired());
+        assert!(!room.chat.has_reply("e3"));
+        assert_eq!(room.current_title("e5").await, None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn number_after_leaving_goes_on_with_the_old_track() {
+    let room = TestRoom::start().await;
+    let moderator = moderator("mod");
+    room.play("e1", &moderator, "a-long").await;
+    room.playing("p1", "a-long").await;
+    let at = leave_at(&room, "e2").await;
+    let list = search_play(&room, "e3", &moderator, "song").await;
+    let (_, _, paused) = room.now("n1").await;
+    assert!(paused);
+    assert_eq!(joins(&room), 1);
+
+    room.send("e4", &moderator, Command::Pick(1)).await;
+    let answer = room.chat.edit_of(&list).await;
+    assert_eq!(added(&answer), ("song-1".to_owned(), Some(1)));
+    room.plays_on("p2", "a-long", at).await;
+    assert_eq!(joins(&room), 2);
+}
+
+#[tokio::test]
+async fn number_starts_no_actor() {
+    let rig = Rig::new().await;
+    let mut router = rig.router();
+    router
+        .dispatch(Rig::incoming(ROOM_A, "e1", Command::Pick(1)))
+        .await;
+    assert!(format!("{router:?}").contains("rooms: 0"), "{router:?}");
+    // Refusals go out in the order of the messages.
+    let mut msg = Rig::incoming(ROOM_A, "e2", Command::Pause);
+    msg.command = Err(canens_core::command::ParseError::Empty);
+    router.dispatch(msg).await;
+    rig.chat.reply_to("e2").await;
+    assert!(!rig.chat.has_reply("e1"));
+    router.shutdown().await;
+}
+
+#[tokio::test]
+async fn number_for_a_room_that_is_off_is_ignored() {
+    let rig = Rig::new().await;
+    let mut router = rig.router();
+    for n in 0..=canens::room::MAX_RESTARTS {
+        let event = format!("panic-{n}");
+        router
+            .dispatch(Rig::incoming(ROOM_A, &event, Command::NowPlaying))
+            .await;
+        supervised(&mut router).await;
+    }
+    router
+        .dispatch(Rig::incoming(ROOM_A, "e1", Command::Pick(1)))
+        .await;
+    let reply = rig
+        .ask(&mut router, ROOM_A, "e2", Command::NowPlaying)
+        .await;
+    assert!(failed_with(&reply, "is off until"), "{reply:?}");
+    assert!(!rig.chat.has_reply("e1"));
+    router.shutdown().await;
+}
+
+#[tokio::test]
+async fn number_for_a_busy_room_is_ignored() {
+    let rig = Rig::new().await;
+    let mut router = rig.router();
+    rig.play(&mut router, ROOM_A, "a1", "one").await;
+    rig.chat.hold.store(true, Ordering::SeqCst);
+    router
+        .dispatch(Rig::incoming(ROOM_A, "hold-1", Command::NowPlaying))
+        .await;
+    for n in 0..=canens::room::ROOM_CHANNEL_CAPACITY {
+        let event = format!("flood-{n}");
+        router
+            .dispatch(Rig::incoming(ROOM_A, &event, Command::NowPlaying))
+            .await;
+    }
+    router
+        .dispatch(Rig::incoming(ROOM_A, "e1", Command::Pick(1)))
+        .await;
+    let reply = rig
+        .ask(&mut router, ROOM_A, "e2", Command::NowPlaying)
+        .await;
+    assert!(failed_with(&reply, "this room is busy"), "{reply:?}");
+    assert!(!rig.chat.has_reply("e1"));
+    rig.chat.hold.store(false, Ordering::SeqCst);
+    router.shutdown().await;
 }

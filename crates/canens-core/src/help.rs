@@ -80,4 +80,13 @@ mod tests {
         assert!(t.contains("!skip") && t.contains("!s") && t.contains("playback.control_own"));
         assert!(help(Some("nope"), "!").starts_with("Unknown command"));
     }
+
+    #[test]
+    fn help_says_that_play_takes_a_link_or_a_search() {
+        for command in ["play", "playnext", "playnow"] {
+            let text = help(Some(command), "!");
+            let usage = format!("!{command} <link or search>");
+            assert!(text.contains(&usage), "{text}");
+        }
+    }
 }

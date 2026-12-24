@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::ids::UserId;
 use crate::perms::RoomRules;
 use crate::queue::{DropReason, Queue, Repeat};
-use crate::track::QueueEntry;
+use crate::track::{QueueEntry, TrackRef};
 
 /// Longest title shown, in characters, before the ellipsis.
 pub const MAX_TITLE_CHARS: usize = 200;
@@ -111,7 +111,12 @@ impl TrackView {
     /// Builds the view of a queue entry.
     #[must_use]
     pub fn from_entry(e: &QueueEntry) -> Self {
-        let t = &e.track;
+        Self::new(&e.track, &e.requested_by)
+    }
+
+    /// Builds the view of a track that `user` requested.
+    #[must_use]
+    pub fn new(t: &TrackRef, user: &UserId) -> Self {
         let link = t
             .original_url
             .as_deref()
@@ -129,7 +134,7 @@ impl TrackView {
             source: t.source.as_str(),
             duration: t.duration,
             is_live: t.is_live,
-            requested_by: e.requested_by.clone(),
+            requested_by: user.clone(),
         }
     }
 }
@@ -249,6 +254,8 @@ pub enum Reply {
     Queue(QueuePage),
     /// Recently played tracks, oldest first.
     History(Vec<TrackView>),
+    /// Tracks that a search found, numbered from 1.
+    Results(Vec<TrackView>),
     /// The current volume in percent.
     Volume(u8),
     /// Room settings as key and value pairs.
@@ -283,7 +290,7 @@ mod tests {
 
     use super::*;
     use crate::limits::Limits;
-    use crate::track::{EntryId, Source, TrackRef};
+    use crate::track::{EntryId, Source};
 
     fn user() -> UserId {
         UserId::parse("@a:example.org").unwrap()

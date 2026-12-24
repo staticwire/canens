@@ -39,6 +39,7 @@ pub struct Incoming {
     /// Room rules from the state event; default when missing or invalid.
     pub rules: RoomRules,
     /// Nobody but the bot and the sender can read the room, now or later.
+    /// Always false for [`Command::Pick`].
     pub private: bool,
     /// The parsed command or the reason it could not be parsed.
     pub command: Result<Command, ParseError>,
@@ -59,7 +60,8 @@ pub struct InboundFilter {
 ///
 /// Returns `None` for non-text messages (including notices), the bot's own
 /// messages, edits and events older than the bot's start. A mention is only
-/// honoured when `m.mentions` names the bot (`mentions_bot`).
+/// honoured when `m.mentions` names the bot (`mentions_bot`). A message that is
+/// only a digit from 1 to 9 needs neither: it is a [`Command::Pick`].
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn addressed(
@@ -81,7 +83,10 @@ pub fn addressed(
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| localpart(&f.bot))
     });
-    parse(body, prefix, mention)
+    parse(body, prefix, mention).or_else(|| match body.trim().as_bytes() {
+        [digit @ b'1'..=b'9'] => Some(Ok(Command::Pick(usize::from(digit - b'0')))),
+        _ => None,
+    })
 }
 
 fn localpart(user: &UserId) -> &str {
@@ -438,11 +443,13 @@ async fn handle(ev: OriginalSyncRoomMessageEvent, room: Room, st: &HandlerState)
     let rules_raw = state_content(&room, StateEventType::from(PERMS_EVENT_TYPE))
         .await
         .map(|c| c.to_string());
-    // The sync waits for this handler.
-    let private = in_time(is_private(&room)).await.unwrap_or_else(|e| {
-        tracing::warn!(error = %e, "cannot check who can read a room");
-        false
-    });
+    // The sync waits for this handler. Any chat message can be a number, and
+    // a pick does not depend on who reads the room.
+    let private = !matches!(command, Ok(Command::Pick(_)))
+        && in_time(is_private(&room)).await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "cannot check who can read a room");
+            false
+        });
     let incoming = Incoming {
         room: key,
         event_id: ev.event_id.to_string(),
