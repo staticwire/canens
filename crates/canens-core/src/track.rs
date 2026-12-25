@@ -18,6 +18,8 @@ use crate::ids::UserId;
 pub enum Source {
     /// A `YouTube` video.
     Youtube,
+    /// Track on a Bandcamp page.
+    Bandcamp,
     /// A direct HTTP(S) stream.
     Http,
     /// A track on a configured `OpenSubsonic` server.
@@ -33,6 +35,7 @@ impl Source {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Youtube => "youtube",
+            Self::Bandcamp => "bandcamp",
             Self::Http => "http",
             Self::OpenSubsonic { .. } => "opensubsonic",
         }
@@ -57,6 +60,35 @@ pub struct TrackRef {
     pub is_live: bool,
     /// The URL the user originally supplied, if any.
     pub original_url: Option<String>,
+}
+
+/// Characters kept of a title or an artist.
+const MAX_TEXT_CHARS: usize = 500;
+
+/// Longest link kept and shown, in bytes. Lists of tracks have to fit into one
+/// Matrix event, and a link counts twice there.
+pub(crate) const MAX_LINK_BYTES: usize = 500;
+
+/// Cuts a title or an artist from outside to a length that is safe to store.
+#[must_use]
+pub fn bounded_text(mut text: String) -> String {
+    if let Some((end, _)) = text.char_indices().nth(MAX_TEXT_CHARS) {
+        text.truncate(end);
+    }
+    text
+}
+
+impl TrackRef {
+    /// The track with its texts cut and without a link that is too long to show.
+    #[must_use]
+    pub fn bounded(self) -> Self {
+        Self {
+            title: self.title.map(bounded_text),
+            artist: self.artist.map(bounded_text),
+            original_url: self.original_url.filter(|u| u.len() <= MAX_LINK_BYTES),
+            ..self
+        }
+    }
 }
 
 /// Queue entry identifier, monotonic within a room.
@@ -86,9 +118,9 @@ mod duration_millis {
 
     #[allow(clippy::ref_option)] // signature is dictated by `#[serde(with)]`
     pub fn serialize<S: Serializer>(value: &Option<Duration>, ser: S) -> Result<S::Ok, S::Error> {
-        let millis = value
-            .map(|d| u64::try_from(d.as_millis()).map_err(serde::ser::Error::custom))
-            .transpose()?;
+        // Lengths come from other sites. An error here would keep the whole
+        // room from being saved.
+        let millis = value.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         millis.serialize(ser)
     }
 
@@ -100,6 +132,25 @@ mod duration_millis {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_is_kept_up_to_its_limit() {
+        for bytes in [500, 501] {
+            let link = "a".repeat(bytes);
+            let track = TrackRef {
+                source: Source::Http,
+                locator: link.clone(),
+                title: Some("Title".to_owned()),
+                artist: None,
+                duration: None,
+                is_live: false,
+                original_url: Some(link.clone()),
+            };
+            let kept = track.clone().bounded();
+            assert_eq!(kept.original_url, (bytes == 500).then_some(link));
+            assert_eq!((kept.locator, kept.title), (track.locator, track.title));
+        }
+    }
     use crate::UserId;
     use std::time::Duration;
     use time::OffsetDateTime;
@@ -107,6 +158,7 @@ mod tests {
     #[test]
     fn source_as_str() {
         assert_eq!(Source::Youtube.as_str(), "youtube");
+        assert_eq!(Source::Bandcamp.as_str(), "bandcamp");
         assert_eq!(Source::Http.as_str(), "http");
         let s = Source::OpenSubsonic {
             server: "music".into(),
@@ -118,6 +170,7 @@ mod tests {
     fn source_json_is_internally_tagged_snake_case() {
         let cases = [
             (Source::Youtube, r#"{"kind":"youtube"}"#),
+            (Source::Bandcamp, r#"{"kind":"bandcamp"}"#),
             (Source::Http, r#"{"kind":"http"}"#),
             (
                 Source::OpenSubsonic {
@@ -183,5 +236,21 @@ mod tests {
         assert_eq!(json["id"], 7);
         let back: QueueEntry = serde_json::from_value(json).unwrap();
         assert_eq!(back, entry);
+    }
+
+    #[test]
+    fn length_past_the_stored_range_is_cut() {
+        let track = TrackRef {
+            source: Source::Bandcamp,
+            locator: "abc".into(),
+            title: None,
+            artist: None,
+            duration: Some(Duration::MAX),
+            is_live: false,
+            original_url: None,
+        };
+        let json = serde_json::to_string(&track).unwrap();
+        let back: TrackRef = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.duration, Some(Duration::from_millis(u64::MAX)));
     }
 }

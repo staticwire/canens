@@ -56,9 +56,18 @@ fn track(name: &str) -> TrackRef {
     }
 }
 
+fn unresolved() -> Item {
+    Item::Unresolved {
+        title: "somewhere".to_owned(),
+        artist: None,
+        duration: None,
+    }
+}
+
 /// Resolves `/t/<name>` to one track, `/slow/<name>` to one track once the
-/// gate opens, `/empty` to nothing and `/unresolved` to metadata only.
-/// `/never/<name>` stays unanswered.
+/// gate opens, `/empty` to nothing, `/unresolved` to metadata only and
+/// `/partial` to one track between two of those. `/never/<name>` stays
+/// unanswered.
 ///
 /// Searches find tracks named `<query>-<number>`, or fail as the query says. A
 /// query that starts with `slow` waits for the gate, `few` has three results,
@@ -93,11 +102,9 @@ impl Provider for TestProvider {
         } else if path.starts_with("/never/") {
             std::future::pending().await
         } else if path == "/unresolved" {
-            vec![Item::Unresolved {
-                title: "somewhere".to_owned(),
-                artist: None,
-                duration: None,
-            }]
+            vec![unresolved()]
+        } else if path == "/partial" {
+            vec![unresolved(), Item::Ready(track("audible")), unresolved()]
         } else {
             Vec::new()
         };
@@ -1128,6 +1135,25 @@ async fn perm_allow_then_member_can_set_volume() {
         room.ask("e4", &bob, Command::Volume(None)).await,
         Reply::Volume(50)
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tracks_without_a_source_are_counted_as_left_out() {
+    let room = TestRoom::start().await;
+    let play = Command::Play(link("/partial"));
+    match room.ask("e1", &member("alice"), play).await {
+        Reply::Added {
+            first,
+            count,
+            dropped,
+            reason,
+            ..
+        } => {
+            assert_eq!(first.unwrap().title, "audible");
+            assert_eq!((count, dropped, reason), (1, 2, None));
+        }
+        other => panic!("unexpected reply {other:?}"),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

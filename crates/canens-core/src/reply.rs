@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::ids::UserId;
 use crate::perms::RoomRules;
 use crate::queue::{DropReason, Queue, Repeat};
-use crate::track::{QueueEntry, TrackRef};
+use crate::track::{MAX_LINK_BYTES, QueueEntry, TrackRef};
 
 /// Longest title shown, in characters, before the ellipsis.
 pub const MAX_TITLE_CHARS: usize = 200;
@@ -138,9 +138,6 @@ impl TrackView {
         }
     }
 }
-
-/// Longest link shown, in bytes.
-const MAX_LINK_BYTES: usize = 2000;
 
 /// Accepts only `http://` and `https://` URLs with a host, no whitespace or
 /// controls, and at most [`MAX_LINK_BYTES`] bytes.
@@ -354,9 +351,9 @@ mod tests {
             e2.track.original_url = Some(bad.into());
             assert_eq!(TrackView::from_entry(&e2).link, None, "{bad}");
         }
-        e2.track.original_url = Some(format!("https://example.org/{}", "a".repeat(2000)));
+        e2.track.original_url = Some(format!("https://example.org/{}", "a".repeat(500)));
         assert_eq!(TrackView::from_entry(&e2).link, None);
-        e2.track.original_url = Some(format!("https://example.org/{}", "a".repeat(1900)));
+        e2.track.original_url = Some(format!("https://example.org/{}", "a".repeat(400)));
         assert!(TrackView::from_entry(&e2).link.is_some());
     }
 

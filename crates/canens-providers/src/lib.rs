@@ -2,6 +2,7 @@
 
 //! Provider abstraction: turning user input into playable tracks and streams.
 
+pub mod bandcamp;
 pub mod http;
 mod registry;
 pub mod youtube;
@@ -12,6 +13,7 @@ use async_trait::async_trait;
 use canens_core::{StreamSpec, TrackRef};
 use url::Url;
 
+pub use bandcamp::Bandcamp;
 pub use http::Http;
 pub use registry::Registry;
 

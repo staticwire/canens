@@ -4,7 +4,9 @@
 
 use std::time::Duration;
 
-use canens_core::{Queue, Reply, RoomRules, TrackView, UserId, queue_page};
+use canens_core::{
+    Queue, QueuePage, Repeat, Reply, RoomRules, Source, TrackRef, TrackView, UserId, queue_page,
+};
 use canens_matrix::{notice_content, render};
 
 fn view(title: &str) -> TrackView {
@@ -181,6 +183,61 @@ fn results_are_numbered_with_their_length() {
         )
     );
     assert_eq!(r.reaction, None);
+}
+
+#[test]
+fn list_with_long_texts_fits_into_an_event() {
+    let link = |bytes: usize| format!("https://example.org/?{}", "&".repeat(bytes - 21));
+    for bytes in [500, 501, 2000] {
+        let track = TrackRef {
+            source: Source::Http,
+            locator: link(bytes),
+            title: Some("\u{1f3b7}".repeat(300)),
+            artist: Some("\u{1f3b7}".repeat(300)),
+            duration: None,
+            is_live: true,
+            original_url: Some(link(bytes)),
+        };
+        let user = format!("@{}:example.org", "\"".repeat(242));
+        let view = TrackView::new(&track, &UserId::parse(&user).unwrap());
+        assert_eq!(view.link.is_some(), bytes <= 500);
+        let queue = QueuePage {
+            current: Some((view.clone(), Duration::ZERO)),
+            entries: (1..=10).map(|n| (n, view.clone())).collect(),
+            page: 1,
+            pages: 1,
+            total: 10,
+            total_duration: None,
+            repeat: Repeat::Off,
+        };
+        for reply in [
+            Reply::Results(vec![view.clone(); 5]),
+            Reply::Queue(queue),
+            Reply::History(vec![view; 10]),
+        ] {
+            let content = notice_content(&render(&reply), None).unwrap();
+            // Encryption adds a third, and an event holds 65,536 bytes.
+            let size = serde_json::to_vec(&content).unwrap().len();
+            assert!(size < 48_000, "{size} bytes of {reply:?}");
+        }
+    }
+}
+
+#[test]
+fn normal_queue_and_history_keep_their_links() {
+    let page = QueuePage {
+        current: Some((view("t"), Duration::ZERO)),
+        entries: (1..=10).map(|n| (n, view("t"))).collect(),
+        ..queue_page(&Queue::new(), Duration::ZERO, 1)
+    };
+    for (reply, links) in [
+        (Reply::Queue(page), 11),
+        (Reply::History(vec![view("t"); 10]), 10),
+    ] {
+        let r = render(&reply);
+        let count = |text: Option<String>| text.unwrap().matches("https://example.org/a").count();
+        assert_eq!((count(r.plain), count(r.html)), (links, links));
+    }
 }
 
 #[test]

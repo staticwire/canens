@@ -151,10 +151,8 @@ pub async fn run(config_path: &Path, input: &str, seconds: u32) -> Result<()> {
             ProviderError::SignInRequired => anyhow::Error::new(BotCheck),
             e => anyhow!("resolving failed: {e}"),
         })?;
-    let track = match resolved.items.first() {
-        Some(Item::Ready(track)) => track.clone(),
-        Some(Item::Unresolved { .. }) => bail!("the first track has no playable source"),
-        None => bail!("the link has no playable tracks"),
+    let Some(track) = first_ready(&resolved.items) else {
+        bail!("the link has no playable tracks");
     };
 
     let mut out = String::new();
@@ -204,6 +202,14 @@ fn budget(cfg: &config::SourcesConfig, source: &Source, seconds: u32) -> Duratio
         + cfg.audio.start_timeout
         + cfg.audio.stall_timeout
         + Duration::from_secs(u64::from(seconds))
+}
+
+/// First track with a source. Albums can start with tracks that have no audio.
+fn first_ready(items: &[Item]) -> Option<TrackRef> {
+    items.iter().find_map(|item| match item {
+        Item::Ready(track) => Some(track.clone()),
+        Item::Unresolved { .. } => None,
+    })
 }
 
 fn describe_track(out: &mut String, track: &TrackRef) {
@@ -452,6 +458,23 @@ mod tests {
             expected_frames(10, &track(Some(Duration::ZERO), false)),
             1000
         );
+    }
+
+    #[test]
+    fn first_ready_passes_over_tracks_without_a_source() {
+        let silent = Item::Unresolved {
+            title: "Silent".to_owned(),
+            artist: None,
+            duration: None,
+        };
+        let wanted = track(None, true);
+        let items = [
+            silent.clone(),
+            Item::Ready(wanted.clone()),
+            Item::Ready(track(None, false)),
+        ];
+        assert_eq!(first_ready(&items), Some(wanted));
+        assert_eq!(first_ready(&[silent]), None);
     }
 
     #[test]
