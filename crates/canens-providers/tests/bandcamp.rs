@@ -889,3 +889,24 @@ async fn private_addresses_stay_behind_the_guard() {
     );
     assert_eq!(site.opened(), [""; 0]);
 }
+
+#[tokio::test]
+async fn slash_at_the_end_of_a_link_changes_nothing() {
+    let site = Site::serve([
+        (TRACK, track_page(entry(7, "intro"))),
+        (ALBUM, album_page(&[entry(7, "intro")])),
+    ])
+    .await;
+    for link in [TRACK, ALBUM] {
+        let resolved = site
+            .provider()
+            .resolve(&url(&format!("{link}/")), &limits())
+            .await;
+        assert_eq!(
+            resolved.map(|r| r.items),
+            Ok(vec![Item::Ready(track(7, TRACK))]),
+            "{link}/"
+        );
+    }
+    assert_eq!(site.opened(), [TRACK, ALBUM]);
+}

@@ -226,6 +226,7 @@ fn page_address(input: &Url) -> Option<Url> {
         && input.port().is_none()
         && input.username().is_empty()
         && input.password().is_none()
+        && matches!(segments.next(), None | Some(""))
         && segments.next().is_none();
     if !plain || !matches!(kind, "track" | "album") || slug.is_empty() {
         return None;
