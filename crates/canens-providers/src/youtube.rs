@@ -15,7 +15,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use canens_core::{Header, Source, StreamInput, StreamSpec, TrackRef};
@@ -54,6 +54,9 @@ const FORMAT: &str = "bestaudio/best";
 const HEALTH_TTL: Duration = Duration::from_mins(5);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(10);
 const DENO: &str = "deno";
+
+/// Longest wait for a media address to become valid.
+pub const MAX_AVAILABLE_WAIT: Duration = Duration::from_mins(1);
 
 /// Upper bound of the JSON read from yt-dlp.
 const MAX_STDOUT: u64 = 64 * 1024 * 1024;
@@ -285,21 +288,26 @@ impl Provider for Youtube {
                 url: info.url,
                 protocol: info.protocol,
                 http_headers: info.http_headers,
+                available_at: info.available_at,
             });
         let direct = download
             .protocol
             .as_deref()
             .is_some_and(|p| URL_PROTOCOLS.contains(&p));
         let input = match download.url {
-            Some(media) if direct => StreamInput::Url {
-                url: media,
-                headers: download
-                    .http_headers
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(name, value)| Header { name, value })
-                    .collect(),
-            },
+            Some(media) if direct => {
+                // The site refuses the address before that time.
+                tokio::time::sleep(time_until(download.available_at, SystemTime::now())).await;
+                StreamInput::Url {
+                    url: media,
+                    headers: download
+                        .http_headers
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(name, value)| Header { name, value })
+                        .collect(),
+                }
+            }
             _ => self.fallback_command(&url)?,
         };
         Ok(StreamSpec {
@@ -579,6 +587,7 @@ struct Info {
     protocol: Option<String>,
     http_headers: Option<BTreeMap<String, String>>,
     requested_downloads: Option<Vec<Download>>,
+    available_at: Option<f64>,
 }
 
 impl Info {
@@ -598,6 +607,16 @@ struct Download {
     url: Option<String>,
     protocol: Option<String>,
     http_headers: Option<BTreeMap<String, String>>,
+    /// Unix time in seconds.
+    available_at: Option<f64>,
+}
+
+/// The time from `now` until the Unix time `at`, at most [`MAX_AVAILABLE_WAIT`].
+fn time_until(at: Option<f64>, now: SystemTime) -> Duration {
+    at.and_then(|at| Duration::try_from_secs_f64(at).ok())
+        .and_then(|at| UNIX_EPOCH.checked_add(at))
+        .and_then(|at| at.duration_since(now).ok())
+        .map_or(Duration::ZERO, |left| left.min(MAX_AVAILABLE_WAIT))
 }
 
 /// Captured result of a finished process.
@@ -690,6 +709,17 @@ mod tests {
         assert!(is_video_id("-wNyEUrxzFU"));
         assert!(!is_video_id("short"));
         assert!(!is_video_id("--exec=evil"));
+    }
+
+    #[test]
+    fn wait_for_the_address_is_bounded() {
+        let now = UNIX_EPOCH + Duration::from_secs(1000);
+        let left = |at| time_until(at, now);
+        assert_eq!(left(Some(1004.5)), Duration::from_millis(4500));
+        assert_eq!(left(Some(1e6)), MAX_AVAILABLE_WAIT);
+        for none in [None, Some(1000.0), Some(3.0), Some(-1.0), Some(1e300)] {
+            assert_eq!(left(none), Duration::ZERO, "{none:?}");
+        }
     }
 
     #[test]
