@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use canens_core::{Queue, Reply, RoomRules, TrackView, UserId, queue_page};
+use canens_core::{Queue, Reply, RoomRules, Source, TrackRef, TrackView, UserId, queue_page};
 use canens_matrix::{notice_content, render};
 
 fn view(title: &str) -> TrackView {
@@ -181,6 +181,28 @@ fn results_are_numbered_with_their_length() {
         )
     );
     assert_eq!(r.reaction, None);
+}
+
+#[test]
+fn list_with_long_texts_fits_into_an_event() {
+    let link = |bytes: usize| format!("https://example.org/?{}", "&".repeat(bytes - 21));
+    for bytes in [500, 501, 2000] {
+        let track = TrackRef {
+            source: Source::Http,
+            locator: link(bytes),
+            title: Some("\u{1f3b7}".repeat(300)),
+            artist: Some("\u{1f3b7}".repeat(300)),
+            duration: None,
+            is_live: true,
+            original_url: Some(link(bytes)),
+        };
+        let view = TrackView::new(&track, &UserId::parse("@u:example.org").unwrap());
+        assert_eq!(view.link.is_some(), bytes <= 500);
+        let content = notice_content(&render(&Reply::Results(vec![view; 5])), None).unwrap();
+        // Encryption adds a third, and an event holds 65,536 bytes.
+        let size = serde_json::to_vec(&content).unwrap().len();
+        assert!(size < 48_000, "{size} bytes");
+    }
 }
 
 #[test]

@@ -31,6 +31,9 @@ const MAX_ENTRIES: usize = 1000;
 /// Characters kept of the artist of a page, which every entry can copy.
 const MAX_ARTIST: usize = 500;
 
+/// Longest path to the page of a track, in bytes.
+const MAX_PATH: usize = 300;
+
 /// Upper bound of a character reference, from after `&` to its `;`.
 const MAX_REFERENCE: usize = 10;
 
@@ -237,7 +240,7 @@ fn page_address(input: &Url) -> Option<Url> {
 /// Page of a track from its `title_link`, when that is a plain path.
 fn track_page(page: &Url, link: &str) -> Option<Url> {
     let url = page.join(link).ok()?;
-    if !link.starts_with("/track/") || url.path() != link {
+    if link.len() > MAX_PATH || !link.starts_with("/track/") || url.path() != link {
         return None;
     }
     page_address(&url)

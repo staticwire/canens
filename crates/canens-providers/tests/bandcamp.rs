@@ -486,6 +486,7 @@ async fn odd_title_links_leave_the_page_that_was_asked_for() {
         json!("/track/intro?a=1"),
         json!("/track/intro#2"),
         json!("track/intro"),
+        json!(format!("/track/{}", "x".repeat(300))),
     ] {
         let reply = album_page(&[with(entry(1, "x"), "title_link", link.clone())]);
         assert_eq!(only_track(reply, ALBUM).await, track(1, ALBUM), "{link}");

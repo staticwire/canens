@@ -62,6 +62,35 @@ pub struct TrackRef {
     pub original_url: Option<String>,
 }
 
+/// Characters kept of a title or an artist.
+const MAX_TEXT_CHARS: usize = 500;
+
+/// Longest link kept and shown, in bytes. Lists of tracks have to fit into one
+/// Matrix event, and a link counts twice there.
+pub(crate) const MAX_LINK_BYTES: usize = 500;
+
+/// Cuts a title or an artist from outside to a length that is safe to store.
+#[must_use]
+pub fn bounded_text(mut text: String) -> String {
+    if let Some((end, _)) = text.char_indices().nth(MAX_TEXT_CHARS) {
+        text.truncate(end);
+    }
+    text
+}
+
+impl TrackRef {
+    /// The track with its texts cut and without a link that is too long to show.
+    #[must_use]
+    pub fn bounded(self) -> Self {
+        Self {
+            title: self.title.map(bounded_text),
+            artist: self.artist.map(bounded_text),
+            original_url: self.original_url.filter(|u| u.len() <= MAX_LINK_BYTES),
+            ..self
+        }
+    }
+}
+
 /// Queue entry identifier, monotonic within a room.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]

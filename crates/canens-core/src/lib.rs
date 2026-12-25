@@ -36,4 +36,4 @@ pub use reply::{
     sanitize_text, sanitize_title,
 };
 pub use stream::{Header, StreamInput, StreamSpec};
-pub use track::{EntryId, QueueEntry, Source, TrackRef};
+pub use track::{EntryId, QueueEntry, Source, TrackRef, bounded_text};

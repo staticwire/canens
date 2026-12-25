@@ -8,11 +8,11 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
-use canens_core::{StreamSpec, TrackRef};
+use canens_core::{StreamSpec, TrackRef, bounded_text};
 use tokio::task::{JoinError, JoinHandle};
 use url::Url;
 
-use crate::{Provider, ProviderError, ProviderHealth, ResolveLimits, Resolved};
+use crate::{Item, Provider, ProviderError, ProviderHealth, ResolveLimits, Resolved};
 
 const CRASHED: &str = "provider crashed";
 
@@ -74,7 +74,7 @@ impl Registry {
         let id = provider.id();
         let (input, limits) = (input.clone(), limits.clone());
         let result = isolated(async move { provider.resolve(&input, &limits).await }).await;
-        self.settle(id, result)
+        self.settle(id, result).map(bounded)
     }
 
     /// Returns the stream of a track using the provider for its source.
@@ -100,7 +100,8 @@ impl Registry {
             let query = query.to_owned();
             let result = isolated(async move { provider.search(&query, limit).await }).await;
             if !matches!(result, Ok(Err(ProviderError::Unsupported))) {
-                return self.settle(id, result);
+                let found = self.settle(id, result)?;
+                return Ok(found.into_iter().map(TrackRef::bounded).collect());
             }
         }
         Err(ProviderError::Unsupported)
@@ -179,6 +180,27 @@ fn isolated<T: Send + 'static>(call: impl Future<Output = T> + Send + 'static) -
     AbortOnDrop(tokio::spawn(call))
 }
 
+/// Cuts the texts of a result, which come from foreign pages.
+fn bounded(resolved: Resolved) -> Resolved {
+    let item = |item| match item {
+        Item::Ready(track) => Item::Ready(track.bounded()),
+        Item::Unresolved {
+            title,
+            artist,
+            duration,
+        } => Item::Unresolved {
+            title: bounded_text(title),
+            artist: artist.map(bounded_text),
+            duration,
+        },
+    };
+    Resolved {
+        title: resolved.title.map(bounded_text),
+        items: resolved.items.into_iter().map(item).collect(),
+        ..resolved
+    }
+}
+
 /// A task handle that aborts the task when dropped.
 struct AbortOnDrop<T>(JoinHandle<T>);
 
@@ -252,6 +274,86 @@ mod tests {
         async fn health(&self) -> ProviderHealth {
             ProviderHealth::Healthy
         }
+    }
+
+    /// Answers every call with a track whose texts are far too long.
+    struct Wordy;
+
+    impl Wordy {
+        fn track() -> TrackRef {
+            let long = "\u{436}".repeat(100_000);
+            TrackRef {
+                title: Some(long.clone()),
+                artist: Some(long.clone()),
+                original_url: Some(format!("https://example.org/{long}")),
+                ..track(Source::Http)
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Provider for Wordy {
+        fn id(&self) -> &'static str {
+            "http"
+        }
+        fn matches(&self, _: &Url) -> bool {
+            true
+        }
+        async fn resolve(&self, _: &Url, _: &ResolveLimits) -> Result<Resolved, ProviderError> {
+            let track = Self::track();
+            Ok(Resolved {
+                title: track.title.clone(),
+                items: vec![
+                    Item::Ready(track.clone()),
+                    Item::Unresolved {
+                        title: track.title.unwrap_or_default(),
+                        artist: track.artist,
+                        duration: None,
+                    },
+                ],
+                skipped_too_long: 1,
+                truncated: 2,
+            })
+        }
+        async fn stream(&self, _: &TrackRef) -> Result<StreamSpec, ProviderError> {
+            Err(ProviderError::Unsupported)
+        }
+        async fn health(&self) -> ProviderHealth {
+            ProviderHealth::Healthy
+        }
+        async fn search(&self, _: &str, _: usize) -> Result<Vec<TrackRef>, ProviderError> {
+            Ok(vec![Self::track()])
+        }
+    }
+
+    #[tokio::test]
+    async fn texts_of_every_result_are_cut() {
+        let reg = Registry::new(vec![Arc::new(Wordy)]);
+        let cut = "\u{436}".repeat(500);
+        let wanted = TrackRef {
+            title: Some(cut.clone()),
+            artist: Some(cut.clone()),
+            ..track(Source::Http)
+        };
+        let resolved = reg
+            .resolve(&url("https://example.org/"), &limits())
+            .await
+            .unwrap();
+        let expected = Resolved {
+            title: Some(cut.clone()),
+            items: vec![
+                Item::Ready(wanted.clone()),
+                Item::Unresolved {
+                    title: cut.clone(),
+                    artist: Some(cut),
+                    duration: None,
+                },
+            ],
+            skipped_too_long: 1,
+            truncated: 2,
+        };
+        assert_eq!(resolved, expected);
+        assert_eq!(reg.search("a", 5).await.unwrap(), [wanted]);
     }
 
     fn limits() -> ResolveLimits {
