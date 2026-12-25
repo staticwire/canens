@@ -10,6 +10,10 @@ use canens_core::{
     sanitize_title,
 };
 
+/// Longest JSON of the texts of a list. An event holds 65,536 bytes, and
+/// encryption adds a third.
+const MAX_LIST_BYTES: usize = 47_000;
+
 /// A rendered reply, ready to be sent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rendered {
@@ -120,8 +124,21 @@ pub fn render(reply: &Reply) -> Rendered {
             paused,
             icy,
         } => render_now_playing(track, *at, *paused, icy.as_deref()),
-        Reply::Queue(page) => render_queue(page),
-        Reply::History(tracks) => render_history(tracks),
+        Reply::Queue(page) => fitting(render_queue(page), || {
+            let mut page = page.clone();
+            let current = page.current.iter_mut().map(|(t, _)| t);
+            for t in current.chain(page.entries.iter_mut().map(|(_, t)| t)) {
+                t.link = None;
+            }
+            render_queue(&page)
+        }),
+        Reply::History(tracks) => fitting(render_history(tracks), || {
+            let mut tracks = tracks.clone();
+            for t in &mut tracks {
+                t.link = None;
+            }
+            render_history(&tracks)
+        }),
         Reply::Results(tracks) => render_results(tracks),
         Reply::Volume(v) => simple(&format!("Volume: {v}%")),
         Reply::Settings(pairs) => render_settings(pairs),
@@ -142,6 +159,16 @@ pub fn render(reply: &Reply) -> Rendered {
             }
         }
         Reply::SignIn { service, url } => render_sign_in(service, url),
+    }
+}
+
+/// `list`, or the same list without links when it does not fit into an event.
+fn fitting(list: Rendered, without_links: impl FnOnce() -> Rendered) -> Rendered {
+    let bytes = |text: &Option<String>| serde_json::to_string(text).map_or(usize::MAX, |t| t.len());
+    if bytes(&list.plain).saturating_add(bytes(&list.html)) <= MAX_LIST_BYTES {
+        list
+    } else {
+        without_links()
     }
 }
 

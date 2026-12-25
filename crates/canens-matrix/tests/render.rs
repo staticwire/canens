@@ -4,7 +4,9 @@
 
 use std::time::Duration;
 
-use canens_core::{Queue, Reply, RoomRules, Source, TrackRef, TrackView, UserId, queue_page};
+use canens_core::{
+    Queue, QueuePage, Repeat, Reply, RoomRules, Source, TrackRef, TrackView, UserId, queue_page,
+};
 use canens_matrix::{notice_content, render};
 
 fn view(title: &str) -> TrackView {
@@ -198,10 +200,25 @@ fn list_with_long_texts_fits_into_an_event() {
         };
         let view = TrackView::new(&track, &UserId::parse("@u:example.org").unwrap());
         assert_eq!(view.link.is_some(), bytes <= 500);
-        let content = notice_content(&render(&Reply::Results(vec![view; 5])), None).unwrap();
-        // Encryption adds a third, and an event holds 65,536 bytes.
-        let size = serde_json::to_vec(&content).unwrap().len();
-        assert!(size < 48_000, "{size} bytes");
+        let queue = QueuePage {
+            current: Some((view.clone(), Duration::ZERO)),
+            entries: (1..=10).map(|n| (n, view.clone())).collect(),
+            page: 1,
+            pages: 1,
+            total: 10,
+            total_duration: None,
+            repeat: Repeat::Off,
+        };
+        for reply in [
+            Reply::Results(vec![view.clone(); 5]),
+            Reply::Queue(queue),
+            Reply::History(vec![view; 10]),
+        ] {
+            let content = notice_content(&render(&reply), None).unwrap();
+            // Encryption adds a third, and an event holds 65,536 bytes.
+            let size = serde_json::to_vec(&content).unwrap().len();
+            assert!(size < 48_000, "{size} bytes of {reply:?}");
+        }
     }
 }
 

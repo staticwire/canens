@@ -132,6 +132,25 @@ mod duration_millis {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_is_kept_up_to_its_limit() {
+        for bytes in [500, 501] {
+            let link = "a".repeat(bytes);
+            let track = TrackRef {
+                source: Source::Http,
+                locator: link.clone(),
+                title: Some("Title".to_owned()),
+                artist: None,
+                duration: None,
+                is_live: false,
+                original_url: Some(link.clone()),
+            };
+            let kept = track.clone().bounded();
+            assert_eq!(kept.original_url, (bytes == 500).then_some(link));
+            assert_eq!((kept.locator, kept.title), (track.locator, track.title));
+        }
+    }
     use crate::UserId;
     use std::time::Duration;
     use time::OffsetDateTime;
