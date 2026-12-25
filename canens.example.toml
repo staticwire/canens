@@ -105,6 +105,10 @@ chromium_sandbox = true
 #               `!login youtube` writes that file
 #   po_token  - proof-of-origin token
 
+[bandcamp]
+# Play tracks and albums by link.
+enabled = true
+
 [invites]
 # The bot accepts an invite only from an admin or from a user or server
 # listed here. With no admins and empty lists it declines every invite.

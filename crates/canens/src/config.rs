@@ -40,12 +40,13 @@ const SECRET_KEYS: [(&str, &str); 6] = [
 /// Environment keys (lowercase, dotted) whose values are parsed as
 /// TOML-like structured values. Everything else is kept as a plain string, so
 /// a numeric-looking password stays a string.
-const STRUCTURED_KEYS: [&str; 9] = [
+const STRUCTURED_KEYS: [&str; 10] = [
     "admins",
     "invites.allow_users",
     "invites.allow_servers",
     "youtube.enabled",
     "youtube.chromium_sandbox",
+    "bandcamp.enabled",
     "http_source.enabled",
     "http_source.allow_private_networks",
     "playback.default_volume",
@@ -105,6 +106,8 @@ pub struct Config {
     pub playback: PlaybackConfig,
     #[serde(default)]
     pub youtube: YoutubeConfig,
+    #[serde(default)]
+    pub bandcamp: BandcampConfig,
     #[serde(default)]
     pub audio: AudioConfig,
     #[serde(default)]
@@ -256,6 +259,19 @@ impl Default for YoutubeConfig {
     }
 }
 
+/// Tracks and albums of Bandcamp.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BandcampConfig {
+    pub enabled: bool,
+}
+
+impl Default for BandcampConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
 /// Audio decoding.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -314,6 +330,8 @@ pub struct SourcesConfig {
     #[serde(default)]
     pub youtube: YoutubeConfig,
     #[serde(default)]
+    pub bandcamp: BandcampConfig,
+    #[serde(default)]
     pub limits: Limits,
     #[serde(default)]
     pub paths: PathsConfig,
@@ -327,6 +345,7 @@ impl Config {
             audio: self.audio.clone(),
             http_source: self.http_source.clone(),
             youtube: self.youtube.clone(),
+            bandcamp: self.bandcamp.clone(),
             limits: self.limits.clone(),
             paths: self.paths.clone(),
         }
@@ -372,8 +391,8 @@ pub fn load(path: Option<&Path>, env: &HashMap<String, String>) -> Result<Config
     Ok(config)
 }
 
-/// Loads only the source settings (`[audio]`, `[http_source]`, `[youtube]`
-/// and `[limits]`) from the same sources as [`load`]; the Matrix settings
+/// Loads only the source settings (`[audio]`, `[http_source]`, `[youtube]`,
+/// `[bandcamp]` and `[limits]`) from the same sources as [`load`]; the Matrix settings
 /// are neither required nor checked.
 #[allow(clippy::implicit_hasher)]
 pub fn load_sources(
@@ -654,6 +673,7 @@ mod tests {
             "limits",
             "playback",
             "youtube",
+            "bandcamp",
             "audio",
             "http_source",
             "invites",
@@ -708,6 +728,7 @@ mod tests {
         assert_eq!(cfg.audio.ffmpeg, PathBuf::from("ffmpeg"));
         assert!(cfg.http_source.enabled);
         assert!(!cfg.http_source.allow_private_networks);
+        assert!(cfg.bandcamp.enabled);
         assert_eq!(cfg.youtube.program, PathBuf::from("yt-dlp"));
         assert_eq!(cfg.youtube.resolve_timeout, Duration::from_secs(60));
         assert_eq!(cfg.youtube.stream_timeout, Duration::from_secs(30));
@@ -720,12 +741,15 @@ mod tests {
         pairs.push(("CANENS_AUDIO__FFMPEG", "/usr/local/bin/ffmpeg"));
         pairs.push(("CANENS_HTTP_SOURCE__ALLOW_PRIVATE_NETWORKS", "true"));
         pairs.push(("CANENS_HTTP_SOURCE__ENABLED", "false"));
+        pairs.push(("CANENS_BANDCAMP__ENABLED", "false"));
         pairs.push(("CANENS_YOUTUBE__RESOLVE_TIMEOUT", "2m"));
         let cfg = load(None, &env(&pairs)).unwrap();
         assert_eq!(cfg.audio.stall_timeout, Duration::from_secs(7));
         assert_eq!(cfg.audio.ffmpeg, PathBuf::from("/usr/local/bin/ffmpeg"));
         assert!(cfg.http_source.allow_private_networks);
         assert!(!cfg.http_source.enabled);
+        assert!(!cfg.bandcamp.enabled);
+        assert!(!cfg.sources().bandcamp.enabled);
         assert_eq!(cfg.youtube.resolve_timeout, Duration::from_secs(120));
     }
 
@@ -1080,6 +1104,8 @@ max_track_duration = "10m"
         assert_eq!(cfg.audio.stall_timeout, Duration::from_secs(15));
         assert!(!cfg.http_source.allow_private_networks);
         assert_eq!(cfg.youtube.stream_timeout, Duration::from_secs(30));
+        assert!(text.contains("\n[bandcamp]\n"));
+        assert!(cfg.bandcamp.enabled);
         assert!(text.contains("\nsession_check_interval = \"10m\"\n"));
         assert_eq!(cfg.youtube.session_check_interval, Duration::from_mins(10));
     }

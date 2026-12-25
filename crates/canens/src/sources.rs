@@ -13,13 +13,13 @@ use canens_audio::{DEFAULT_PREFETCH_TTL, DriverConfig, FfmpegConfig, StreamSourc
 use canens_core::{StreamSpec, TrackRef};
 use canens_net::NetPolicy;
 use canens_providers::youtube::{Youtube, YoutubeOptions};
-use canens_providers::{Http, Provider, ProviderError, Registry, ResolveLimits};
+use canens_providers::{Bandcamp, Http, Provider, ProviderError, Registry, ResolveLimits};
 
 use crate::config::SourcesConfig;
 use crate::youtube_session::SessionSignal;
 
 /// Time limit for resolving a direct HTTP link (headers, or a playlist
-/// file and the station it names).
+/// file and the station it names) and for reading a Bandcamp page.
 pub const HTTP_RESOLVE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Time between SIGTERM and SIGKILL when a decoder is stopped.
 pub const KILL_GRACE: Duration = Duration::from_secs(2);
@@ -40,7 +40,8 @@ pub fn net_policy(cfg: &SourcesConfig) -> NetPolicy {
 }
 
 /// Builds the registry of the enabled providers, in priority order:
-/// `youtube`, then `http`, which matches any remaining http(s) link.
+/// `youtube`, `bandcamp`, then `http`, which matches any remaining http(s)
+/// link.
 #[must_use]
 pub fn registry(cfg: &SourcesConfig) -> Registry {
     let mut providers: Vec<Arc<dyn Provider>> = Vec::new();
@@ -54,6 +55,11 @@ pub fn registry(cfg: &SourcesConfig) -> Registry {
             resolve_timeout: yt.resolve_timeout,
             stream_timeout: yt.stream_timeout,
         })));
+    }
+    if cfg.bandcamp.enabled {
+        // The site is public, so its links never need a private network.
+        let bandcamp = Bandcamp::new(NetPolicy::default(), HTTP_RESOLVE_TIMEOUT);
+        providers.push(Arc::new(bandcamp));
     }
     if cfg.http_source.enabled {
         providers.push(Arc::new(Http::new(net_policy(cfg), HTTP_RESOLVE_TIMEOUT)));
@@ -140,14 +146,19 @@ mod tests {
     #[test]
     fn registry_follows_enabled_flags() {
         let yt = Url::parse("https://www.youtube.com/watch?v=jNQXAC9IVRw").unwrap();
+        let album = Url::parse("https://artist.bandcamp.com/album/first").unwrap();
         let radio = Url::parse("https://radio.example.org/stream").unwrap();
 
         let all = registry(&sources(&[]));
         assert_eq!(all.find(&yt).unwrap().id(), "youtube");
+        assert_eq!(all.find(&album).unwrap().id(), "bandcamp");
         assert_eq!(all.find(&radio).unwrap().id(), "http");
 
         let no_yt = registry(&sources(&[("CANENS_YOUTUBE__ENABLED", "false")]));
         assert_eq!(no_yt.find(&yt).unwrap().id(), "http");
+
+        let no_bandcamp = registry(&sources(&[("CANENS_BANDCAMP__ENABLED", "false")]));
+        assert_eq!(no_bandcamp.find(&album).unwrap().id(), "http");
 
         let none = registry(&sources(&[
             ("CANENS_YOUTUBE__ENABLED", "false"),
@@ -161,11 +172,16 @@ mod tests {
         let cfg = sources(&[("CANENS_YOUTUBE__PROGRAM", "/nonexistent/yt-dlp")]);
         let metrics = Metrics::new("1.2.3");
         let yt = Url::parse("https://www.youtube.com/watch?v=jNQXAC9IVRw").unwrap();
-        let err = counted_registry(&cfg, &metrics, SessionSignal::default())
-            .resolve(&yt, &resolve_limits(&cfg))
-            .await
-            .unwrap_err();
-        assert!(matches!(err, ProviderError::Unavailable(_)), "{err}");
+        // The provider refuses this page without opening it.
+        let bandcamp = Url::parse("https://artist.bandcamp.com/music").unwrap();
+        let registry = counted_registry(&cfg, &metrics, SessionSignal::default());
+        for link in [&yt, &bandcamp] {
+            let err = registry
+                .resolve(link, &resolve_limits(&cfg))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ProviderError::Unavailable(_)), "{err}");
+        }
 
         let request = Request::get("/metrics").body(Body::empty()).unwrap();
         let response = router(Health::default(), metrics)
@@ -176,8 +192,12 @@ mod tests {
             .await
             .unwrap();
         let body = std::str::from_utf8(&body).unwrap();
-        let series = "canens_provider_errors_total{provider=\"youtube\",kind=\"unavailable\"} 1";
-        assert!(body.contains(series), "missing {series}: {body}");
+        for provider in ["youtube", "bandcamp"] {
+            let series = format!(
+                "canens_provider_errors_total{{provider=\"{provider}\",kind=\"unavailable\"}} 1"
+            );
+            assert!(body.contains(&series), "missing {series}: {body}");
+        }
     }
 
     #[tokio::test]
