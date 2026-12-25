@@ -6,7 +6,7 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use canens_core::{Source, StreamInput, TrackRef};
 use canens_providers::youtube::{Youtube, YoutubeOptions};
@@ -395,6 +395,25 @@ async fn stream_https_is_url_with_headers() {
         args.last().map(String::as_str),
         Some("https://www.youtube.com/watch?v=exampleId01")
     );
+}
+
+/// The whole second that is `seconds` from now, as yt-dlp writes it.
+fn unix_time_in(seconds: u64) -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    now.as_secs() + seconds
+}
+
+#[tokio::test]
+async fn stream_waits_until_the_audio_is_available() {
+    let available_at = unix_time_in(3);
+    let mut info: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture("stream-https.json")).unwrap()).unwrap();
+    info["requested_downloads"][0]["available_at"] = available_at.into();
+    let fake = Fake::print_json(&info);
+
+    let spec = fake.provider().stream(&track("exampleId01")).await.unwrap();
+    assert!(matches!(spec.input, StreamInput::Url { .. }));
+    assert!(unix_time_in(0) >= available_at, "answered too early");
 }
 
 #[tokio::test]
