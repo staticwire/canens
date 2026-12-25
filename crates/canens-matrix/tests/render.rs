@@ -198,7 +198,8 @@ fn list_with_long_texts_fits_into_an_event() {
             is_live: true,
             original_url: Some(link(bytes)),
         };
-        let view = TrackView::new(&track, &UserId::parse("@u:example.org").unwrap());
+        let user = format!("@{}:example.org", "\"".repeat(242));
+        let view = TrackView::new(&track, &UserId::parse(&user).unwrap());
         assert_eq!(view.link.is_some(), bytes <= 500);
         let queue = QueuePage {
             current: Some((view.clone(), Duration::ZERO)),
@@ -219,6 +220,23 @@ fn list_with_long_texts_fits_into_an_event() {
             let size = serde_json::to_vec(&content).unwrap().len();
             assert!(size < 48_000, "{size} bytes of {reply:?}");
         }
+    }
+}
+
+#[test]
+fn normal_queue_and_history_keep_their_links() {
+    let page = QueuePage {
+        current: Some((view("t"), Duration::ZERO)),
+        entries: (1..=10).map(|n| (n, view("t"))).collect(),
+        ..queue_page(&Queue::new(), Duration::ZERO, 1)
+    };
+    for (reply, links) in [
+        (Reply::Queue(page), 11),
+        (Reply::History(vec![view("t"); 10]), 10),
+    ] {
+        let r = render(&reply);
+        let count = |text: Option<String>| text.unwrap().matches("https://example.org/a").count();
+        assert_eq!((count(r.plain), count(r.html)), (links, links));
     }
 }
 

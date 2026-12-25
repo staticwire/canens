@@ -14,6 +14,9 @@ use canens_core::{
 /// encryption adds a third.
 const MAX_LIST_BYTES: usize = 47_000;
 
+/// Characters of a user ID in a list.
+const MAX_REQUESTER_CHARS: usize = 100;
+
 /// A rendered reply, ready to be sent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Rendered {
@@ -223,6 +226,15 @@ fn track_html(t: &TrackView) -> String {
     }
 }
 
+/// The user ID in a list, cut so that a full page fits into an event.
+fn requester(t: &TrackView) -> String {
+    let id = t.requested_by.as_str();
+    match id.char_indices().nth(MAX_REQUESTER_CHARS) {
+        Some((end, _)) => format!("{}…", &id[..end]),
+        None => id.to_owned(),
+    }
+}
+
 fn length(t: &TrackView) -> String {
     if t.is_live {
         "live".to_owned()
@@ -335,17 +347,12 @@ fn render_queue(p: &QueuePage) -> Rendered {
         );
         for (n, t) in &p.entries {
             d.line(
-                format!(
-                    "{n}. {} [{}] ({})",
-                    track_plain(t),
-                    length(t),
-                    t.requested_by
-                ),
+                format!("{n}. {} [{}] ({})", track_plain(t), length(t), requester(t)),
                 format!(
                     "{n}. {} [{}] ({})",
                     track_html(t),
                     escape_html(&length(t)),
-                    escape_html(t.requested_by.as_str())
+                    escape_html(&requester(t))
                 ),
             );
         }
