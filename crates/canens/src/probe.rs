@@ -14,8 +14,9 @@ use async_trait::async_trait;
 use canens::config;
 use canens::sources::{self, RegistrySource};
 use canens_audio::{AudioSink, Driver, DriverEvent, FRAME_SAMPLES, Frame, SinkClosed};
-use canens_core::{EntryId, PlayerEffect, PlayerInput, QueueEntry, TrackRef, UserId};
-use canens_providers::{Item, ProviderError, youtube::SIGN_IN_REQUIRED};
+use canens_core::{EntryId, PlayerEffect, PlayerInput, QueueEntry, Source, TrackRef, UserId};
+use canens_providers::youtube::{MAX_AVAILABLE_WAIT, SIGN_IN_REQUIRED};
+use canens_providers::{Item, ProviderError};
 use time::OffsetDateTime;
 use tokio::io::AsyncWriteExt as _;
 use tokio::sync::Notify;
@@ -174,15 +175,7 @@ pub async fn run(config_path: &Path, input: &str, seconds: u32) -> Result<()> {
         target: expected,
         done: Arc::clone(&done),
     };
-    // Enough for the stream lookup, the first audio, the probe itself (in
-    // real time for live streams) and one stall.
-    let budget = cfg
-        .youtube
-        .stream_timeout
-        .max(sources::HTTP_RESOLVE_TIMEOUT)
-        + cfg.audio.start_timeout
-        + cfg.audio.stall_timeout
-        + Duration::from_secs(u64::from(seconds));
+    let budget = budget(&cfg, &track.source, seconds);
     let outcome = play(&cfg, registry, track, Box::new(sink), &done, budget).await?;
 
     let levels = *levels.lock().unwrap_or_else(PoisonError::into_inner);
@@ -198,6 +191,19 @@ pub async fn run(config_path: &Path, input: &str, seconds: u32) -> Result<()> {
     print(&out).await?;
 
     verdict(&levels, expected, &outcome)
+}
+
+/// Enough for the stream lookup, the first audio, the probe itself (in real
+/// time for live streams) and one stall.
+fn budget(cfg: &config::SourcesConfig, source: &Source, seconds: u32) -> Duration {
+    let lookup = match source {
+        Source::Youtube => cfg.youtube.stream_timeout + MAX_AVAILABLE_WAIT,
+        _ => sources::HTTP_RESOLVE_TIMEOUT,
+    };
+    lookup
+        + cfg.audio.start_timeout
+        + cfg.audio.stall_timeout
+        + Duration::from_secs(u64::from(seconds))
 }
 
 fn describe_track(out: &mut String, track: &TrackRef) {
@@ -342,6 +348,20 @@ mod tests {
 
     fn frame(value: i16) -> Frame {
         Frame(Box::new([value; FRAME_SAMPLES]))
+    }
+
+    #[test]
+    fn budget_covers_the_wait_for_a_youtube_address() {
+        let cfg = config::load_sources(None, &std::collections::HashMap::new()).unwrap();
+        let play = cfg.audio.start_timeout + cfg.audio.stall_timeout + Duration::from_secs(5);
+        assert_eq!(
+            budget(&cfg, &Source::Youtube, 5),
+            cfg.youtube.stream_timeout + Duration::from_mins(1) + play
+        );
+        assert_eq!(
+            budget(&cfg, &Source::Http, 5),
+            sources::HTTP_RESOLVE_TIMEOUT + play
+        );
     }
 
     #[test]

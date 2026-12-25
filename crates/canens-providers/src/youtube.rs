@@ -56,7 +56,7 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(10);
 const DENO: &str = "deno";
 
 /// Longest wait for a media address to become valid.
-const MAX_AVAILABLE_WAIT: Duration = Duration::from_mins(1);
+pub const MAX_AVAILABLE_WAIT: Duration = Duration::from_mins(1);
 
 /// Upper bound of the JSON read from yt-dlp.
 const MAX_STDOUT: u64 = 64 * 1024 * 1024;

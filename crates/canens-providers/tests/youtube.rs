@@ -405,15 +405,23 @@ fn unix_time_in(seconds: u64) -> u64 {
 
 #[tokio::test]
 async fn stream_waits_until_the_audio_is_available() {
-    let available_at = unix_time_in(3);
-    let mut info: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(fixture("stream-https.json")).unwrap()).unwrap();
-    info["requested_downloads"][0]["available_at"] = available_at.into();
-    let fake = Fake::print_json(&info);
+    for downloads in [true, false] {
+        let available_at = unix_time_in(3);
+        let mut info: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixture("stream-https.json")).unwrap()).unwrap();
+        if downloads {
+            info["requested_downloads"][0]["available_at"] = available_at.into();
+        } else {
+            info["requested_downloads"].take();
+            info["available_at"] = available_at.into();
+        }
+        let fake = Fake::print_json(&info);
 
-    let spec = fake.provider().stream(&track("exampleId01")).await.unwrap();
-    assert!(matches!(spec.input, StreamInput::Url { .. }));
-    assert!(unix_time_in(0) >= available_at, "answered too early");
+        let spec = fake.provider().stream(&track("exampleId01")).await.unwrap();
+        assert!(matches!(spec.input, StreamInput::Url { .. }));
+        let early = unix_time_in(0) < available_at;
+        assert!(!early, "answered too early, downloads: {downloads}");
+    }
 }
 
 #[tokio::test]
