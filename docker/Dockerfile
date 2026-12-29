@@ -19,7 +19,7 @@ ARG YT_DLP_VERSION
 
 # Keep the Rust version in step with rust-toolchain.toml and rust-version in
 # Cargo.toml.
-FROM rust:1.100-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS builder
+FROM rust:1.100-trixie@sha256:d8efef4176c256ac3b3a94cb964ce570e37906df5a818b4e8a0993a886b5932f AS builder
 # libwebrtc (webrtc-sys) needs clang 21, newer than Debian 13 ships.
 COPY scripts/install-clang.sh /usr/local/bin/install-clang.sh
 RUN install-clang.sh && rm -rf /var/lib/apt/lists/*
@@ -40,7 +40,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # Debian-based image like this one.
 FROM ghcr.io/staticwire/yt-dlp-docker:${YT_DLP_VERSION} AS tools
 
-FROM debian:13.8-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
+FROM debian:13.8-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS runtime
 
 # Layer 1: runtime packages, unprivileged user, directories.
 RUN apt-get update \
